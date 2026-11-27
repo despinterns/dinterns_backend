@@ -2,14 +2,14 @@ import {randomBytes} from 'node:crypto';
 import QRCode from 'qrcode';
 import {Router} from 'express';
 import {z} from 'zod';
-import {config} from './config.js';
+import {config,payuConfigured} from './config.js';
 import {coordinatorApplications,coordinatorPayouts,referralRewards,referrals,settings,transaction,users,notifications} from './models.js';
 import {audit,duplicate,ensure,escaped,key,notify,send,string} from './http.js';
 
 export const inviteCode=z.string().regex(/^[a-f\d]{32}$/,'This coordinator invitation link is invalid');
 export const rewardPaise=z.number().int().min(0).max(100_000_000);
 const upiId=z.string().trim().max(100).toLowerCase().regex(/^[a-z0-9][a-z0-9._-]{1,79}@[a-z][a-z0-9]{1,39}$/,'Enter a valid UPI ID, such as name@bank');
-const testMode=()=>!config.RAZORPAY_KEY_ID.startsWith('rzp_live_');
+const testMode=()=>payuConfigured ? config.PAYU_ENV==='test' : !config.RAZORPAY_KEY_ID.startsWith('rzp_live_');
 export const paymentTestMode=testMode;
 const indiaOffset=330*60_000;
 const indianMonth=(date=new Date())=>new Date(date.getTime()+indiaOffset).toISOString().slice(0,7);

@@ -1,0 +1,188 @@
+import assert from 'node:assert/strict';
+import {after,before,test} from 'node:test';
+import {createHash} from 'node:crypto';
+import bcrypt from 'bcryptjs';
+import mongoose from 'mongoose';
+import {MongoMemoryReplSet} from 'mongodb-memory-server';
+import supertest from 'supertest';
+
+const origin='http://localhost:5173';
+const merchantKey='fixturePayuMerchant',merchantSalt='fixtureSaltForPaymentHash';
+Object.assign(process.env,{
+  NODE_ENV:'test',FRONTEND_URL:origin,PUBLIC_SITE_URL:'https://dinterns.online',
+  MONGODB_URI:'mongodb://127.0.0.1:27017/dinterns',JWT_SECRET:'payu-fixture-access-secret-at-least-32',
+  JWT_REFRESH_SECRET:'payu-fixture-refresh-secret-at-least-32',
+  PAYU_ENV:'test',PAYU_MERCHANT_KEY:merchantKey,PAYU_MERCHANT_SALT:merchantSalt,PAYU_CALLBACK_BASE_URL:'https://api.example.com',
+  RAZORPAY_KEY_ID:'',RAZORPAY_KEY_SECRET:'',RAZORPAY_WEBHOOK_SECRET:'',
+  RESEND_API_KEY:'',RESEND_INBOUND_API_KEY:'',RESEND_WEBHOOK_SECRET:'',
+});
+const {createApp}=await import('../src/app.js');
+const models=await import('../src/models.js');
+const {stages}=await import('../src/workflow.js');
+const app=createApp(),api=supertest(app),student=supertest.agent(app);
+const write=(path:string)=>student.post(path).set('Origin',origin).set('X-DInterns','web');
+const postForm=(path:string,fields:Record<string,string>)=>api.post(path).type('form').send(fields);
+const webhook='/api/payments/payu/webhook',returnPath='/api/payments/payu/return';
+const sha=(parts:string[])=>createHash('sha512').update(parts.join('|')).digest('hex');
+type Fields=Record<string,string>;
+type Result={txnid:string;mihpayid:string;amt:string;status:string;unmappedstatus:string};
+const results=new Map<string,Result>();
+const refunds=new Map<string,Record<string,{mihpayid:string;amt:string;status:string;action:string}>>();
+const realFetch=globalThis.fetch;
+let replset:MongoMemoryReplSet|undefined;
+let userId:mongoose.Types.ObjectId;
+
+before(async()=>{
+  if(!process.env.TEST_MONGODB_URI)replset=await MongoMemoryReplSet.create({replSet:{count:1,storageEngine:'wiredTiger'},binary:{version:'7.0.24'}});
+  await mongoose.connect(process.env.TEST_MONGODB_URI||replset!.getUri(),{dbName:'dinterns_payu_test_'+Date.now()});
+  await Promise.all(models.models.map(model=>model.init()));
+  const password='HostedCheckout!123';
+  const user=await models.users.create({
+    fullName:'Maya Kumar',email:'payu-student@example.com',mobileNumber:'+919812345600',
+    passwordHash:await bcrypt.hash(password,4),emailVerified:true,
+  });
+  userId=user._id;
+  await write('/api/auth/login').send({identifier:user.email,password}).expect(200);
+  globalThis.fetch=async(input,options)=>{
+    assert.equal(String(input),'https://test.payu.in/merchant/postservice.php?form=2');
+    assert.equal(options?.method,'POST');
+    const body=options?.body;
+    assert.ok(body instanceof URLSearchParams);
+    const reference=body.get('var1')!,command=body.get('command')!;
+    assert.equal(body.get('key'),merchantKey);
+    assert.equal(body.get('hash'),sha([merchantKey,command,reference,merchantSalt]));
+    if(command==='check_action_status'){
+      assert.equal(body.get('var2'),'payuid');
+      return Response.json({status:1,transaction_details:{[reference]:refunds.get(reference)??{}}});
+    }
+    assert.equal(command,'verify_payment');
+    const detail=results.get(reference);
+    return Response.json({
+      status:detail?1:0,
+      transaction_details:{[reference]:detail??{mihpayid:'Not Found',status:'Not Found'}},
+    });
+  };
+});
+
+after(async()=>{
+  globalThis.fetch=realFetch;
+  if(mongoose.connection.readyState===1){
+    await mongoose.connection.dropDatabase();
+    await mongoose.disconnect();
+  }
+  await replset?.stop();
+});
+
+function callback(fields:Fields,status='success'){
+  const {key,txnid,amount,productinfo,firstname,email}=fields;
+  const hash=sha([merchantSalt,status,...Array<string>(10).fill(''),email,firstname,productinfo,amount,txnid,key]);
+  return {key,txnid,amount,productinfo,firstname,email,status,hash};
+}
+
+function verifyFields(data:{provider:string;orderId:string;checkout:{action:string;fields:Fields}},amount:string){
+  assert.equal(data.provider,'payu');
+  assert.equal(data.checkout.action,'https://test.payu.in/_payment');
+  const fields=data.checkout.fields;
+  assert.equal(fields.txnid,data.orderId);
+  assert.equal(fields.amount,amount);
+  assert.equal(fields.phone,'9812345600');
+  assert.equal(fields.surl,'https://api.example.com'+returnPath);
+  assert.equal(fields.furl,fields.surl);
+  assert.equal(fields.hash,sha([merchantKey,fields.txnid,amount,fields.productinfo,fields.firstname,fields.email,...Array<string>(10).fill(''),merchantSalt]));
+  assert.ok(!JSON.stringify(data).includes(merchantSalt));
+  return fields;
+}
+
+function providerResult(fields:Fields,payId:string,unmappedstatus='captured',amt=fields.amount){
+  results.set(fields.txnid,{txnid:fields.txnid,mihpayid:payId,amt,status:unmappedstatus==='captured'?'success':'failure',unmappedstatus});
+}
+
+async function enrollment(code:string){
+  return models.enrollments.create({
+    userId,studentInternshipId:code,domainName:'Python',applicationDetails:{fullName:'Maya Kumar'},
+    internshipStatus:stages.payment,submissionStatus:'approved',certificatePaymentStatus:'unpaid',
+  });
+}
+
+test('internship payment requires a valid callback and matching captured amount, and handles duplicate returns and refunds',async()=>{
+  const row=await enrollment('DI/PY/000001');
+  const {body:{data}}=await write('/api/payments/create-order').send({enrollmentId:String(row._id)}).expect(200);
+  const fields=verifyFields(data,'99.00');
+  await postForm(webhook,{...callback(fields),hash:'0'.repeat(128)}).expect(400);
+  assert.equal((await models.payments.findById(data._id))?.status,'created');
+  providerResult(fields,'1001','captured','1.00');
+  await postForm(webhook,callback(fields)).expect(409);
+  assert.equal((await models.payments.findById(data._id))?.status,'created');
+  providerResult(fields,'1001');
+  await postForm(returnPath,callback(fields)).expect(303)
+    .expect('Location',origin+'/student/internships/'+row._id+'?paymentReturn=payu&paymentId='+data._id);
+  await postForm(webhook,callback(fields)).expect(200);
+  assert.equal((await models.payments.findById(data._id))?.status,'paid');
+  assert.equal((await models.enrollments.findById(row._id))?.internshipStatus,stages.review);
+  assert.equal(await models.paymentEvents.countDocuments({paymentId:data._id}),1);
+  const refund={action:'refund',merchantTxnId:fields.txnid,key:merchantKey,mihpayid:'1001',status:'success',amt:'9999.00'};
+  await api.post(webhook).send(refund).expect(200);
+  assert.equal((await models.payments.findById(data._id))?.status,'paid');
+  refunds.set('1001',{ref1:{mihpayid:'1001',amt:'99.00',status:'success',action:'refund'}});
+  await api.post(webhook).send(refund).expect(200);
+  assert.equal((await models.payments.findById(data._id))?.status,'refunded');
+});
+
+test('exam payment retries receive a new PayU transaction and a verified capture creates one certificate',async()=>{
+  const examId=new mongoose.Types.ObjectId();
+  const attempt=await models.examAttempts.create({examId,userId,examName:'Python',passed:true,active:false,submittedAt:new Date()});
+  const path='/api/payments/exam/order',body={examId:String(examId)};
+  const initial=(await write(path).send(body).expect(200)).body.data;
+  const fields=verifyFields(initial,'29.00');
+  assert.equal((await write(path).send(body).expect(200)).body.data.orderId,fields.txnid);
+  providerResult(fields,'2001','failed');
+  await postForm(webhook,callback(fields,'failure')).expect(200);
+  assert.equal(await models.examCertificates.countDocuments({examId}),0);
+  const retried=(await write(path).send(body).expect(200)).body.data;
+  const second=verifyFields(retried,'29.00');
+  assert.notEqual(second.txnid,fields.txnid);
+  await postForm(webhook,callback(fields,'failure')).expect(200);
+  const pending=(await write(path).send(body).expect(200)).body.data;
+  assert.equal(pending.orderId,second.txnid);
+  providerResult(second,'2002','pending');
+  const verifying=(await write(path).send(body).expect(200)).body.data;
+  assert.equal(verifying.status,'pending');
+  assert.equal(verifying.orderId,second.txnid);
+  assert.equal(verifying.checkout,undefined);
+  const verifyPath='/api/payments/exam/'+retried._id+'/reconcile';
+  await api.post(verifyPath).set('Origin',origin).set('X-DInterns','web').expect(401);
+  assert.equal((await write(verifyPath).expect(200)).body.data.status,'pending');
+  assert.equal(await models.examCertificates.countDocuments({examId}),0);
+  providerResult(second,'2002');
+  assert.equal((await write(verifyPath).expect(200)).body.data.status,'paid');
+  await postForm(returnPath,callback(second)).expect(303)
+    .expect('Location',origin+'/skill-certification/attempts/'+attempt._id+'?paymentReturn=payu');
+  await postForm(webhook,callback(second)).expect(200);
+  assert.equal(await models.examCertificates.countDocuments({examId,status:'issued',testMode:true}),1);
+});
+
+test('PayU date-edit payment updates the certificate and document dates only after capture',async()=>{
+  const row=await enrollment('DI/PY/000002');
+  const original=await models.payments.create({enrollmentId:row._id,userId,status:'paid',amountInPaise:9900,currency:'INR'});
+  const startDate=new Date('2026-01-01T00:00:00Z'),endDate=new Date('2026-02-01T00:00:00Z');
+  const certificate=await models.certificates.create({
+    enrollmentId:row._id,userId,paymentId:original._id,certificateId:'fixture-certificate',
+    status:'issued',startDate,endDate,issueDate:endDate,documentVersion:1,
+  });
+  await models.offerLetters.create({enrollmentId:row._id,issueDate:startDate});
+  const {body:{data}}=await write('/api/payments/date-edit/order').send({
+    enrollmentId:String(row._id),startDate:'2026-02-02',endDate:'2026-03-02',
+  }).expect(200);
+  const fields=verifyFields(data,'19.00');
+  await postForm(webhook,callback(fields)).expect(200);
+  assert.equal((await models.certificates.findById(certificate._id))?.documentVersion,1);
+  providerResult(fields,'3001');
+  await postForm(webhook,callback(fields)).expect(200);
+  await postForm(returnPath,callback(fields)).expect(303)
+    .expect('Location',origin+'/student/internships/'+row._id+'?paymentReturn=payu&paymentId='+data._id+'&paymentFlow=date-edit');
+  await postForm(webhook,callback(fields)).expect(200);
+  const revised=await models.certificates.findById(certificate._id);
+  assert.equal(revised?.documentVersion,2);
+  assert.equal(revised?.issueDate.toISOString(),'2026-03-02T00:00:00.000Z');
+  assert.equal((await models.offerLetters.findOne({enrollmentId:row._id}))?.issueDate.toISOString(),'2026-02-02T00:00:00.000Z');
+});

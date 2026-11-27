@@ -20,11 +20,19 @@ const schema = z.object({
   RAZORPAY_KEY_ID: z.string().default(''),
   RAZORPAY_KEY_SECRET: z.string().default(''),
   RAZORPAY_WEBHOOK_SECRET: z.string().default(''),
+  PAYU_ENV: z.enum(['test','live']).default('test'),
+  PAYU_MERCHANT_KEY: z.string().trim().regex(/^[^|\s]+$/).or(z.literal('')).default(''),
+  PAYU_MERCHANT_SALT: z.string().trim().regex(/^[^|\s]+$/).or(z.literal('')).default(''),
+  PAYU_CALLBACK_BASE_URL: z.url().transform(value=>new URL(value).origin).or(z.literal('')).default(''),
   CERTIFICATE_FEE_PAISE: z.coerce.number().int().refine(value => value === 9900).default(9900),
   COOKIE_DOMAIN: z.string().default(''),
   TRUST_PROXY_HOPS: z.coerce.number().int().nonnegative().default(0),
 }).superRefine((env, ctx) => {
   if (env.JWT_SECRET === env.JWT_REFRESH_SECRET) ctx.addIssue({code:'custom',path:['JWT_REFRESH_SECRET'],message:'Use distinct JWT secrets'});
+  if (Boolean(env.PAYU_MERCHANT_KEY)!==Boolean(env.PAYU_MERCHANT_SALT)) ctx.addIssue({code:'custom',path:['PAYU_MERCHANT_KEY'],message:'Configure the PayU merchant key and salt together'});
+  if (env.PAYU_CALLBACK_BASE_URL && !env.PAYU_CALLBACK_BASE_URL.startsWith('https://')) {
+    ctx.addIssue({code:'custom',path:['PAYU_CALLBACK_BASE_URL'],message:'Use an HTTPS PayU callback origin'});
+  }
   if (env.NODE_ENV === 'production' && (!env.FRONTEND_URL.startsWith('https://') || !env.PUBLIC_SITE_URL.startsWith('https://'))) {
     ctx.addIssue({code:'custom',path:['FRONTEND_URL'],message:'Production origins require HTTPS'});
   }
@@ -34,4 +42,7 @@ export const config = schema.parse(process.env);
 export const production = config.NODE_ENV === 'production';
 export const rulesVersion = '2026-11-26.2';
 export const policyVersion = '2026-11-27.2';
-export const paymentsConfigured = Boolean(config.RAZORPAY_KEY_ID && config.RAZORPAY_KEY_SECRET && config.RAZORPAY_WEBHOOK_SECRET);
+export const razorpayConfigured = Boolean(config.RAZORPAY_KEY_ID && config.RAZORPAY_KEY_SECRET && config.RAZORPAY_WEBHOOK_SECRET);
+const payuTestBlocked = production && config.PAYU_ENV==='test' && config.FRONTEND_URL===config.PUBLIC_SITE_URL;
+export const payuConfigured = Boolean(config.PAYU_MERCHANT_KEY && config.PAYU_MERCHANT_SALT) && !payuTestBlocked;
+export const paymentsConfigured = payuConfigured || razorpayConfigured;

@@ -12,7 +12,7 @@ import {student,publicDomains} from './workflow.js';
 import {admin} from './admin.js';
 import {coordinatorApply,coordinatorDashboard,paymentTestMode} from './coordinators.js';
 import {contactRoutes,conversationRoutes,notificationRoutes,supportRoutes} from './communication.js';
-import {paymentRoutes,webhook} from './payments.js';
+import {paymentRoutes,payuReturn,payuWebhook,webhook} from './payments.js';
 import {certificates,examCertificates,reviews,settings} from './models.js';
 import {enrollmentCode,HttpError,noStore,send} from './http.js';
 import {adminExams,examCatalogue,examCertificateFee,studentExams} from './exams.js';
@@ -28,6 +28,10 @@ export function createApp(){
     res.status(ready?200:503).json({status:ready?'ok':'unavailable'});
   });
   app.post('/api/payments/webhook',express.raw({type:'application/json',limit:'128kb'}),webhook);
+  const payuLimiter=rateLimit({windowMs:60_000,limit:240});
+  const payuForm=express.urlencoded({extended:false,limit:'32kb',parameterLimit:80});
+  app.post('/api/payments/payu/return',payuLimiter,payuForm,payuReturn);
+  app.post('/api/payments/payu/webhook',payuLimiter,payuForm,express.json({limit:'32kb'}),payuWebhook);
   app.post('/api/webhooks/resend',express.raw({type:'application/json',limit:'256kb'}),resendWebhook);
   app.use('/api',cors({
     origin:(origin,callback)=>callback(null,origin===config.FRONTEND_URL),credentials:true,

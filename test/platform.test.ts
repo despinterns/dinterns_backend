@@ -14,6 +14,7 @@ Object.assign(process.env,{
   RESEND_API_KEY:'re_test_dinterns_local_fixture',RESEND_INBOUND_API_KEY:'re_test_inbox_fixture',
   RESEND_WEBHOOK_SECRET:'whsec_'+Buffer.from('test-resend-signing-secret').toString('base64'),
   RAZORPAY_KEY_ID:'rzp_test_integration',RAZORPAY_KEY_SECRET:'local-payment-signature-key',RAZORPAY_WEBHOOK_SECRET:secret,
+  PAYU_ENV:'test',PAYU_MERCHANT_KEY:'',PAYU_MERCHANT_SALT:'',PAYU_CALLBACK_BASE_URL:'',
 });
 const {createApp}=await import('../src/app.js');
 const models=await import('../src/models.js');

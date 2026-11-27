@@ -1,26 +1,27 @@
 import {randomBytes,randomUUID} from 'node:crypto';
 import {Router,type Request,type Response} from 'express';
 import {z} from 'zod';
-import {config,paymentsConfigured} from './config.js';
+import {config,paymentsConfigured,payuConfigured,razorpayConfigured} from './config.js';
 import {payments,paymentEvents,certificateDatePayments,enrollments,certificates,certificateVersions,examAttempts,examCertificates,examPayments,transaction} from './models.js';
-import {audit,date,duplicate,ensure,equal,hmac,key,notify,oid,send} from './http.js';
+import {audit,date,duplicate,ensure,equal,hmac,HttpError,key,noStore,notify,oid,send} from './http.js';
 import {stages,tracking} from './workflow.js';
 import {creditReferral,paymentTestMode,reverseReferral} from './coordinators.js';
 import {certificateDateFeePaise,editableCertificate,reviseCertificate,sameDate,validateCertificateDates} from './certificate-edits.js';
 import {examCertificateFee} from './exams.js';
 import {paymentAmount,queueMail} from './email.js';
+import {authenticatePayuCallback,payuCheckout,payuRefundWebhook,payuTransactionId,requirePayu,verifiedPayuRefunds,verifyPayuPayment} from './payu.js';
 
 type GatewayPayment={id:string;order_id:string;amount:number;currency:string;status:string;amount_refunded?:number};
 type GatewayOrder={id:string;amount:number;currency:string;status:string;receipt:string};
 type LocalPayment=Record<string,any>;
 async function paymentEmail(row:LocalPayment,payment:GatewayPayment,description:string,href:string){
   await queueMail(row.userId,'payments',row.testMode?'DInterns test payment confirmation':'DInterns payment confirmation',{
-    lines:[row.testMode?'A Razorpay test payment was verified. No money was charged.':'We have received your payment.',
+    lines:[row.testMode?'A test payment was verified. No money was charged.':'We have received your payment.',
       description+' ? '+paymentAmount(payment.amount),'Payment reference: '+payment.id],href,action:'View Details',
   });
 }
 async function gateway<T>(path:string,data?:object):Promise<T>{
-  ensure(paymentsConfigured,503,'Certificate payments are unavailable until Razorpay is configured');
+  ensure(razorpayConfigured,503,'This Razorpay payment cannot be checked until its gateway is configured');
   const authorization='Basic '+Buffer.from(config.RAZORPAY_KEY_ID+':'+config.RAZORPAY_KEY_SECRET).toString('base64');
   const response=await fetch('https://api.razorpay.com/v1'+path,{
     method:data?'POST':'GET',headers:{Authorization:authorization,'Content-Type':'application/json'},
@@ -30,7 +31,16 @@ async function gateway<T>(path:string,data?:object):Promise<T>{
   return await response.json() as T;
 }
 function compatible(row:LocalPayment,gatewayPayment:GatewayPayment){
-  ensure(gatewayPayment.order_id===row.gatewayOrderId&&gatewayPayment.amount===row.amountInPaise&&gatewayPayment.currency===row.currency,409,'Payment details do not match the order');
+  const matchingOrder=gatewayPayment.order_id===row.gatewayOrderId||row.payuOrderIds?.includes(gatewayPayment.order_id);
+  ensure(matchingOrder&&gatewayPayment.amount===row.amountInPaise&&gatewayPayment.currency===row.currency,409,'Payment details do not match the order');
+}
+function isPayuOrder(id:unknown){
+  return payuTransactionId.safeParse(id).success;
+}
+function appliesToCurrentOrder(row:LocalPayment,result:GatewayPayment){
+  if(!isPayuOrder(result.order_id))return true;
+  if(row.gatewayPaymentId)return row.gatewayPaymentId===result.id;
+  return result.status==='captured'||row.gatewayOrderId===result.order_id;
 }
 async function settle(row:LocalPayment,result:GatewayPayment,eventId:string,actorId?:string){
   compatible(row,result);
@@ -40,7 +50,7 @@ async function settle(row:LocalPayment,result:GatewayPayment,eventId:string,acto
       ensure(current,404,'Payment record not found');
       if(await paymentEvents.exists({eventId}))return;
       await paymentEvents.create({eventId,paymentId:row._id,type:result.status});
-      if(current.status==='refunded')return;
+      if(current.status==='refunded'||!appliesToCurrentOrder(current,result))return;
       const refundAmount=result.amount_refunded??(result.status==='refunded'?row.amountInPaise:0);
       if(refundAmount>(current.refundAmount??0)&&(!current.gatewayPaymentId||current.gatewayPaymentId===result.id)){
         const full=result.status==='refunded'||refundAmount>=row.amountInPaise;
@@ -59,7 +69,7 @@ async function settle(row:LocalPayment,result:GatewayPayment,eventId:string,acto
       if(result.status==='captured'){
         const changed=await enrollments.updateOne({_id:row.enrollmentId,internshipStatus:stages.payment,submissionStatus:'approved'},{$set:{internshipStatus:stages.review,certificatePaymentStatus:'paid'}});
         ensure(changed.modifiedCount,409,'This enrollment is not eligible for payment');
-        await payments.updateOne({_id:row._id},{$set:{gatewayPaymentId:result.id,status:'paid',verifiedAt:new Date()}});
+        await payments.updateOne({_id:row._id},{$set:{gatewayOrderId:result.order_id,gatewayPaymentId:result.id,status:'paid',verifiedAt:new Date()}});
         await creditReferral(current);
         await notify(row.userId,'Payment successful','Your certificate is unlocked. Submit your internship review to access it.',tracking(row.enrollmentId));
         await paymentEmail(row,result,'Internship certificate for '+row.domainName,tracking(row.enrollmentId));
@@ -75,6 +85,10 @@ async function settle(row:LocalPayment,result:GatewayPayment,eventId:string,acto
 }
 async function reconcile(row:LocalPayment,actorId?:string){
   if(!row.gatewayOrderId)return;
+  if(isPayuOrder(row.gatewayOrderId)){
+    await reconcilePayu(row,row.gatewayOrderId,actorId);
+    return;
+  }
   const path='/orders/'+row.gatewayOrderId+'/payments';
   const {items}=await gateway<{items:GatewayPayment[]}>(path);
   const selected=items.find(item=>item.id===row.gatewayPaymentId)
@@ -83,11 +97,28 @@ async function reconcile(row:LocalPayment,actorId?:string){
   if(selected) await paymentSettlement(row)(row,selected,'gateway:'+selected.id+':'+selected.status+':'+(selected.amount_refunded??0),actorId);
 }
 const paymentSettlement=(row:LocalPayment)=>row.examId?settleExamPayment:row.certificateRecordId?settleDateEdit:settle;
+async function reconcilePayu(row:LocalPayment,transactionId:string,actorId?:string){
+  ensure(row.testMode===(config.PAYU_ENV==='test'),409,'This order belongs to a different PayU environment');
+  const payment=await verifyPayuPayment(transactionId);
+  if(payment)await paymentSettlement(row)(row,payment,`payu:${transactionId}:${payment.status}`,actorId);
+}
 export function paymentView(row:LocalPayment){
   const {_id,enrollmentId,amountInPaise,currency,status,verifiedAt,refundAmount,refundedAt}=row;
   return {_id,enrollmentId,amountInPaise,currency,status,verifiedAt,refundAmount,refundedAt};
 }
 async function reserveGatewayOrder(row:LocalPayment,collection:typeof payments){
+  if((payuConfigured&&!row.gatewayOrderId)||isPayuOrder(row.gatewayOrderId)){
+    requirePayu();
+    ensure(row.testMode===paymentTestMode(),409,'The existing order uses a different payment mode');
+    if(row.gatewayOrderId&&row.status!=='failed')return row;
+    const transactionId='di'+randomBytes(11).toString('hex');
+    const previousOrder=row.gatewayOrderId??{$exists:false};
+    const registered=await collection.findOneAndUpdate({_id:row._id,status:row.status,gatewayOrderId:previousOrder},{
+      $set:{gatewayOrderId:transactionId,status:'created'},$addToSet:{payuOrderIds:transactionId},
+    },{new:true});
+    ensure(registered,409,'An order changed. Check the payment status and try again');
+    return registered;
+  }
   if(!row.gatewayOrderId){
     const leaseToken=randomUUID(),now=new Date();
     const lock=await collection.findOneAndUpdate({_id:row._id,gatewayOrderId:{$exists:false},$or:[{lease:{$exists:false}},{lease:{$lte:now}}]},{$set:{lease:new Date(Date.now()+60_000),leaseToken}});
@@ -114,10 +145,15 @@ async function reserveGatewayOrder(row:LocalPayment,collection:typeof payments){
   }
   return row;
 }
+function checkoutView(row:LocalPayment,account:Request['account']){
+  if(!isPayuOrder(row.gatewayOrderId))return {orderId:row.gatewayOrderId,keyId:config.RAZORPAY_KEY_ID};
+  const product=row.examId?'DInterns Skill Certificate':row.certificateRecordId?'DInterns Certificate Date Edit':'DInterns Internship Certificate';
+  return {provider:'payu',orderId:row.gatewayOrderId,...(row.status==='created'?{checkout:payuCheckout(row.gatewayOrderId,row.amountInPaise,product,account)}:{})};
+}
 export const paymentRoutes=Router();
 paymentRoutes.post('/create-order',async(req,res)=>{
   const {enrollmentId}=z.object({enrollmentId:oid}).strict().parse(req.body);
-  ensure(paymentsConfigured,503,'Certificate payments are unavailable until Razorpay is configured');
+  ensure(paymentsConfigured,503,'Certificate payments are currently unavailable');
   const enrollment=await enrollments.findOne({_id:enrollmentId,userId:req.account._id});
   ensure(enrollment,404,'Internship enrollment not found');
   ensure(enrollment.internshipStatus===stages.payment&&enrollment.submissionStatus==='approved',409,'This internship is not eligible for payment');
@@ -132,7 +168,7 @@ paymentRoutes.post('/create-order',async(req,res)=>{
   if(row.gatewayOrderId){await reconcile(row,req.account._id);row=await payments.findById(row._id);}
   ensure(row&&!['paid','refunded'].includes(row.status),409,'Payment has already been processed. Refresh your tracker');
   row=await reserveGatewayOrder(row,payments);
-  send(res,{...paymentView(row),orderId:row.gatewayOrderId,keyId:config.RAZORPAY_KEY_ID});
+  send(res,{...paymentView(row),...checkoutView(row,req.account)});
 });
 const callback=z.object({paymentId:oid,razorpay_order_id:z.string().regex(/^order_[a-zA-Z\d]+$/),razorpay_payment_id:z.string().regex(/^pay_[a-zA-Z\d]+$/),razorpay_signature:z.string().regex(/^[a-f\d]{64}$/)}).strict();
 const dateEditRequest=z.object({enrollmentId:oid,startDate:date,endDate:date}).strict();
@@ -145,7 +181,7 @@ async function settleDateEdit(row:LocalPayment,result:GatewayPayment,eventId:str
       ensure(current,404,'Certificate date payment not found');
       if(await paymentEvents.exists({eventId}))return;
       await paymentEvents.create({eventId,paymentId:row._id,type:result.status});
-      if(current.status==='refunded')return;
+      if(current.status==='refunded'||!appliesToCurrentOrder(current,result))return;
       if(result.status==='refunded'||(result.amount_refunded??0)>=row.amountInPaise){
         await certificateDatePayments.updateOne({_id:row._id},{$set:{status:'refunded',active:false,gatewayPaymentId:result.id}});
         await audit(actorId??row.userId,'certificate.date_edit_refund',row._id);
@@ -154,6 +190,7 @@ async function settleDateEdit(row:LocalPayment,result:GatewayPayment,eventId:str
       if(['paid','needs_review'].includes(current.status))return;
       if(result.status!=='captured'){
         if(result.status==='failed')await certificateDatePayments.updateOne({_id:row._id},{$set:{status:'failed'}});
+        if(result.status==='authorized'&&isPayuOrder(result.order_id))await certificateDatePayments.updateOne({_id:row._id},{$set:{status:'pending'}});
         return;
       }
       const certificate=await certificates.findOne({_id:row.certificateRecordId,userId:row.userId,status:'issued',
@@ -166,7 +203,7 @@ async function settleDateEdit(row:LocalPayment,result:GatewayPayment,eventId:str
         await notify(row.userId,'Certificate date correction needs review','Your payment was received. Contact support to resolve the certificate update.',tracking(row.enrollmentId));
       }
       await certificateDatePayments.updateOne({_id:row._id},{$set:{
-        status:eligible?'paid':'needs_review',active:!eligible,gatewayPaymentId:result.id,verifiedAt:new Date(),
+        status:eligible?'paid':'needs_review',active:!eligible,gatewayOrderId:result.order_id,gatewayPaymentId:result.id,verifiedAt:new Date(),
       }});
     });
   }catch(error){if(!duplicate(error,'eventId'))throw error;}
@@ -182,7 +219,7 @@ paymentRoutes.get('/date-edit/:id',async(req,res)=>{
 });
 
 paymentRoutes.post('/date-edit/order',async(req,res)=>{
-  ensure(paymentsConfigured,503,'Certificate payments are unavailable until Razorpay is configured');
+  ensure(paymentsConfigured,503,'Certificate payments are currently unavailable');
   const input=dateEditRequest.parse(req.body);
   const owner=req.account._id;
   const filter={enrollmentId:input.enrollmentId,userId:owner,active:true};
@@ -217,7 +254,7 @@ paymentRoutes.post('/date-edit/order',async(req,res)=>{
   const current=await editableCertificate(input.enrollmentId,owner);
   ensure(sameDate(current.startDate,row.previousStartDate)&&sameDate(current.endDate,row.previousEndDate),409,'The certificate dates changed. Contact support about the pending date correction.');
   const order=await reserveGatewayOrder(row,certificateDatePayments);
-  send(res,{...dateEditView(order),keyId:config.RAZORPAY_KEY_ID});
+  send(res,{...dateEditView(order),...checkoutView(order,req.account)});
 });
 
 paymentRoutes.post('/date-edit/verify',async(req,res)=>{
@@ -245,7 +282,7 @@ async function settleExamPayment(row:LocalPayment,result:GatewayPayment,eventId:
       ensure(current,404,'Exam payment not found');
       if(current.status==='refunded'||await paymentEvents.exists({eventId}))return;
       await paymentEvents.create({eventId,paymentId:row._id,type:result.status});
-      if(current.gatewayPaymentId&&result.id!==current.gatewayPaymentId)return;
+      if((current.gatewayPaymentId&&result.id!==current.gatewayPaymentId)||!appliesToCurrentOrder(current,result))return;
       if(result.status==='refunded'||(result.amount_refunded??0)>=row.amountInPaise){
         await examPayments.updateOne({_id:row._id},{$set:{status:'refunded',active:false,gatewayPaymentId:result.id}});
         await examCertificates.updateOne({paymentId:row._id},{$set:{status:'revoked'}});
@@ -266,7 +303,7 @@ async function settleExamPayment(row:LocalPayment,result:GatewayPayment,eventId:
         status:'issued',certificateId:'DI/EXAM/'+randomBytes(8).toString('hex').toUpperCase(),paymentId:row._id,
         completedAt:attempt.submittedAt,issueDate,
       });
-      await examPayments.updateOne({_id:row._id},{$set:{status:'paid',verifiedAt:issueDate,gatewayPaymentId:result.id}});
+      await examPayments.updateOne({_id:row._id},{$set:{status:'paid',verifiedAt:issueDate,gatewayOrderId:result.order_id,gatewayPaymentId:result.id}});
       await notify(row.userId,'Examination certificate available','Your '+row.examName+' certificate is ready to download.','/skill-certification');
       await paymentEmail(row,result,'Examination certificate for '+row.examName,'/skill-certification');
       await queueMail(row.userId,'certificates',row.testMode?'Your DInterns test examination certificate is ready':'Your examination certificate is ready',{
@@ -278,7 +315,7 @@ async function settleExamPayment(row:LocalPayment,result:GatewayPayment,eventId:
 }
 
 paymentRoutes.post('/exam/order',async(req,res)=>{
-  ensure(paymentsConfigured,503,'Certificate payments are unavailable until Razorpay is configured');
+  ensure(paymentsConfigured,503,'Certificate payments are currently unavailable');
   const {examId}=z.object({examId:oid}).strict().parse(req.body);
   const userId=req.account._id,testMode=paymentTestMode();
   const attempt=await examAttempts.findOne({examId,userId,passed:true,active:false}).sort({_id:-1});
@@ -298,7 +335,7 @@ paymentRoutes.post('/exam/order',async(req,res)=>{
   }
   ensure(row&&row.status!=='refunded',409,'This payment was refunded. Start a new payment');
   if(row.status!=='paid')row=await reserveGatewayOrder(row,examPayments);
-  send(res,{...paymentView(row),orderId:row.gatewayOrderId,keyId:config.RAZORPAY_KEY_ID});
+  send(res,{...paymentView(row),...checkoutView(row,req.account)});
 });
 
 paymentRoutes.post('/exam/verify',async(req,res)=>{
@@ -311,11 +348,18 @@ paymentRoutes.post('/exam/verify',async(req,res)=>{
   send(res,paymentView((await examPayments.findById(row._id))!));
 });
 
+paymentRoutes.post('/exam/:id/reconcile',async(req,res)=>{
+  const row=await examPayments.findOne({_id:key(req),userId:req.account._id,testMode:paymentTestMode()});
+  ensure(row,404,'Exam payment not found');
+  await reconcile(row,req.account._id);
+  send(res,paymentView((await examPayments.findById(row._id))!));
+});
+
 paymentRoutes.post('/verify',async(req,res)=>{
   const input=callback.parse(req.body);
   const row=await payments.findOne({_id:input.paymentId,userId:req.account._id});
   ensure(row,404,'Payment record not found');
-  ensure(paymentsConfigured,503,'Certificate payments are unavailable');
+  ensure(razorpayConfigured,503,'Certificate payments are unavailable');
   ensure(row.gatewayOrderId===input.razorpay_order_id&&equal(input.razorpay_signature,hmac(config.RAZORPAY_KEY_SECRET,row.gatewayOrderId+'|'+input.razorpay_payment_id)),400,'Payment signature could not be verified');
   const payment=await gateway<GatewayPayment>('/payments/'+input.razorpay_payment_id);
   await settle(row,payment,'gateway:'+payment.id+':'+payment.status+':'+(payment.amount_refunded??0),req.account._id);
@@ -337,11 +381,71 @@ export async function adminReconcile(req:Request,res:Response){
   const row=await payments.findById(key(req));
   ensure(row,404,'Payment record not found');
   await reconcile(row,req.account._id);
+  if(isPayuOrder(row.gatewayOrderId)&&row.status==='paid'&&typeof row.gatewayPaymentId==='string'){
+    await reconcilePayuRefund(row,row.gatewayOrderId,row.gatewayPaymentId,req.account._id);
+  }
   await audit(req.account._id,'payment.manual_reconcile',row._id);
   send(res,await payments.findById(row._id));
 }
+
+async function findPayuOrder(transactionId:string){
+  const filter={payuOrderIds:transactionId};
+  return await payments.findOne(filter)??await certificateDatePayments.findOne(filter)??await examPayments.findOne(filter);
+}
+
+async function reconcilePayuRefund(row:LocalPayment,transactionId:string,paymentId:string,actorId?:string){
+  ensure(row.testMode===(config.PAYU_ENV==='test'),409,'This order belongs to a different PayU environment');
+  ensure(row.gatewayOrderId===transactionId&&row.gatewayPaymentId===paymentId,503,'Waiting for payment verification');
+  const amount=await verifiedPayuRefunds(paymentId.slice('payu:'.length));
+  ensure(amount<=row.amountInPaise,409,'PayU refund amount needs review');
+  if(amount>0){
+    const status=amount===row.amountInPaise?'refunded':'captured';
+    await paymentSettlement(row)(row,{id:paymentId,order_id:transactionId,amount:row.amountInPaise,currency:row.currency,status,amount_refunded:amount},
+      `payu:${transactionId}:refund:${amount}`,actorId);
+  }
+}
+
+export async function payuWebhook(req:Request,res:Response){
+  noStore(res);
+  if(req.is('application/json')){
+    requirePayu();
+    const refund=payuRefundWebhook.parse(req.body);
+    ensure(equal(refund.key,config.PAYU_MERCHANT_KEY),400,'Invalid PayU merchant key');
+    if(refund.status.toLowerCase()!=='success')return send(res,{received:true});
+    const row=await findPayuOrder(refund.merchantTxnId);
+    ensure(row,404,'Payment record not found');
+    await reconcilePayuRefund(row,refund.merchantTxnId,'payu:'+refund.mihpayid);
+  }else{
+    const transactionId=authenticatePayuCallback(req.body);
+    const row=await findPayuOrder(transactionId);
+    ensure(row,404,'Payment record not found');
+    await reconcilePayu(row,transactionId);
+  }
+  return send(res,{received:true});
+}
+
+export async function payuReturn(req:Request,res:Response){
+  noStore(res);
+  const transactionId=authenticatePayuCallback(req.body);
+  const row=await findPayuOrder(transactionId);
+  ensure(row,404,'Payment record not found');
+  try{
+    await reconcilePayu(row,transactionId);
+  }catch(error){
+    // The webhook or an authenticated retry can reconcile a delayed provider response.
+    if(!(error instanceof HttpError)||error.status!==502)throw error;
+  }
+  const target=new URL(row.examId?'/skill-certification/attempts/'+row.attemptId:tracking(row.enrollmentId),config.FRONTEND_URL);
+  target.searchParams.set('paymentReturn','payu');
+  if(!row.examId){
+    target.searchParams.set('paymentId',String(row._id));
+    if(row.certificateRecordId)target.searchParams.set('paymentFlow','date-edit');
+  }
+  res.redirect(303,target.href);
+}
+
 export async function webhook(req:Request,res:Response){
-  ensure(paymentsConfigured,503,'Webhook is unavailable');
+  ensure(razorpayConfigured,503,'Webhook is unavailable');
   const signature=req.get('X-Razorpay-Signature');
   ensure(Buffer.isBuffer(req.body)&&signature&&equal(signature,hmac(config.RAZORPAY_WEBHOOK_SECRET,req.body)),400,'Invalid webhook signature');
   let payload;

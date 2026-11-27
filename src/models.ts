@@ -89,12 +89,14 @@ certificateVersions.schema.index({enrollmentId:1,documentVersion:1},{unique:true
 export const payments = collection('payments',{
   enrollmentId:{type:Id,unique:true},userId:{type:Id,index:true},studentInternshipId:String,candidateName:String,domainName:String,
   gatewayOrderId:{type:String,unique:true,sparse:true},gatewayPaymentId:{type:String,unique:true,sparse:true},
+  payuOrderIds:{type:[String],default:undefined,index:true,sparse:true},
   amountInPaise:Number,currency:String,status:{type:String,index:true},verifiedAt:Date,lease:Date,leaseToken:String,orderAttemptAt:Date,refundedAt:Date,refundAmount:Number, testMode:Boolean,
 });
 export const certificateDatePayments=collection('certificate_date_payments',{
   enrollmentId:{type:Id,index:true},userId:{type:Id,index:true},certificateRecordId:Id,
   startDate:Date,endDate:Date,previousStartDate:Date,previousEndDate:Date,active:Boolean,testMode:Boolean,
   gatewayOrderId:{type:String,unique:true,sparse:true},gatewayPaymentId:{type:String,unique:true,sparse:true},
+  payuOrderIds:{type:[String],default:undefined,index:true,sparse:true},
   amountInPaise:Number,currency:String,status:String,verifiedAt:Date,lease:Date,leaseToken:String,orderAttemptAt:Date,
 });
 certificateDatePayments.schema.index({enrollmentId:1,active:1},{unique:true,partialFilterExpression:{active:true}});
@@ -115,6 +117,7 @@ examAttempts.schema.index({active:1,deadline:1});
 export const examPayments=collection('exam_payments',{
   examId:Id,attemptId:Id,userId:Id,examName:String,candidateName:String,testMode:Boolean,active:Boolean,
   gatewayOrderId:{type:String,unique:true,sparse:true},gatewayPaymentId:{type:String,unique:true,sparse:true},
+  payuOrderIds:{type:[String],default:undefined,index:true,sparse:true},
   amountInPaise:Number,currency:String,status:String,verifiedAt:Date,lease:Date,leaseToken:String,orderAttemptAt:Date,
 });
 examPayments.schema.index({userId:1,examId:1,testMode:1,active:1},{unique:true,partialFilterExpression:{active:true}});
