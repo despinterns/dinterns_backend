@@ -1,0 +1,176 @@
+import mongoose, {Schema} from 'mongoose';
+
+mongoose.set('transactionAsyncLocalStorage', true);
+const Id = Schema.Types.ObjectId;
+const Mixed = Schema.Types.Mixed;
+export const certificatePerformance=['Good','Excellent'] as const;
+export type CertificatePerformance=typeof certificatePerformance[number];
+const performanceField={type:String,enum:[...certificatePerformance]};
+
+function collection(name: string, fields: ConstructorParameters<typeof Schema<Record<string, any>>>[0]) {
+  return mongoose.model<Record<string, any>>(name, new Schema(fields, {
+    timestamps: true, strict: 'throw', versionKey: false, collection: name,
+  }));
+}
+
+export const users = collection('users', {
+  fullName: String, email: {type:String,unique:true}, mobileNumber: {type:String,unique:true},
+  passwordHash: {type:String,select:false}, role: {type:String,default:'student',enum:['student','coordinator','admin']},
+  emailVerified: {type:Boolean,default:false}, mobileVerified: {type:Boolean,default:false},
+  accountStatus: {type:String,default:'active',enum:['active','suspended']}, sessionVersion: {type:Number,default:0},
+});
+export const sessions = collection('sessions', {
+  userId: {type:Id,index:true}, version:Number, expiresAt:{type:Date,expires:0},
+});
+export const emailOtps=collection('email_otps',{
+  email:String,purpose:String,digest:String,attempts:Number,sentAt:Date,expiresAt:{type:Date,expires:0},usedAt:Date,binding:String,
+});
+emailOtps.schema.index({email:1,purpose:1},{unique:true});
+export const emailOutbox=collection('email_outbox',{
+  sender:String,to:String,subject:String,mail:Mixed,status:String,nextAt:Date,attempts:Number,firstAt:Date,
+});
+emailOutbox.schema.index({status:1,nextAt:1});
+emailOutbox.schema.index({status:1,updatedAt:1});
+export const supportMailThreads=collection('support_mail_threads',{
+  mailbox:String,contact:String,displayFrom:String,subject:String,preview:String,unread:Boolean,lastAt:Date,lastIncomingId:Id,
+});
+supportMailThreads.schema.index({lastAt:-1,_id:-1});
+export const supportMailMessages=collection('support_mail_messages',{
+  threadId:Id,direction:String,from:String,replyTo:String,to:[String],subject:String,body:String,attachments:[Mixed],
+  providerId:{type:String,unique:true,sparse:true},messageId:String,references:[String],outboxId:{type:Id,index:true,sparse:true},sentAt:Date,deliveryStatus:String,
+});
+supportMailMessages.schema.index({messageId:1});
+supportMailMessages.schema.index({references:1});
+supportMailMessages.schema.index({threadId:1,sentAt:-1,_id:-1});
+export const usedChallenges = collection('used_signup_challenges',{challenge:{type:String,unique:true},expiresAt:{type:Date,expires:0}});
+export const policies = collection('policy_acceptances',{userId:{type:Id,index:true}, termsVersion:String, privacyVersion:String, acceptedAt:Date});
+
+export const domains = collection('internship_domains', {
+  domainName:String, domainCode:{type:String,unique:true}, category:String, description:String, imagePublicId:String, imageUrl:String,
+  durationWeeks:Number, durationMonths:Number, totalTasks:Number, minimumRequiredTasks:Number, taskPdfPublicId:{type:String,select:false},
+  currentVersion:Id, version:Number, applicationCount:{type:Number,default:0}, status:{type:String,index:true}, createdBy:Id,
+});
+export const domainVersions = collection('internship_domain_versions',{
+  domainId:Id, version:Number, domainName:String, domainCode:String, imageUrl:String, durationWeeks:Number, durationMonths:Number, totalTasks:Number,
+  minimumRequiredTasks:Number, taskPdfPublicId:{type:String,select:false},
+});
+domainVersions.schema.index({domainId:1,version:1},{unique:true});
+export const enrollments = collection('internship_enrollments',{
+  userId:Id, domainId:Id, domainVersionId:Id, domainName:String, domainCode:String, imageUrl:String, durationWeeks:Number, durationMonths:Number,
+  totalTasks:Number, minimumRequiredTasks:Number, taskVersion:Number, studentInternshipId:{type:String,unique:true},
+  applicationDetails:Mixed, applicationStatus:{type:String,index:true}, internshipStatus:{type:String,index:true},
+  active:Boolean, applicationDate:Date, approvedAt:Date, approvedBy:Id, startDate:Date, endDate:Date,
+  decisionReason:String, rulesAcceptedAt:Date, rulesVersion:String, offerLetterIssuedAt:Date, offerLetterAccessedAt:Date,
+  taskDocumentAccessedAt:Date, latestSubmissionId:Id, submissionVersion:Number, submissionStatus:{type:String,index:true},
+  certificatePaymentStatus:String, reviewSubmitted:Boolean, certificateStatus:String, completedAt:Date,
+  linkedinAlternative:String, reviewAssistance:Mixed,
+});
+enrollments.schema.index({userId:1,createdAt:-1});
+enrollments.schema.index({userId:1,domainId:1},{unique:true,partialFilterExpression:{active:true}});
+export const submissions = collection('internship_submissions',{
+  enrollmentId:Id,userId:Id,certificateName:String,taskLinks:[String],linkedinPostLink:String,linkedinAlternative:String,
+  submissionVersion:Number,status:{type:String,index:true},feedback:String,reviewedBy:Id,reviewedAt:Date,submittedAt:Date,performance:performanceField,
+});
+submissions.schema.index({enrollmentId:1,submissionVersion:1},{unique:true});
+export const evaluations = collection('submission_evaluations',{submissionId:{type:Id,unique:true},reviewedBy:Id,decision:String,feedback:String,tasks:[String],performance:performanceField});
+export const offerLetters = collection('offer_letters',{
+  enrollmentId:{type:Id,unique:true},candidateName:String,domainName:String,studentInternshipId:String,startDate:Date,endDate:Date,
+  durationWeeks:Number, durationMonths:Number,issueDate:Date,signatory:String,reference:String,
+});
+const certFields = {
+  enrollmentId:Id,userId:Id,certificateId:String,candidateName:String,domainName:String,startDate:Date,endDate:Date,issueDate:Date,
+  documentVersion:Number,paymentId:Id,status:String,revokedAt:Date,revocationReason:String,signatory:String,correctionReason:String,performance:performanceField,
+};
+export const certificates = collection('certificates',{
+  ...certFields,enrollmentId:{type:Id,unique:true},certificateId:{type:String,unique:true},userId:{type:Id,index:true},
+});
+export const certificateVersions = collection('certificate_versions',certFields);
+certificateVersions.schema.index({enrollmentId:1,documentVersion:1},{unique:true});
+export const payments = collection('payments',{
+  enrollmentId:{type:Id,unique:true},userId:{type:Id,index:true},studentInternshipId:String,candidateName:String,domainName:String,
+  gatewayOrderId:{type:String,unique:true,sparse:true},gatewayPaymentId:{type:String,unique:true,sparse:true},
+  amountInPaise:Number,currency:String,status:{type:String,index:true},verifiedAt:Date,lease:Date,leaseToken:String,orderAttemptAt:Date,refundedAt:Date,refundAmount:Number, testMode:Boolean,
+});
+export const certificateDatePayments=collection('certificate_date_payments',{
+  enrollmentId:{type:Id,index:true},userId:{type:Id,index:true},certificateRecordId:Id,
+  startDate:Date,endDate:Date,previousStartDate:Date,previousEndDate:Date,active:Boolean,testMode:Boolean,
+  gatewayOrderId:{type:String,unique:true,sparse:true},gatewayPaymentId:{type:String,unique:true,sparse:true},
+  amountInPaise:Number,currency:String,status:String,verifiedAt:Date,lease:Date,leaseToken:String,orderAttemptAt:Date,
+});
+certificateDatePayments.schema.index({enrollmentId:1,active:1},{unique:true,partialFilterExpression:{active:true}});
+export const paymentEvents = collection('payment_events',{eventId:{type:String,unique:true},paymentId:Id,type:String});
+export const examinations=collection('examinations',{
+  name:String,durationMinutes:Number,totalQuestions:Number,passingPercentage:Number,questions:{type:[Mixed],select:false},
+  status:{type:String,index:true},bannerUrl:String,bannerId:String,revision:Number,createdBy:Id,
+});
+export const examAttempts=collection('exam_attempts',{
+  examId:Id,userId:Id,examName:String,questions:{type:[Mixed],select:false},answers:Mixed,
+  totalQuestions:Number,passingPercentage:Number,startedAt:Date,deadline:Date,submittedAt:Date,active:Boolean,
+  correctCount:Number,passed:Boolean,
+});
+examAttempts.schema.index({userId:1,examId:1,createdAt:-1});
+examAttempts.schema.index({userId:1,examId:1,active:1},{unique:true,partialFilterExpression:{active:true}});
+examAttempts.schema.index({active:1,submittedAt:1});
+examAttempts.schema.index({active:1,deadline:1});
+export const examPayments=collection('exam_payments',{
+  examId:Id,attemptId:Id,userId:Id,examName:String,candidateName:String,testMode:Boolean,active:Boolean,
+  gatewayOrderId:{type:String,unique:true,sparse:true},gatewayPaymentId:{type:String,unique:true,sparse:true},
+  amountInPaise:Number,currency:String,status:String,verifiedAt:Date,lease:Date,leaseToken:String,orderAttemptAt:Date,
+});
+examPayments.schema.index({userId:1,examId:1,testMode:1,active:1},{unique:true,partialFilterExpression:{active:true}});
+export const examCertificates=collection('exam_certificates',{
+  examId:Id,attemptId:Id,userId:Id,examName:String,candidateName:String,testMode:Boolean,
+  certificateId:{type:String,unique:true},paymentId:{type:Id,unique:true},status:String,completedAt:Date,issueDate:Date,
+});
+examCertificates.schema.index({userId:1,examId:1,testMode:1,status:1});
+export const reviews = collection('reviews',{
+  enrollmentId:{type:Id,unique:true},userId:Id,displayName:String,domainName:String,rating:Number,text:String,experience:String,
+  suggestions:String,consent:Boolean,moderation:{type:String,index:true},
+});
+reviews.schema.index({consent:1,moderation:1,createdAt:-1});
+export const tickets = collection('support_tickets',{
+  ticketId:{type:String,unique:true},userId:{type:Id,index:true},studentName:String,email:String,phone:String,enrollmentId:Id,studentInternshipId:String,
+  category:String,subject:String,description:String,status:{type:String,index:true},priority:String,
+});
+export const conversations = collection('conversations',{
+  userId:{type:Id,index:true},enrollmentId:Id,ticketId:{type:Id,unique:true,sparse:true},subject:String,studentReadAt:Date,adminReadAt:Date,
+  lastAuthorRole:String,
+});
+conversations.schema.index({userId:1,updatedAt:-1});
+export const messages = collection('messages',{conversationId:{type:Id,index:true},senderId:Id,senderRole:String,content:String});
+messages.schema.index({conversationId:1,_id:-1});
+export const notifications = collection('notifications',{userId:Id,title:String,body:String,href:String,readAt:Date,popup:Boolean});
+notifications.schema.index({userId:1,readAt:1,createdAt:-1});
+notifications.schema.index({userId:1,popup:1,readAt:1,createdAt:1,_id:1});
+notifications.schema.index({readAt:1},{expireAfterSeconds:30*86400});
+export const announcements = collection('announcements',{actorId:Id,domainId:Id,title:String,body:String});
+export const audits = collection('audit_logs',{actorId:Id,action:String,targetId:String,metadata:Mixed});
+export const settings = collection('platform_settings',{key:{type:String,unique:true},signatory:String,reviewTime:String,referralRewardPaise:Number,showPublicReviews:Boolean});
+export const coordinatorApplications=collection('coordinator_applications',{
+  userId:{type:Id,unique:true},fullName:String,email:String,mobileNumber:String,college:String,collegeKey:String,city:String,
+  branch:String,year:String,motivation:String,status:{type:String,index:true},feedback:String,reviewedBy:Id,reviewedAt:Date,
+  inviteCode:{type:String,unique:true,sparse:true},revision:Number,upiId:String,
+});
+coordinatorApplications.schema.index({collegeKey:1},{unique:true,partialFilterExpression:{status:'approved'}});
+
+export const referrals=collection('coordinator_referrals',{
+  userId:{type:Id,unique:true},coordinatorId:{type:Id,index:true},revision:Number,
+});
+export const referralRewards=collection('coordinator_rewards',{
+  userId:Id,coordinatorId:Id,paymentId:{type:Id,unique:true},testMode:Boolean,amountPaise:Number,
+  earnedAt:Date,reversedAt:Date,active:Boolean,
+});
+referralRewards.schema.index({userId:1,testMode:1,active:1},{unique:true,partialFilterExpression:{active:true}});
+referralRewards.schema.index({coordinatorId:1,testMode:1,earnedAt:1});
+export const coordinatorPayouts=collection('coordinator_payouts',{
+  coordinatorId:Id,month:String,testMode:Boolean,amountPaise:Number,reference:String,recordedBy:Id,upiId:String,recipientName:String,college:String,emailTo:String,emailStatus:String,emailNextAt:Date,emailAttempts:Number,emailFirstAt:Date,
+});
+coordinatorPayouts.schema.index({coordinatorId:1,testMode:1,createdAt:-1});
+coordinatorPayouts.schema.index({emailStatus:1,emailNextAt:1});
+export async function preparePayoutIndexes(){
+  try{await coordinatorPayouts.collection.dropIndex('coordinatorId_1_testMode_1_month_1');}
+  catch(error){if((error as {code?:number}).code!==27)throw error;}
+}
+coordinatorPayouts.schema.index({testMode:1,reference:1},{unique:true});
+export const models = Object.values(mongoose.models);
+export const transaction = <T>(work:()=>Promise<T>) => mongoose.connection.transaction(work);

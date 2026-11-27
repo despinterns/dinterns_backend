@@ -1,0 +1,283 @@
+import {Router,type Request,type Response} from 'express';
+import type {Model} from 'mongoose';
+import {z} from 'zod';
+import {users,sessions,domains,domainVersions,enrollments,offerLetters,submissions,evaluations,reviews,tickets,payments,certificates,certificateVersions,settings,transaction} from './models.js';
+import {audit,candidateName,date,duplicate,ensure,escaped,key,notify,pagination,send,string} from './http.js';
+import {decisions,stages,tracking} from './workflow.js';
+import {adminCommunication} from './communication.js';
+import {adminReconcile} from './payments.js';
+import {removeAsset,storeAsset,uploads,validateAsset} from './storage.js';
+import {certificatePdf,servePdf} from './documents.js';
+import {sameDate} from './certificate-edits.js';
+import {queueMail} from './email.js';
+
+import {adminCoordinators,rewardPaise} from './coordinators.js';
+
+export const admin=Router();
+admin.use('/coordinators',adminCoordinators);
+admin.use(decisions,adminCommunication);
+function filters(req:Request, search:string[], statusKey='status', domainKey?:string, dateKey='createdAt'){
+  const input=pagination.parse(req.query);
+  const filter:Record<string,unknown>={};
+  if(input.q)filter.$or=search.map(field=>({[field]:{$regex:escaped(input.q),$options:'i'}}));
+  if(input.status)filter[statusKey]=input.status;
+  if(input.domain&&domainKey)filter[domainKey]=input.domain;
+  if(input.category)filter.category=input.category;
+  if(input.from||input.to)filter[dateKey]={...(input.from?{$gte:input.from}:{}),...(input.to?{$lt:new Date(input.to.getTime()+86_400_000)}:{})};
+  return {filter,sort:(input.sort==='oldest'?1:-1) as 1|-1,page:input.page,limit:20};
+}
+async function listing(req:Request,res:Response,model:Model<Record<string,any>>,opts:ReturnType<typeof filters>,populate?:(items:Record<string,any>[])=>Promise<unknown>){
+  const {filter,sort,page,limit}=opts;
+  const [items,total]=await Promise.all([model.find(filter).sort({createdAt:sort,_id:sort}).skip((page-1)*limit).limit(limit).lean(),model.countDocuments(filter)]);
+  send(res,{items:populate?await populate(items):items,total,page,limit});
+}
+async function withEnrollment(rows:Record<string,any>[]){
+  const keys=rows.map(item=>item.enrollmentId);
+  const mapping=new Map((await enrollments.find({_id:{$in:keys}}).select('domainName domainId studentInternshipId applicationDetails startDate endDate certificateStatus certificatePaymentStatus').lean()).map(item=>[String(item._id),item]));
+  return rows.map(item=>({...item,enrollment:mapping.get(String(item.enrollmentId))}));
+}
+admin.get('/applications',(req,res)=>listing(req,res,enrollments,filters(req,['applicationDetails.fullName','applicationDetails.email','applicationDetails.mobileNumber','studentInternshipId','domainName','applicationDetails.college'],'applicationStatus','domainId','applicationDate')));
+admin.get('/applications/:id',async(req,res)=>{
+  const row=await enrollments.findById(key(req)).lean();ensure(row,404,'Application not found');send(res,row);
+});
+admin.get('/submissions',async(req,res)=>{
+  const opts=filters(req,['certificateName']);
+  const input=pagination.parse(req.query);
+  if(input.q||input.domain){
+    const expression=new RegExp(escaped(input.q),'i');
+    const match:Record<string,unknown>={...opts.filter};
+    delete match.$or;
+    const pipeline=[
+      {$match:match},
+      {$lookup:{from:'internship_enrollments',localField:'enrollmentId',foreignField:'_id',as:'enrollment'}},
+      {$unwind:'$enrollment'},
+      {$match:{...(input.domain?{'enrollment.domainId':new enrollments.base.Types.ObjectId(input.domain)}:{}),
+        ...(input.q?{$or:[{certificateName:expression},{'enrollment.applicationDetails.fullName':expression},{'enrollment.studentInternshipId':expression},{'enrollment.domainName':expression}]}:{})}},
+      {$facet:{items:[{$sort:{createdAt:opts.sort,_id:opts.sort}},{$skip:(opts.page-1)*opts.limit},{$limit:opts.limit}],count:[{$count:'total'}]}},
+    ];
+    const [result]=await submissions.aggregate(pipeline as import('mongoose').PipelineStage[]);
+    return send(res,{items:result.items,total:result.count[0]?.total??0,page:opts.page,limit:opts.limit});
+  }
+  return listing(req,res,submissions,opts,withEnrollment);
+});
+admin.get('/submissions/:id',async(req,res)=>{
+  const entry=await submissions.findById(key(req)).lean();ensure(entry,404,'Submission not found');
+  const [row,history,evaluation]=await Promise.all([enrollments.findById(entry.enrollmentId).lean(),submissions.find({enrollmentId:entry.enrollmentId}).sort({submissionVersion:-1}).lean(),evaluations.findOne({submissionId:entry._id}).lean()]);
+  send(res,{...entry,enrollment:row,history,evaluation});
+});
+const domainInput=z.object({
+  domainName:string(2,100),domainCode:string(2,8).regex(/^[A-Z0-9]+$/),category:string(2,80),description:string(10,2500),
+  totalTasks:z.coerce.number().int().min(2).max(20),
+  minimumRequiredTasks:z.coerce.number().int().min(2).max(20),status:z.enum(['active','inactive','archived']),
+}).strict().superRefine((value,ctx)=>{
+  if(value.minimumRequiredTasks>value.totalTasks) ctx.addIssue({code:'custom',path:['minimumRequiredTasks'],message:'Minimum tasks cannot exceed the total'});
+});
+admin.get('/domains',(req,res)=>listing(req,res,domains,filters(req,['domainName','domainCode','category'])));
+admin.get('/domain-options',async(_req,res)=>send(res,await domains.find().select('domainName domainCode').sort({domainName:1}).lean()));
+admin.get('/domains/:id',async(req,res)=>{
+  const entry=await domains.findById(key(req)).lean();ensure(entry,404,'Domain not found');
+  send(res,{...entry,versions:await domainVersions.find({domainId:entry._id}).sort({version:-1}).lean()});
+});
+async function saveDomain(req:Request,res:Response){
+  const id=req.params.id?key(req):null;
+  const existing=id?await domains.findById(id).select('+taskPdfPublicId').lean():null;
+  ensure(!id||existing,404,'Internship domain not found');
+  const input=domainInput.parse(req.body);
+  const files=req.files as Record<string,Express.Multer.File[]>|undefined;
+  const image=files?.image?.[0],tasks=files?.tasks?.[0];
+  ensure(id||(image&&tasks),400,'Upload an image and task PDF');
+  if(image)validateAsset(image,false);
+  if(tasks)validateAsset(tasks,true);
+  const assets:{id:string;pdf:boolean}[]=[];
+  try{
+    const media:Record<string,unknown>={};
+    const [imageUpload,taskUpload]=await Promise.allSettled([
+      image?storeAsset(image,false):undefined,
+      tasks?storeAsset(tasks,true):undefined,
+    ]);
+    if(imageUpload.status==='fulfilled'&&imageUpload.value){
+      const uploaded=imageUpload.value;
+      assets.push({id:uploaded.id,pdf:false});
+      Object.assign(media,{imagePublicId:uploaded.id,imageUrl:uploaded.url});
+    }
+    if(taskUpload.status==='fulfilled'&&taskUpload.value){
+      const uploaded=taskUpload.value;
+      assets.push({id:uploaded.id,pdf:true});
+      media.taskPdfPublicId=uploaded.id;
+    }
+    if(taskUpload.status==='rejected') throw taskUpload.reason;
+    if(imageUpload.status==='rejected') throw imageUpload.reason;
+    const row=await transaction(async()=>{
+      const fields={...input,...media,durationMonths:1};
+      const entry=id?await domains.findOneAndUpdate({_id:id,version:existing?.version,status:existing?.status},{$set:fields,$inc:{version:1}},{new:true}).select('+taskPdfPublicId')
+        :await domains.create({...fields,version:1,createdBy:req.account._id});
+      ensure(entry,409,'This domain changed. Refresh and retry');
+      const version=await domainVersions.create({
+        domainId:entry._id,version:entry.version,domainName:entry.domainName,domainCode:entry.domainCode,imageUrl:entry.imageUrl,
+        durationMonths:entry.durationMonths,totalTasks:entry.totalTasks,minimumRequiredTasks:entry.minimumRequiredTasks,taskPdfPublicId:entry.taskPdfPublicId,
+      });
+      await domains.updateOne({_id:entry._id},{$set:{currentVersion:version._id}});
+      await audit(req.account._id,id?'domain.update':'domain.create',entry._id,{version:entry.version});
+      return await domains.findById(entry._id).lean();
+    });
+    send(res,row,id?200:201);
+  }catch(error){
+    const uncertain=typeof (error as {hasErrorLabel?:unknown})?.hasErrorLabel==='function'&&(error as {hasErrorLabel:(label:string)=>boolean}).hasErrorLabel('UnknownTransactionCommitResult');
+    if(!uncertain) await Promise.allSettled(assets.map(asset=>removeAsset(asset.id,asset.pdf)));
+    if(duplicate(error,'domainCode'))ensure(false,409,'This domain code is already taken');
+    throw error;
+  }
+}
+admin.post('/domains',uploads,saveDomain);
+admin.patch('/domains/:id',uploads,saveDomain);
+admin.patch('/domains/:id/status',async(req,res)=>{
+  const {status}=z.object({status:z.enum(['active','inactive','archived'])}).strict().parse(req.body);
+  await transaction(async()=>{
+    const row=await domains.findByIdAndUpdate(key(req),{$set:{status}});
+    ensure(row,404,'Domain not found');
+    await audit(req.account._id,'domain.status',row._id,{status});
+  });
+  send(res,{status});
+});
+admin.delete('/domains/:id',async(req,res)=>{
+  await transaction(async()=>{
+    const row=await domains.findById(key(req));
+    ensure(row,404,'Domain not found');
+    if(req.query.permanent==='1'){
+      ensure(row.status==='archived'&&!await enrollments.exists({domainId:row._id}),409,'Only archived domains without enrollments can be deleted');
+      await domains.deleteOne({_id:row._id});
+      await domainVersions.deleteMany({domainId:row._id});
+      await audit(req.account._id,'domain.delete',row._id);
+    }else{
+      await domains.updateOne({_id:row._id},{$set:{status:'archived'}});
+      await audit(req.account._id,'domain.archive',row._id);
+    }
+  });
+  send(res,{status:req.query.permanent==='1'?'deleted':'archived'});
+});
+async function userCounts(rows:Record<string,any>[]){
+  const stats=await enrollments.aggregate([
+    {$match:{userId:{$in:rows.map(row=>row._id)}}},
+    {$group:{_id:'$userId',applied:{$sum:1},completed:{$sum:{$cond:[{$eq:['$submissionStatus','approved']},1,0]}}}},
+  ]);
+  const lookup=new Map(stats.map(row=>[String(row._id),row]));
+  return rows.map(row=>({...row,stats:lookup.get(String(row._id))??{applied:0,completed:0}}));
+}
+admin.get('/users',(req,res)=>listing(req,res,users,filters(req,['fullName','email','mobileNumber'],'accountStatus'),userCounts));
+admin.get('/users/:id',async(req,res)=>{
+  const user=await users.findById(key(req)).lean();ensure(user,404,'Account not found');
+  const [applications,transactions,issued]=await Promise.all([
+    enrollments.find({userId:user._id}).sort({createdAt:-1}).limit(20).lean(),
+    payments.find({userId:user._id}).sort({createdAt:-1}).limit(20).lean(),
+    certificates.find({userId:user._id}).sort({createdAt:-1}).limit(20).lean(),
+  ]);
+  send(res,{...user,applications,transactions,issued});
+});
+admin.patch('/users/:id/status',async(req,res)=>{
+  const {accountStatus}=z.object({accountStatus:z.enum(['active','suspended'])}).strict().parse(req.body);
+  await transaction(async()=>{
+    const target=await users.findOneAndUpdate({_id:key(req),role:{$in:['student','coordinator']}},{$set:{accountStatus},$inc:{sessionVersion:1}});
+    ensure(target,404,'Student not found');
+    await sessions.deleteMany({userId:target._id});
+    await audit(req.account._id,'user.'+accountStatus,target._id);
+  });
+  send(res,{accountStatus});
+});
+admin.get('/reviews',(req,res)=>listing(req,res,reviews,filters(req,['displayName','domainName','text'],'moderation'),withEnrollment));
+admin.patch('/reviews/:id/moderation',async(req,res)=>{
+  const {moderation}=z.object({moderation:z.enum(['approved','hidden','removed'])}).strict().parse(req.body);
+  await transaction(async()=>{
+    const row=await reviews.findOneAndUpdate({_id:key(req),...(moderation==='approved'?{consent:true}:{})},{$set:{moderation}});
+    ensure(row,409,'Review is missing or publication consent was withheld');
+    await audit(req.account._id,'review.moderation',row._id,{moderation});
+  });
+  send(res,{moderation});
+});
+admin.get('/support/tickets',(req,res)=>listing(req,res,tickets,filters(req,['studentName','ticketId','subject'])));
+admin.get('/payments',(req,res)=>listing(req,res,payments,filters(req,['candidateName','studentInternshipId','domainName','gatewayOrderId','gatewayPaymentId']),withEnrollment));
+admin.get('/payments/:id',async(req,res)=>{
+  const item=await payments.findById(key(req)).lean();ensure(item,404,'Payment not found');send(res,(await withEnrollment([item]))[0]);
+});
+admin.post('/payments/:id/reconcile',adminReconcile);
+admin.get('/certificates',(req,res)=>listing(req,res,certificates,filters(req,['candidateName','certificateId','domainName'],'status',undefined,'issueDate'),withEnrollment));
+admin.get('/certificates/:id',async(req,res)=>{
+  const row=await certificates.findById(key(req)).lean();ensure(row,404,'Certificate not found');
+  const enrollment=await enrollments.findById(row.enrollmentId).select('durationMonths').lean();
+  send(res,{...row,datesFixed:enrollment?.durationMonths===1,history:await certificateVersions.find({enrollmentId:row.enrollmentId}).sort({documentVersion:-1}).lean()});
+});
+admin.get('/certificates/:id/pdf',async(req,res)=>{
+  ensure(req.get('X-DInterns')==='web',403,'Open the preview from the dashboard');
+  const row=await certificates.findOne({_id:key(req),status:'issued'}).lean();ensure(row,404,'Active certificate not found');
+  const pdf=await certificatePdf(row);
+  await audit(req.account._id,'certificate.preview',row._id);
+  servePdf(req,res,pdf,'DInterns-Certificate');
+});
+admin.post('/certificates/:id/revoke',async(req,res)=>{
+  const {reason}=z.object({reason:string(3,2000)}).strict().parse(req.body);
+  await transaction(async()=>{
+    const fields={status:'revoked',revokedAt:new Date(),revocationReason:reason};
+    const row=await certificates.findOneAndUpdate({_id:key(req),status:'issued'},{$set:fields});
+    ensure(row,409,'Certificate is unavailable or already revoked');
+    await certificateVersions.updateOne({enrollmentId:row.enrollmentId,documentVersion:row.documentVersion},{$set:fields});
+    await enrollments.updateOne({_id:row.enrollmentId},{$set:{certificateStatus:'revoked'}});
+    await notify(row.userId,'Certificate revoked',reason,tracking(row.enrollmentId));
+    await audit(req.account._id,'certificate.revoke',row._id,{reason});
+  });
+  send(res,{status:'revoked'});
+});
+admin.post('/certificates/:id/reissue',async(req,res)=>{
+  const input=z.object({candidateName,reason:string(3,2000),startDate:date.optional(),endDate:date.optional()}).strict().parse(req.body);
+  await transaction(async()=>{
+    const row=await certificates.findById(key(req));ensure(row,404,'Certificate not found');
+    ensure(await payments.exists({_id:row.paymentId,status:'paid'}),409,'A paid enrollment is required to reissue a certificate');
+    const enrollment=await enrollments.findById(row.enrollmentId).select('durationMonths latestSubmissionId');
+    ensure(enrollment?.durationMonths!==1||(!input.startDate&&!input.endDate),400,'Joining and end dates are fixed for one-month internships');
+    const startDate=input.startDate??row.startDate,endDate=input.endDate??row.endDate;
+    ensure(endDate>=startDate,400,'The end date must follow the start date');
+    const datesChanged=!sameDate(startDate,row.startDate)||!sameDate(endDate,row.endDate);
+    const evaluation=row.performance||!enrollment?.latestSubmissionId?null:await submissions.findOne({_id:enrollment.latestSubmissionId,status:'approved'}).select('performance');
+    const fields={candidateName:input.candidateName,issueDate:datesChanged?endDate:row.issueDate,startDate,endDate,documentVersion:row.documentVersion+1,status:'issued',correctionReason:input.reason,performance:row.performance??evaluation?.performance};
+    const {_id,createdAt,updatedAt,revokedAt,revocationReason,...base}=row.toObject();
+    await certificateVersions.updateOne({enrollmentId:row.enrollmentId,documentVersion:row.documentVersion,status:'issued'},{$set:{status:'superseded'}});
+    await certificateVersions.create({...base,...fields});
+    await certificates.updateOne({_id:row._id},{$set:fields,$unset:{revokedAt:1,revocationReason:1}});
+    if(datesChanged)await offerLetters.updateOne({enrollmentId:row.enrollmentId},{$set:{issueDate:startDate}});
+    await enrollments.updateOne({_id:row.enrollmentId},{$set:{certificateStatus:'issued'}});
+    await notify(row.userId,'Certificate reissued','Your corrected certificate is available.',tracking(row.enrollmentId));
+    await queueMail(row.userId,'certificates','Your corrected DInterns certificate is ready',{lines:['Your revised '+row.domainName+' certificate is available.','Certificate ID: '+row.certificateId],href:tracking(row.enrollmentId),action:'View Internship Documents'});
+    await audit(req.account._id,'certificate.reissue',row._id,{version:fields.documentVersion,reason:input.reason});
+  });
+  send(res,{status:'issued'});
+});
+admin.get('/settings',async(_req,res)=>send(res,(await settings.findOne({key:'main'}).lean())??{}));
+admin.patch('/settings',async(req,res)=>{
+  const input=z.object({signatory:string(3,100),reviewTime:string(0,150).default(''),referralRewardPaise:rewardPaise.optional(),showPublicReviews:z.boolean().optional()}).strict().parse(req.body);
+  await transaction(async()=>{
+    await settings.updateOne({key:'main'},{$set:input},{upsert:true});
+    await audit(req.account._id,'platform.settings','main');
+  });
+  send(res,input);
+});
+function series(model:Model<Record<string,any>>,expression:string,format:string,filter:Record<string,unknown>={},sum:unknown=1){
+  return model.aggregate([{$match:filter},{$group:{_id:{$dateToString:{date:expression,format}},value:{$sum:sum}}},{$sort:{_id:-1}},{$limit:30},{$sort:{_id:1}}]);
+}
+admin.get('/dashboard',async(_req,res)=>{
+  const counts=await Promise.all([
+    users.countDocuments(),domains.countDocuments(),domains.countDocuments({status:'active'}),enrollments.countDocuments(),
+    enrollments.countDocuments({applicationStatus:'pending'}),enrollments.countDocuments({applicationStatus:'approved'}),enrollments.countDocuments({applicationStatus:'rejected'}),
+    enrollments.countDocuments({internshipStatus:{$in:[stages.rules,stages.active,stages.reviewing,stages.revision]}}),
+    submissions.countDocuments({status:'pending'}),enrollments.countDocuments({submissionStatus:'approved'}),
+    certificates.countDocuments({status:'issued'}),enrollments.countDocuments({certificatePaymentStatus:'paid'}),
+    payments.countDocuments({status:'paid'}),payments.aggregate([{$match:{status:'paid'}},{$group:{_id:null,value:{$sum:{$subtract:['$amountInPaise',{$ifNull:['$refundAmount',0]}]}}}}]),
+    tickets.countDocuments({status:{$nin:['Resolved','Closed']}}),reviews.aggregate([{$group:{_id:null,value:{$avg:'$rating'}}}]),
+  ]);
+  const names=['Registered users','Internship domains','Active domains','Applications','Pending applications','Approved applications','Rejected applications','Active interns','Pending submissions','Completed internships','Certificates issued','Certificates unlocked','Successful payments','Certificate revenue','Pending support requests','Average rating'];
+  const [registrations,applications,popularity,approval,issuance,revenue]=await Promise.all([
+    series(users,'$createdAt','%Y-%m-%d'),series(enrollments,'$createdAt','%Y-%m'),
+    enrollments.aggregate([{$group:{_id:'$domainCode',value:{$sum:1}}},{$sort:{value:-1}},{$limit:12}]),
+    enrollments.aggregate([{$group:{_id:'$applicationStatus',value:{$sum:1}}}]),
+    series(certificates,'$issueDate','%Y-%m'),series(payments,'$verifiedAt','%Y-%m',{status:'paid'},{$subtract:['$amountInPaise',{$ifNull:['$refundAmount',0]}]}),
+  ]);
+  send(res,{stats:names.map((label,index)=>({label,value:index===13?((counts[13] as any[])[0]?.value??0)/100:index===15?(counts[15] as any[])[0]?.value??0:counts[index]})),
+    charts:{'Daily registrations':registrations,'Monthly applications':applications,'Domain popularity':popularity,'Application decisions':approval,'Certificates issued':issuance,'Monthly revenue (₹)':revenue.map(row=>({...row,value:row.value/100}))}});
+});

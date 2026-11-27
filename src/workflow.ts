@@ -1,0 +1,353 @@
+import {randomInt} from 'node:crypto';
+import {Router,type Request} from 'express';
+import {z} from 'zod';
+import {config,rulesVersion} from './config.js';
+import {domains,enrollments,domainVersions,notifications,offerLetters,submissions,evaluations,reviews,certificates,certificateVersions,payments,transaction,users,certificatePerformance} from './models.js';
+import {audit,candidateName,duplicate,email,ensure,key,notify,oid,send,signatory,string} from './http.js';
+import {accountView} from './auth.js';
+import {certificatePdf,offerPdf,recommendationPdf,servePdf} from './documents.js';
+import {changeCertificateName,reviseCertificate,shiftCalendarMonth} from './certificate-edits.js';
+import {fetchTask} from './storage.js';
+import {queueMail} from './email.js';
+
+export const stages={
+  pending:'Under Review', rejected:'Rejected', rules:'Rules Acceptance Pending', active:'Internship In Progress',
+  reviewing:'Submission Under Review', revision:'Revision Required', denied:'Submission Rejected',
+  payment:'Certificate Unlock Pending', review:'Review Pending', available:'Certificate Available', complete:'Completed',
+} as const;
+export const tracking=(id:unknown)=>'/student/internships/'+id;
+const openFilter={status:'active'};
+const domainSelect='_id domainName domainCode category description imageUrl totalTasks minimumRequiredTasks';
+const indiaOffset=330*60_000;
+const indiaDate=(instant:Date)=>{
+  const local=new Date(instant.getTime()+indiaOffset);
+  return new Date(Date.UTC(local.getUTCFullYear(),local.getUTCMonth(),local.getUTCDate()));
+};
+export function internshipTerm(applicationDate:Date){
+  const startDate=indiaDate(applicationDate);
+  const endDate=shiftCalendarMonth(startDate,1);
+  return {startDate,endDate,durationMonths:1};
+}
+export const publicDomains=Router();
+publicDomains.get('/',async(_req,res)=>send(res,await domains.find(openFilter).select(domainSelect).sort({domainName:1}).lean()));
+publicDomains.get('/:id',async(req,res)=>{
+  const domain=await domains.findOne({_id:key(req),...openFilter}).select(domainSelect).lean();
+  ensure(domain,404,'This internship is unavailable');send(res,domain);
+});
+export async function enrollment(req:Request){
+  const row=await enrollments.findOne({_id:key(req),userId:req.account._id}).lean();
+  ensure(row,404,'Internship enrollment not found');return row;
+}
+const dateNow=()=>new Date();
+export async function studentStats(userId:string){
+  const counts=await enrollments.aggregate([
+    {$match:{userId: new (enrollments.base.Types.ObjectId)(String(userId))}},
+    {$group:{_id:null,applied:{$sum:1},pending:{$sum:{$cond:[{$eq:['$applicationStatus','pending']},1,0]}},
+      active:{$sum:{$cond:[{$in:['$internshipStatus',[stages.rules,stages.active,stages.reviewing,stages.revision]]},1,0]}},
+      completed:{$sum:{$cond:[{$eq:['$submissionStatus','approved']},1,0]}},
+      unlocked:{$sum:{$cond:[{$eq:['$certificatePaymentStatus','paid']},1,0]}}}},
+  ]);
+  return counts[0]??{applied:0,pending:0,active:0,completed:0,unlocked:0};
+}
+export const student=Router();
+student.get('/dashboard',async(req,res)=>{
+  const [stats,recent]=await Promise.all([studentStats(req.account._id),enrollments.find({userId:req.account._id}).sort({updatedAt:-1}).limit(5).lean()]);
+  send(res,{stats,recent});
+});
+student.get('/profile',async(req,res)=>{
+  const [stats,ids]=await Promise.all([studentStats(req.account._id),enrollments.find({userId:req.account._id}).select('studentInternshipId domainName').sort({createdAt:-1}).lean()]);
+  send(res,{...accountView(req.account),stats,ids});
+});
+student.patch('/profile',async(req,res)=>{
+  const input=z.object({fullName:candidateName,email:email.optional(),currentPassword:z.string().max(100).optional()}).strict().parse(req.body);
+  const update:Record<string,unknown>={fullName:input.fullName};
+  const user=await users.findById(req.account._id).select('+passwordHash');
+  ensure(user,404,'Account unavailable');
+  if(input.email&&input.email!==user.email){
+    const bcrypt=(await import('bcryptjs')).default;
+    ensure(input.currentPassword&&await bcrypt.compare(input.currentPassword,user.passwordHash),403,'Confirm your password to change your email');
+    Object.assign(update,{email:input.email,emailVerified:false});
+  }
+  try{
+    const result=await users.updateOne({_id:user._id,passwordHash:user.passwordHash},{$set:update});
+    ensure(result.matchedCount,409,'Your account changed. Sign in and try again');
+  }catch(error){if(duplicate(error)) ensure(false,409,'This email is already in use');throw error;}
+  send(res,{updated:true});
+});
+const application=z.object({
+  domainId:oid,fullName:candidateName,email,gender:z.enum(['Woman','Man','Non-binary','Other','Prefer not to say']),
+  college:string(2,150),course:string(2,100),courseYear:string(1,40),
+}).strict();
+student.post('/applications',async(req,res)=>{
+  const input=application.parse(req.body);
+  for(let attempt=0;attempt<8;attempt++){
+    try{
+      const row=await transaction(async()=>{
+        const domain=await domains.findOne({_id:input.domainId,...openFilter});
+        ensure(domain,409,'This domain is closed to applications');
+        await domains.updateOne({_id:domain._id},{$inc:{applicationCount:1}},{timestamps:false});
+        const {domainId,...details}=input;
+        const id='DI/'+domain.domainCode+'/'+randomInt(1_000_000).toString().padStart(6,'0');
+        const applicationDate=dateNow();
+        const row=await enrollments.create({
+          ...internshipTerm(applicationDate),
+          userId:req.account._id,domainId,domainVersionId:domain.currentVersion,domainName:domain.domainName,domainCode:domain.domainCode,
+          imageUrl:domain.imageUrl,totalTasks:domain.totalTasks,minimumRequiredTasks:domain.minimumRequiredTasks,
+          taskVersion:domain.version,studentInternshipId:id,applicationDetails:{...details,mobileNumber:req.account.mobileNumber},
+          active:true,applicationStatus:'pending',internshipStatus:stages.pending,applicationDate,submissionVersion:0,
+        });
+        await notify(req.account._id,'Application submitted',domain.domainName+' is under review.',tracking(row._id));
+        return row;
+      });
+      return send(res,row,201);
+    }catch(error){
+      if(duplicate(error,'studentInternshipId')) continue;
+      if(duplicate(error,'domainId')) ensure(false,409,'You already have an application for this internship');
+      throw error;
+    }
+  }
+  ensure(false,503,'An internship ID could not be reserved. Please retry');
+});
+student.get('/enrollments',async(req,res)=>{
+  const page=z.coerce.number().int().min(1).max(10000).default(1).parse(req.query.page);
+  const filter={userId:req.account._id};
+  const [items,total]=await Promise.all([enrollments.find(filter).sort({createdAt:-1}).skip((page-1)*20).limit(20).lean(),enrollments.countDocuments(filter)]);
+  send(res,{items,total,page,limit:20});
+});
+student.get('/enrollments/:id',async(req,res)=>{
+  const row=await enrollment(req);
+  const [history,certificate,payment]=await Promise.all([
+    submissions.find({enrollmentId:row._id}).sort({submissionVersion:-1}).lean(),
+    certificates.findOne({enrollmentId:row._id}).select('status issueDate certificateId documentVersion candidateName startDate endDate').lean(),
+    payments.findOne({enrollmentId:row._id}).select('status amountInPaise').lean(),
+  ]);
+  send(res,{...row,history,certificate,payment});
+});
+student.post('/enrollments/:id/accept-rules',async(req,res)=>{
+  z.object({accepted:z.literal(true),version:z.literal(rulesVersion)}).strict().parse(req.body);
+  const row=await enrollment(req);
+  await transaction(async()=>{
+    const changed=await enrollments.findOneAndUpdate({_id:row._id,internshipStatus:stages.rules},{$set:{rulesAcceptedAt:dateNow(),rulesVersion,internshipStatus:stages.active}});
+    ensure(changed,409,'Rules are unavailable or already accepted');
+    await notify(row.userId,'Offer letter available','Download your personalized offer letter.',tracking(row._id));
+    await queueMail(row.userId,'internships','Your DInterns offer letter is ready',{
+      lines:['Your personalized offer letter for '+row.domainName+' is ready to download.','Student Internship ID: '+row.studentInternshipId],href:tracking(row._id),action:'Download Offer Letter',
+    });
+  });
+  send(res,{accepted:true});
+});
+function requireDocumentHeader(req:Request){ensure(req.get('X-DInterns')==='web',403,'Open the document from your dashboard');}
+student.get('/enrollments/:id/offer-letter',async(req,res)=>{
+  requireDocumentHeader(req);
+  const row=await enrollment(req);
+  ensure(row.rulesAcceptedAt&&row.startDate&&row.endDate,409,'Accept the internship rules first');
+  const data=await transaction(async()=>{
+    const current=await enrollments.findById(row._id);
+    ensure(current,404,'Internship enrollment not found');
+    let letter=await offerLetters.findOne({enrollmentId:row._id});
+    if(!letter){
+      const now=dateNow();
+      letter=await offerLetters.create({
+        enrollmentId:row._id,candidateName:current.applicationDetails.fullName,domainName:current.domainName,
+        studentInternshipId:current.studentInternshipId,startDate:current.startDate,endDate:current.endDate,durationWeeks:current.durationWeeks,durationMonths:current.durationMonths,
+        issueDate:now,signatory:await signatory(),reference:'OL/'+current.studentInternshipId,
+      });
+      await enrollments.updateOne({_id:row._id},{$set:{offerLetterIssuedAt:now}});
+    }
+    const certificate=await certificates.findOne({enrollmentId:row._id}).select('candidateName startDate endDate -_id').lean();
+    return {...letter.toObject(),...certificate};
+  });
+  const pdf=await offerPdf(data);
+  await transaction(async()=>{
+    const result=await enrollments.updateOne({_id:row._id,offerLetterAccessedAt:{$exists:false}},{$set:{offerLetterAccessedAt:dateNow()}});
+    if(result.modifiedCount) await notify(row.userId,'Task document available','Your internship tasks are ready to download.',tracking(row._id));
+    await audit(row.userId,'offer.access',row._id);
+  });
+  servePdf(req,res,pdf,'DInterns-Offer-Letter');
+});
+student.get('/enrollments/:id/tasks',async(req,res)=>{
+  requireDocumentHeader(req);
+  const row=await enrollment(req);
+  ensure(row.offerLetterAccessedAt,409,'Access your offer letter first');
+  const version=await domainVersions.findById(row.domainVersionId).select('+taskPdfPublicId');
+  ensure(version?.taskPdfPublicId,404,'The task document is unavailable');
+  const bytes=await fetchTask(version.taskPdfPublicId);
+  await transaction(async()=>{
+    await enrollments.updateOne({_id:row._id,taskDocumentAccessedAt:{$exists:false}},{$set:{taskDocumentAccessedAt:dateNow()}});
+    await audit(row.userId,'tasks.access',row._id);
+  });
+  servePdf(req,res,bytes,'DInterns-Tasks-v'+row.taskVersion);
+});
+const webLink=z.string().trim().max(2048).transform((value,ctx)=>{
+  const url=URL.parse(value);
+  if(!/^https?:\/\//i.test(value)||!url?.hostname||url.username||url.password){
+    ctx.addIssue({code:'custom',message:'Enter a valid HTTP or HTTPS link without embedded credentials'});
+    return z.NEVER;
+  }
+  return url.href;
+});
+function projectLinkKey(value:string){
+  const url=new URL(value);
+  if(url.host==='github.com'&&/^\/[\w-]+\/[\w.-]+\/?$/.test(url.pathname)){
+    return 'github.com'+url.pathname.toLowerCase().replace(/\/$/,'').replace(/\.git$/,'');
+  }
+  return value;
+}
+student.post('/enrollments/:id/submissions',async(req,res)=>{
+  const input=z.object({certificateName:candidateName,taskLinks:z.array(webLink).min(2).max(20),linkedinPostLink:webLink.optional(),confirmed:z.literal(true)}).strict().parse(req.body);
+  const row=await enrollment(req);
+  ensure(new Set(input.taskLinks.map(projectLinkKey)).size===input.taskLinks.length,400,'Submit distinct project links');
+  ensure(input.taskLinks.length>=row.minimumRequiredTasks&&input.taskLinks.length<=row.totalTasks,400,'Submit between '+row.minimumRequiredTasks+' and '+row.totalTasks+' tasks');
+  ensure(input.linkedinPostLink||row.linkedinAlternative,400,'Provide an offer-letter link or request an alternative through support');
+  const result=await transaction(async()=>{
+    const updated=await enrollments.findOneAndUpdate({_id:row._id,submissionVersion:row.submissionVersion,internshipStatus:{$in:[stages.active,stages.revision]},taskDocumentAccessedAt:{$exists:true}},{$inc:{submissionVersion:1},$set:{internshipStatus:stages.reviewing,submissionStatus:'pending'}},{new:true});
+    ensure(updated,409,'This internship is not ready for submission');
+    const submission=await submissions.create({
+      enrollmentId:row._id,userId:row.userId,certificateName:input.certificateName,taskLinks:input.taskLinks,
+      linkedinPostLink:input.linkedinPostLink,linkedinAlternative:row.linkedinAlternative,submissionVersion:updated.submissionVersion,status:'pending',submittedAt:dateNow(),
+    });
+    await enrollments.updateOne({_id:row._id},{$set:{latestSubmissionId:submission._id}});
+    await notify(row.userId,'Submission received','Your projects are awaiting evaluation.',tracking(row._id));
+    const admins=await users.find({role:'admin',accountStatus:'active'}).select('_id').lean();
+    if(admins.length) await notifications.insertMany(admins.map(admin=>({userId:admin._id,title:'Projects ready for review',body:row.studentInternshipId,href:'/admin/submissions?record='+submission._id})));
+    return submission;
+  });
+  send(res,result,201);
+});
+
+export const reviewForm=z.object({
+  rating:z.coerce.number().int().min(1).max(5),text:string(5,2000),experience:string(3,2000),suggestions:string(0,2000).default(''),consent:z.boolean().default(false),
+}).strict();
+export async function issueCertificate(row:Record<string,any>,actorId:unknown){
+  const payment=await payments.findOne({enrollmentId:row._id,status:'paid'});
+  const project=await submissions.findOne({_id:row.latestSubmissionId,status:'approved'});
+  ensure(payment&&project&&row.startDate&&row.endDate,409,'Certificate requirements are incomplete');
+  const fields={enrollmentId:row._id,userId:row.userId,certificateId:row.studentInternshipId,candidateName:project.certificateName,
+    domainName:row.domainName,startDate:row.startDate,endDate:row.endDate,issueDate:dateNow(),documentVersion:1,paymentId:payment._id,status:'issued',signatory:await signatory(),performance:project.performance};
+  const certificate=await certificates.create(fields);
+  await certificateVersions.create(fields);
+  await enrollments.updateOne({_id:row._id},{$set:{internshipStatus:stages.available,certificateStatus:'issued'}});
+  await notify(row.userId,'Certificate available','Your completion certificate is ready to download.',tracking(row._id));
+  await queueMail(row.userId,'certificates','Your internship certificate is ready',{
+    lines:['Congratulations on completing your '+row.domainName+' internship. Your certificate and letter of recommendation are ready.','Certificate ID: '+certificate.certificateId],
+    href:tracking(row._id),action:'View Internship Documents',
+  });
+  await audit(actorId,'certificate.issue',certificate._id);
+}
+student.post('/enrollments/:id/review',async(req,res)=>{
+  const input=reviewForm.parse(req.body);
+  const row=await enrollment(req);
+  await transaction(async()=>{
+    const changed=await enrollments.findOneAndUpdate({_id:row._id,internshipStatus:stages.review,certificatePaymentStatus:'paid'},{$set:{reviewSubmitted:true}});
+    ensure(changed,409,'A verified certificate payment is required before submitting a review');
+    await reviews.create({...input,enrollmentId:row._id,userId:row.userId,displayName:row.applicationDetails.fullName,domainName:row.domainName,moderation:'pending'});
+    await issueCertificate(row,req.account._id);
+  });
+  send(res,{available:true},201);
+});
+student.patch('/enrollments/:id/certificate/name',changeCertificateName);
+student.get(['/enrollments/:id/certificate','/enrollments/:id/recommendation-letter'],async(req,res)=>{
+  requireDocumentHeader(req);
+  const recommendation=req.path.endsWith('/recommendation-letter');
+  const row=await enrollment(req);
+  const certificate=await certificates.findOne({enrollmentId:row._id,status:'issued'}).lean();
+  ensure(certificate&&(row.reviewSubmitted||row.reviewAssistance),404,'A valid certificate is not available');
+  const paid={_id:certificate.paymentId,enrollmentId:row._id,status:'paid'};
+  ensure(await payments.exists(paid),404,'A valid certificate is not available');
+  const pdf=await (recommendation?recommendationPdf:certificatePdf)(certificate);
+  await transaction(async()=>{
+    const stillValid=await certificates.exists({_id:certificate._id,status:'issued',documentVersion:certificate.documentVersion});
+    ensure(stillValid&&await payments.exists(paid),409,'The certificate changed. Refresh before downloading');
+    if(!recommendation)await enrollments.updateOne({_id:row._id,internshipStatus:stages.available},{$set:{internshipStatus:stages.complete,completedAt:dateNow()}});
+    await audit(row.userId,recommendation?'recommendation.access':'certificate.access',certificate._id);
+  });
+  servePdf(req,res,pdf,recommendation?'DInterns-Letter-of-Recommendation':'DInterns-Certificate');
+});
+
+export const decisions=Router();
+decisions.post('/applications/:id/approve',async(req,res)=>{
+  z.object({}).strict().parse(req.body??{});
+  await transaction(async()=>{
+    const row=await enrollments.findOne({_id:key(req),applicationStatus:'pending'});
+    ensure(row,409,'Application has already been reviewed');
+    const term=internshipTerm(row.applicationDate);
+    const changed=await enrollments.updateOne({_id:row._id,applicationStatus:'pending'},{$set:{
+      ...term,applicationStatus:'approved',internshipStatus:stages.rules,approvedAt:dateNow(),approvedBy:req.account._id,
+    }});
+    ensure(changed.modifiedCount,409,'Application has already been reviewed');
+    await notify(row.userId,'Application approved','Review and accept your internship guidelines.',tracking(row._id));
+    await queueMail(row.userId,'internships','Your internship application was approved',{
+      lines:['Congratulations! Your application for '+row.domainName+' has been approved.','Accept the internship guidelines in your dashboard to unlock your offer letter.'],
+      href:tracking(row._id),action:'Open Internship Dashboard',
+    });
+    await audit(req.account._id,'application.approve',row._id,term);
+  });
+  send(res,{updated:true});
+});
+decisions.post('/applications/:id/reject',async(req,res)=>{
+  const {reason,reapply}=z.object({reason:string(3,2000),reapply:z.boolean().default(false)}).strict().parse(req.body);
+  await transaction(async()=>{
+    const row=await enrollments.findOneAndUpdate({_id:key(req),applicationStatus:'pending'},{$set:{applicationStatus:'rejected',internshipStatus:stages.rejected,decisionReason:reason,active:!reapply}});
+    ensure(row,409,'Application has already been reviewed');
+    await notify(row.userId,'Application rejected',reason,tracking(row._id));
+    await audit(req.account._id,'application.reject',row._id,{reason,reapply});
+  });
+  send(res,{updated:true});
+});
+decisions.post('/applications/:id/linkedin-alternative',async(req,res)=>{
+  const {instructions}=z.object({instructions:string(5,1000)}).strict().parse(req.body);
+  await transaction(async()=>{
+    const row=await enrollments.findOneAndUpdate({_id:key(req),applicationStatus:'approved',internshipStatus:{$in:[stages.rules,stages.active,stages.revision]}},{$set:{linkedinAlternative:instructions}});
+    ensure(row,409,'The internship is not eligible for a LinkedIn alternative');
+    await notify(row.userId,'LinkedIn alternative approved',instructions,tracking(row._id));
+    await audit(req.account._id,'application.linkedin_alternative',row._id,{instructions});
+  });
+  send(res,{updated:true});
+});
+decisions.post('/applications/:id/review-assistance',async(req,res)=>{
+  const {reason}=z.object({reason:string(5,1000)}).strict().parse(req.body);
+  await transaction(async()=>{
+    const row=await enrollments.findOneAndUpdate({_id:key(req),internshipStatus:stages.review,certificatePaymentStatus:'paid'},{$set:{reviewAssistance:{reason,actorId:req.account._id,at:dateNow()}}});
+    ensure(row,409,'This enrollment is not eligible for review assistance');
+    await issueCertificate(row,req.account._id);
+    await audit(req.account._id,'certificate.review_assistance',row._id,{reason});
+  });
+  send(res,{updated:true});
+});
+decisions.post('/submissions/:id/review',async(req,res)=>{
+  const input=z.object({decision:z.enum(['approved','rejected','revision']),feedback:string(3,2000),
+    tasks:z.array(z.enum(['Accepted','Rejected','Needs Improvement'])).min(2).max(20),performance:z.enum(certificatePerformance).optional(),
+  }).strict().parse(req.body);
+  await transaction(async()=>{
+    const work=await submissions.findOne({_id:key(req),status:'pending'});
+    ensure(work,409,'Submission has already been reviewed');
+    const row=await enrollments.findOne({_id:work.enrollmentId,latestSubmissionId:work._id,internshipStatus:stages.reviewing});
+    ensure(row,409,'This submission is no longer awaiting review');
+    ensure(input.tasks.length===work.taskLinks.length,400,'Evaluate each submitted project');
+    if(input.decision==='approved'){
+      ensure(input.tasks.filter(task=>task==='Accepted').length>=row.minimumRequiredTasks,400,'Accept at least '+row.minimumRequiredTasks+' tasks before approving');
+      ensure(input.performance,400,'Choose Good or Excellent before approving');
+    }else ensure(!input.performance,400,'Performance can be assigned only when approving');
+    await evaluations.create({submissionId:work._id,reviewedBy:req.account._id,...input});
+    await submissions.updateOne({_id:work._id},{$set:{status:input.decision,feedback:input.feedback,reviewedBy:req.account._id,reviewedAt:dateNow(),performance:input.performance}});
+    const outcome={approved:stages.payment,rejected:stages.denied,revision:stages.revision}[input.decision];
+    await enrollments.updateOne({_id:row._id},{$set:{internshipStatus:outcome,submissionStatus:input.decision}});
+    await notify(row.userId,outcome,input.feedback,tracking(row._id));
+    await audit(req.account._id,'submission.'+input.decision,work._id);
+  });
+  send(res,{updated:true});
+});
+decisions.patch('/submissions/:id/performance',async(req,res)=>{
+  const {performance}=z.object({performance:z.enum(certificatePerformance)}).strict().parse(req.body);
+  await transaction(async()=>{
+    const work=await submissions.findOneAndUpdate({_id:key(req),status:'approved',performance:{$nin:certificatePerformance}},{$set:{performance}});
+    ensure(work,409,'Only an approved submission without a performance rating can be rated here');
+    const row=await enrollments.findOneAndUpdate({_id:work.enrollmentId,latestSubmissionId:work._id},{$set:{updatedAt:dateNow()}});
+    ensure(row,409,'This submission is no longer the latest review');
+    await evaluations.updateOne({submissionId:work._id},{$set:{performance}});
+    const certificate=await certificates.findOne({enrollmentId:row._id,status:'issued'});
+    if(certificate)await reviseCertificate(certificate,{performance},'Performance assigned by the task reviewer',undefined,req.account._id);
+    await audit(req.account._id,'submission.performance',work._id,{performance});
+  });
+  send(res,{updated:true});
+});

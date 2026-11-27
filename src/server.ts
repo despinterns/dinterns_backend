@@ -1,0 +1,28 @@
+import mongoose from 'mongoose';
+import {createApp} from './app.js';
+import {config} from './config.js';
+import {startPayoutEmailWorker} from './payout-email.js';
+import {startEmailWorker} from './email.js';
+import {startRetentionWorker} from './retention.js';
+import {models,preparePayoutIndexes} from './models.js';
+
+async function main(){
+  await mongoose.connect(config.MONGODB_URI,{serverSelectionTimeoutMS:12000,maxPoolSize:20});
+  await Promise.all(models.map(model=>model.init()));
+  await preparePayoutIndexes();
+  const stopPayoutEmailWorker=startPayoutEmailWorker();
+  const stopEmailWorker=startEmailWorker();
+  const stopRetentionWorker=startRetentionWorker();
+  const server=createApp().listen(config.PORT,()=>console.log('DInterns API listening on '+config.PORT));
+  server.requestTimeout=60_000;
+  const shutdown=()=>{
+    stopPayoutEmailWorker();
+    stopEmailWorker();
+    stopRetentionWorker();
+    const timer=setTimeout(()=>process.exit(1),15_000);timer.unref();
+    server.close(()=>{void mongoose.disconnect().then(()=>process.exit(0));});
+  };
+  process.on('SIGINT',shutdown);
+  process.on('SIGTERM',shutdown);
+}
+main().catch(error=>{console.error('DInterns API startup failed',error?.name,error?.message?.includes('environment')?'Environment validation failed':'Check environment and MongoDB connectivity');process.exit(1);});

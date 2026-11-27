@@ -1,0 +1,611 @@
+import assert from 'node:assert/strict';
+import {after,before,test} from 'node:test';
+import {createHash,createHmac} from 'node:crypto';
+import mongoose from 'mongoose';
+import {MongoMemoryReplSet} from 'mongodb-memory-server';
+import supertest from 'supertest';
+
+const origin='http://localhost:5173';
+const secret='webhook-test-key';
+Object.assign(process.env,{
+  NODE_ENV:'test',MONGODB_URI:'mongodb://127.0.0.1:27017/dinterns',JWT_SECRET:'test-access-key-with-at-least-32-characters',
+  JWT_REFRESH_SECRET:'test-refresh-key-with-at-least-32-characters',FRONTEND_URL:origin,
+  CLOUDINARY_CLOUD_NAME:'test-cloud',CLOUDINARY_API_KEY:'test-key',CLOUDINARY_API_SECRET:'test-secret',
+  RESEND_API_KEY:'re_test_dinterns_local_fixture',RESEND_INBOUND_API_KEY:'re_test_inbox_fixture',
+  RESEND_WEBHOOK_SECRET:'whsec_'+Buffer.from('test-resend-signing-secret').toString('base64'),
+  RAZORPAY_KEY_ID:'rzp_test_integration',RAZORPAY_KEY_SECRET:'local-payment-signature-key',RAZORPAY_WEBHOOK_SECRET:secret,
+});
+const {createApp}=await import('../src/app.js');
+const models=await import('../src/models.js');
+const workflow=await import('../src/workflow.js');
+const {deliverNextEmail}=await import('../src/email.js');
+const realFetch=globalThis.fetch;
+const delivered:Array<{from:string;to:string[];subject:string;text:string;html:string;headers?:Record<string,string>;tags?:{name:string;value:string}[]}>=[];
+globalThis.fetch=async(input,options)=>{
+  if(String(input)==='https://api.resend.com/emails'){
+    delivered.push(JSON.parse(String(options?.body)));
+    return Response.json({id:'test-email'});
+  }
+  return realFetch(input,options);
+};
+async function latestOtp(address:string,subject:string){
+  for(let retry=0;retry<50;retry++){
+    const message=delivered.findLast(mail=>mail.to.includes(address)&&mail.subject===subject);
+    const code=message?.text.match(/\b\d{6}\b/)?.[0];
+    if(code)return code;
+    await new Promise(resolve=>setTimeout(resolve,20));
+  }
+  throw new Error('Expected a test OTP email');
+}
+const api=supertest(createApp());
+const admin=supertest.agent(createApp()),student=supertest.agent(createApp()),other=supertest.agent(createApp()),coordinator=supertest.agent(createApp());
+let coordinatorApplicationId:string;
+const write=(request:ReturnType<typeof api.post>)=>request.set('Origin',origin).set('X-DInterns','web');
+const sign=(key:string,payload:string)=>createHmac('sha256',key).update(payload).digest('hex');
+const initialPassword='Original!12345';
+const newPassword='Updated!12345P';
+const account=(number:number)=>({fullName:['Aarav Sharma','Maya Kumar','Neha Mehta','Anaya Singh'][number-1],email:'student'+number+'@example.com',mobileNumber:'981234560'+number,password:initialPassword,confirmPassword:initialPassword,accepted:true});
+const authInput=(number:number,password=initialPassword)=>({identifier:account(number).email,password,remember:true});
+let mongo:MongoMemoryReplSet|undefined;
+let domainId:string;
+async function signup(number:number,expected=201,referral?:string){
+  const {body:{data}}=await api.get('/api/auth/challenge').expect(200);
+  let proof=0;
+  while(!createHash('sha256').update(data.challenge+':'+proof).digest('hex').startsWith(data.prefix))proof++;
+  if(expected===409)await models.emailOtps.updateOne({email:account(number).email,purpose:'signup'},{$set:{sentAt:new Date(0)}});
+  await write(api.post('/api/auth/signup/otp')).send({email:account(number).email,challenge:data.challenge,signature:data.signature,proof}).expect(200);
+  const code=await latestOtp(account(number).email,'Verify your DInterns email');
+  return write(api.post('/api/auth/signup')).send({...account(number),referral,code}).expect(expected);
+}
+before(async()=>{
+  if(!process.env.TEST_MONGODB_URI) mongo=await MongoMemoryReplSet.create({replSet:{count:1,storageEngine:'wiredTiger'},binary:{version:'7.0.24'}});
+  const uri=process.env.TEST_MONGODB_URI||mongo!.getUri();
+  await mongoose.connect(uri,{dbName:'dinterns_test_'+Date.now()});
+  await Promise.all(models.models.map(model=>model.init()));
+});
+after(async()=>{
+  if(mongoose.connection.readyState===1){
+    await mongoose.connection.dropDatabase();
+    await mongoose.disconnect();
+  }
+  await mongo?.stop();
+  globalThis.fetch=realFetch;
+});
+test('verified signup, automatic login, policy acceptance, role checks and email password reset',async()=>{
+  const enrolled=await signup(1);
+  assert.equal(enrolled.body.data.emailVerified,true);
+  assert.match(String(enrolled.headers['set-cookie']),/di_access=/);
+  assert.match(String(enrolled.headers['set-cookie']),/di_refresh=/);
+  assert.equal(enrolled.body.data.recoveryCodes,undefined);
+  await api.get('/api/auth/me').set('Cookie',(enrolled.headers['set-cookie'] as unknown as string[]).map(cookie=>cookie.split(';')[0])).expect(200);
+  await signup(1,409);
+  await signup(4);
+  await signup(3);
+  await write(admin.post('/api/auth/login')).send(authInput(1)).expect(200);
+  await admin.get('/api/admin/dashboard').expect(403);
+  await write(api.post('/api/auth/login')).set('Origin','https://unauthorized.example').send(authInput(1)).expect(403);
+  await models.users.updateOne({email:account(1).email},{$set:{role:'admin'}});
+  await admin.get('/api/admin/dashboard').expect(200);
+  await write(coordinator.post('/api/auth/login')).send(authInput(4)).expect(200);
+  await coordinator.get('/api/coordinator').expect(403);
+  const college={college:'Example Institute',city:'Delhi',branch:'Computer Science',year:'Third year',motivation:'Help students find projects'};
+  await write(coordinator.post('/api/coordinator-application')).send(college).expect(201);
+  const pending=(await admin.get('/api/admin/coordinators?status=pending').expect(200)).body.data;
+  coordinatorApplicationId=pending.items[0]._id;
+  await write(coordinator.post('/api/admin/coordinators/'+coordinatorApplicationId+'/review')).send({decision:'approved'}).expect(403);
+  await write(admin.post('/api/admin/coordinators/'+coordinatorApplicationId+'/review')).send({decision:'approved'}).expect(200);
+  assert.equal((await coordinator.get('/api/auth/me').expect(200)).body.data.role,'coordinator');
+  await coordinator.get('/api/student/dashboard').expect(200);
+  const invited=(await coordinator.get('/api/coordinator').expect(200)).body.data;
+  assert.equal(invited.rate,1000);
+  assert.equal(invited.signups,0);
+  await signup(2,201,invited.inviteCode);
+  const joined=(await coordinator.get('/api/coordinator').expect(200)).body.data;
+  assert.equal(joined.signups,1);
+  assert.equal(joined.financials.earnedPaise,0);
+  await write(student.post('/api/auth/login')).send(authInput(2)).expect(200);
+  await write(other.post('/api/auth/login')).send(authInput(3)).expect(200);
+  await student.get('/api/admin/users').expect(403);
+  await write(admin.post('/api/admin/domains')).attach('tasks',Buffer.from('A text file'),'tasks.txt').expect(415);
+  await write(admin.post('/api/admin/domains'))
+    .field('domainName','Test Domain').field('domainCode','TD').field('category','Testing').field('description','A valid domain description')
+    .field('totalTasks','4').field('minimumRequiredTasks','2').field('status','active')
+    .attach('image',Buffer.from([137,80,78,71,13,10,26,10]),'image.png')
+    .attach('tasks',Buffer.from('A text file with a misleading name'),'tasks.pdf').expect(415);
+  await write(student.patch('/api/student/profile')).send({fullName:'Maya Kumar',role:'admin'}).expect(400);
+  assert.equal(await models.policies.countDocuments(),4);
+  await write(other.post('/api/auth/change-password')).send({currentPassword:initialPassword,password:newPassword}).expect(200);
+  await other.get('/api/auth/me').expect(401);
+  await write(other.post('/api/auth/login')).send(authInput(3,newPassword)).expect(200);
+  const email=account(3).email;
+  await write(other.post('/api/auth/password-reset/otp')).send({email}).expect(200);
+  const code=await latestOtp(email,'Reset your DInterns password');
+  const wrong=code==='999999'?'000000':'999999';
+  await write(other.post('/api/auth/password-reset')).send({email,code:wrong,password:initialPassword}).expect(400);
+  await write(other.post('/api/auth/password-reset')).send({email,code,password:initialPassword}).expect(200);
+  await other.get('/api/auth/me').expect(401);
+  await write(other.post('/api/auth/password-reset')).send({email,code,password:newPassword}).expect(400);
+  await write(other.post('/api/auth/login')).send(authInput(3)).expect(200);
+  const otherUser=await models.users.findOne({email:account(3).email});
+  await models.sessions.updateMany({userId:otherUser!._id},{$set:{expiresAt:new Date(0)}});
+  await other.get('/api/auth/me').expect(401);
+  await write(other.post('/api/auth/login')).send(authInput(3)).expect(200);
+  await write(other.post('/api/auth/logout')).expect(200);
+  await other.get('/api/auth/me').expect(401);
+  await write(other.post('/api/auth/login')).send(authInput(3)).expect(200);
+  assert.equal((await admin.get('/api/auth/me')).body.data.role,'admin');
+});
+test('student and admin lifecycle, protected documents, verified payments and certificate revocation',async()=>{
+  const domain=await models.domains.create({domainName:'Frontend Development',domainCode:'FD',category:'Development',description:'Build practical frontend projects.',durationWeeks:4,totalTasks:4,minimumRequiredTasks:2,version:1,status:'active'});
+  await models.domains.collection.updateOne({_id:domain._id},{$set:{closesAt:new Date('2000-01-01')}});
+  const version=await models.domainVersions.create({domainId:domain._id,version:1,taskPdfPublicId:'test.pdf'});
+  await models.domains.updateOne({_id:domain._id},{$set:{currentVersion:version._id}});
+  domainId=String(domain._id);
+  assert.equal((await api.get('/api/internships').expect(200)).body.data.length,1);
+  const application={fullName:account(2).fullName,email:account(2).email,gender:'Prefer not to say',college:'Sample College',course:'Computer Science',courseYear:'2',domainId};
+  const applied=await write(student.post('/api/student/applications')).send(application).expect(201);
+  const {_id,studentInternshipId}=applied.body.data;
+  const path='/api/student/enrollments/'+_id;
+  const term=workflow.internshipTerm(new Date(applied.body.data.applicationDate));
+  assert.equal(applied.body.data.startDate,term.startDate.toISOString());
+  assert.equal(applied.body.data.endDate,term.endDate.toISOString());
+  assert.equal(applied.body.data.durationMonths,1);
+  await write(student.post('/api/student/applications')).send(application).expect(409);
+  const rejected=await write(other.post('/api/student/applications')).send({...application,fullName:account(3).fullName,email:account(3).email}).expect(201);
+  await write(admin.post('/api/admin/applications/'+rejected.body.data._id+'/reject')).send({reason:'Please include a current course.',reapply:true}).expect(200);
+  await other.get(path).expect(404);
+  await write(student.post(path+'/accept-rules')).send({accepted:true,version:(await api.get('/api/settings/public')).body.data.rulesVersion}).expect(409);
+  await student.get(path+'/offer-letter').set('X-DInterns','web').expect(409);
+  await write(admin.post('/api/admin/applications/'+_id+'/approve')).send({}).expect(200);
+  await write(admin.post('/api/admin/applications/'+_id+'/approve')).send({}).expect(409);
+  await write(student.post(path+'/accept-rules')).send({accepted:true,version:(await api.get('/api/settings/public')).body.data.rulesVersion}).expect(200);
+  await student.get(path+'/tasks').set('X-DInterns','web').expect(409);
+  const offer=await student.get(path+'/offer-letter').set('X-DInterns','web').expect('Content-Type',/application\/pdf/).expect(200);
+  await other.get(path+'/offer-letter').set('X-DInterns','web').expect(404);
+  assert.match(offer.headers['cache-control'],/no-store/);
+  assert.equal(await models.offerLetters.countDocuments({enrollmentId:_id}),1);
+  await student.get(path+'/recommendation-letter').set('X-DInterns','web').expect(404);
+  await write(admin.patch('/api/admin/applications/'+_id+'/dates')).send({startDate:'2026-12-03'}).expect(404);
+  const originalFetch=globalThis.fetch;
+  let status='failed',amount=9900;
+  const gatewayPayment=()=>({id:'pay_known',order_id:'order_test',amount,currency:'INR',status,amount_refunded:status==='refunded'?9900:0});
+  globalThis.fetch=async(input,options)=>{
+    const url=String(input);
+    if(url.startsWith('https://api.cloudinary.com/'))return new Response(offer.body,{headers:{'Content-Type':'application/pdf'}});
+    if(url.includes('/orders?'))return Response.json({items:[]});
+    if(url.endsWith('/orders')&&options?.method==='POST'){
+      const orderAmount=JSON.parse(String(options.body)).amount;
+      if(orderAmount===1900)return Response.json({id:'order_dateedit',amount:1900,currency:'INR'});
+      assert.equal(orderAmount,9900);
+      return Response.json({id:'order_test',amount:9900,currency:'INR'});
+    }
+    if(url.endsWith('/orders/order_test/payments'))return Response.json({items:[gatewayPayment()]});
+    if(url.endsWith('/payments/pay_known'))return Response.json(gatewayPayment());
+    if(url.endsWith('/payments/pay_dateedit'))return Response.json({id:'pay_dateedit',order_id:'order_dateedit',amount:1900,currency:'INR',status:'captured'});
+    return originalFetch(input,options);
+  };
+  try{
+    await student.get(path+'/tasks').set('X-DInterns','web').expect(200);
+    const submitted={certificateName:account(2).fullName,confirmed:true,taskLinks:['https://student.github.io/projects/task1','http://example.com/student/task2'],linkedinPostLink:'https://lnkd.in/example'};
+    await write(student.post('/api/payments/create-order')).send({enrollmentId:_id}).expect(409);
+    await write(student.post(path+'/submissions')).send({...submitted,taskLinks:[submitted.taskLinks[0]]}).expect(400);
+    await write(student.post(path+'/submissions')).send({...submitted,taskLinks:[submitted.taskLinks[0],submitted.taskLinks[0]]}).expect(400);
+    await write(student.post(path+'/submissions')).send({...submitted,linkedinPostLink:'mailto:student@example.com'}).expect(400);
+    const first=await write(student.post(path+'/submissions')).send(submitted).expect(201);
+    assert.deepEqual(first.body.data.taskLinks,submitted.taskLinks);
+    assert.equal(first.body.data.linkedinPostLink,submitted.linkedinPostLink);
+    await write(student.post(path+'/submissions')).send(submitted).expect(409);
+    const feedback={feedback:'Review and improve the two repositories.',tasks:['Needs Improvement','Accepted']};
+    await write(admin.post('/api/admin/submissions/'+first.body.data._id+'/review')).send({decision:'approved',performance:'Good',...feedback}).expect(400);
+    await write(admin.post('/api/admin/submissions/'+first.body.data._id+'/review')).send({decision:'revision',...feedback}).expect(200);
+    const second=await write(student.post(path+'/submissions')).send(submitted).expect(201);
+    const approvedReview={decision:'approved',feedback:'Both repositories meet the criteria.',tasks:['Accepted','Accepted']};
+    const reviewPath='/api/admin/submissions/'+second.body.data._id+'/review';
+    await write(admin.post(reviewPath)).send(approvedReview).expect(400);
+    await write(admin.post(reviewPath)).send({...approvedReview,performance:'Approved'}).expect(400);
+    await write(admin.post(reviewPath)).send({...approvedReview,performance:'Excellent'}).expect(200);
+    assert.equal((await models.evaluations.findOne({submissionId:second.body.data._id}))?.performance,'Excellent');
+    assert.equal(await models.submissions.countDocuments({enrollmentId:_id}),2);
+    const priorTerm=workflow.internshipTerm(new Date('2000-01-31T00:00:00Z'));
+    assert.equal(priorTerm.endDate.toISOString(),'2000-02-29T00:00:00.000Z');
+    assert.ok(term.endDate.getTime()>Date.now(),'The internship end date is still in the future');
+    assert.equal((await student.get('/api/student/dashboard').expect(200)).body.data.stats.completed,1);
+    const order=(await write(student.post('/api/payments/create-order')).send({enrollmentId:_id}).expect(200)).body.data;
+    assert.equal(order.orderId,'order_test');assert.equal(order.amountInPaise,9900);
+    const checkout={paymentId:order._id,razorpay_order_id:'order_test',razorpay_payment_id:'pay_known',razorpay_signature:sign(process.env.RAZORPAY_KEY_SECRET!,'order_test|pay_known')};
+    await write(student.post('/api/payments/verify')).send({...checkout,razorpay_signature:'0'.repeat(64)}).expect(400);
+    await write(other.post('/api/payments/verify')).send(checkout).expect(404);
+    await write(student.post('/api/payments/verify')).send(checkout).expect(200);
+    assert.equal((await student.get('/api/payments/'+order._id+'/status')).body.data.status,'failed');
+    status='captured';amount=9800;
+    await write(student.post('/api/payments/verify')).send(checkout).expect(409);
+    amount=9900;
+    const event=JSON.stringify({event:'payment.captured',payload:{payment:{entity:{id:'pay_known'}}}});
+    await api.post('/api/payments/webhook').set('Content-Type','application/json').set('X-Razorpay-Signature',sign(secret,event)).send(event).expect(200);
+    await api.post('/api/payments/webhook').set('Content-Type','application/json').set('X-Razorpay-Signature',sign(secret,event)).send(event).expect(200);
+    assert.equal(await models.paymentEvents.countDocuments({eventId:'gateway:pay_known:captured:0'}),1);
+    const rewardBefore=(await coordinator.get('/api/coordinator').expect(200)).body.data;
+    assert.equal(rewardBefore.rewards,1);
+    assert.equal(rewardBefore.financials.earnedPaise,1000);
+    assert.equal(await models.referralRewards.countDocuments(),1);
+    const payoutPath='/api/admin/coordinators/'+coordinatorApplicationId+'/payout';
+    const payoutInput={upiId:'coordinator@bank',amountPaise:1000,reference:'test-upi-transfer'};
+    await write(admin.post(payoutPath)).send(payoutInput).expect(409);
+    await write(coordinator.patch('/api/coordinator/upi')).send({upiId:'invalid'}).expect(400);
+    await write(coordinator.patch('/api/coordinator/upi')).send({upiId:payoutInput.upiId}).expect(200);
+    const qrPath='/api/admin/coordinators/'+coordinatorApplicationId+'/payout-qr';
+    await coordinator.get(qrPath).expect(403);
+    const payoutQr=(await admin.get(qrPath).expect(200)).body.data;
+    assert.match(payoutQr.qr,/^data:image\/png;base64,/);
+    assert.equal(payoutQr.upiId,payoutInput.upiId);
+    assert.equal(payoutQr.amountPaise,payoutInput.amountPaise);
+    assert.equal(payoutQr.testMode,true);
+    await write(admin.post(payoutPath)).send(payoutInput).expect(201);
+    await write(admin.post(payoutPath)).send(payoutInput).expect(409);
+    const reports=(await admin.get('/api/admin/coordinators/'+coordinatorApplicationId+'/payouts').expect(200)).body.data;
+    assert.equal(reports[0].upiId,payoutInput.upiId);
+    assert.equal(reports[0].amountPaise,1000);
+    const popup=(await coordinator.get('/api/notifications/pending-popup').expect(200)).body.data;
+    assert.equal(popup.title,'Test payout recorded');
+    assert.equal((await coordinator.get('/api/coordinator').expect(200)).body.data.balancePaise,0);
+    await write(admin.patch('/api/admin/settings')).send({signatory:'Programme Coordinator',referralRewardPaise:1500}).expect(200);
+    const prior=(await coordinator.get('/api/coordinator?month='+rewardBefore.currentMonth).expect(200)).body.data;
+    assert.equal(prior.rate,1500);
+    assert.equal(prior.financials.paidPaise,1000);
+    assert.equal((await student.get(path)).body.data.internshipStatus,workflow.stages.review);
+    await write(student.post('/api/payments/create-order')).send({enrollmentId:_id}).expect(409);
+    await student.get(path+'/certificate').set('X-DInterns','web').expect(404);
+    await student.get(path+'/recommendation-letter').set('X-DInterns','web').expect(404);
+    await write(student.post(path+'/review')).send({rating:1,text:'The project directions were unclear.',experience:'Completed the projects successfully.',consent:false}).expect(201);
+    await student.get(path+'/certificate').set('X-DInterns','web').expect('Content-Type',/application\/pdf/).expect(200);
+    await other.get(path+'/certificate').set('X-DInterns','web').expect(404);
+    await student.get(path+'/recommendation-letter').expect(403);
+    await other.get(path+'/recommendation-letter').set('X-DInterns','web').expect(404);
+    await student.get(path+'/recommendation-letter?view=1').set('X-DInterns','web').expect('Content-Type',/application\/pdf/)
+      .expect('Content-Disposition',/^inline; filename="DInterns-Letter-of-Recommendation\.pdf"$/).expect(200);
+    const verified=await write(api.post('/api/certificates/verify')).send({id:studentInternshipId}).expect(200);
+    assert.equal(verified.body.data.status,'issued');
+    assert.equal(verified.body.data.email,undefined);
+    await write(api.post('/api/certificates/verify')).send({id:'DI/ZZ/999999'}).expect(200).expect({data:{status:'invalid'}});
+    await write(other.patch(path+'/certificate/name')).send({candidateName:'Another Student'}).expect(404);
+    await write(student.patch(path+'/certificate/name')).send({candidateName:'Maya Sharma'}).expect(200);
+    assert.equal((await write(api.post('/api/certificates/verify')).send({id:studentInternshipId}).expect(200)).body.data.candidateName,'Maya Sharma');
+    const correction={enrollmentId:_id,startDate:'2024-02-29',endDate:'2024-03-31'};
+    await write(student.post('/api/payments/date-edit/order')).send({...correction,startDate:'2024-02-28'}).expect(400);
+    await write(other.post('/api/payments/date-edit/order')).send(correction).expect(404);
+    const editOrder=(await write(student.post('/api/payments/date-edit/order')).send(correction).expect(200)).body.data;
+    assert.equal(editOrder.amountInPaise,1900);
+    assert.equal((await student.get(path)).body.data.certificate.startDate,term.startDate.toISOString());
+    const editCallback={paymentId:editOrder._id,razorpay_order_id:'order_dateedit',razorpay_payment_id:'pay_dateedit',razorpay_signature:sign(process.env.RAZORPAY_KEY_SECRET!,'order_dateedit|pay_dateedit')};
+    await write(student.post('/api/payments/date-edit/verify')).send({...editCallback,razorpay_signature:'0'.repeat(64)}).expect(400);
+    const editEvent=JSON.stringify({event:'payment.captured',payload:{payment:{entity:{id:'pay_dateedit'}}}});
+    await api.post('/api/payments/webhook').set('Content-Type','application/json').set('X-Razorpay-Signature',sign(secret,editEvent)).send(editEvent).expect(200);
+    await write(student.post('/api/payments/date-edit/verify')).send(editCallback).expect(200);
+    const edited=(await write(api.post('/api/certificates/verify')).send({id:studentInternshipId}).expect(200)).body.data;
+    assert.equal(edited.candidateName,'Maya Sharma');
+    assert.equal(edited.startDate,'2024-02-29T00:00:00.000Z');
+    assert.equal(edited.endDate,'2024-03-31T00:00:00.000Z');
+    assert.equal(edited.issueDate,edited.endDate);
+    assert.equal((await models.offerLetters.findOne({enrollmentId:_id}))?.issueDate.toISOString(),edited.startDate);
+    assert.equal((await models.certificateVersions.findOne({enrollmentId:_id,documentVersion:3}))?.issueDate.toISOString(),edited.endDate);
+    assert.equal(await models.certificateVersions.countDocuments({enrollmentId:_id}),3);
+    assert.equal((await models.certificateVersions.findOne({enrollmentId:_id,documentVersion:3}))?.performance,'Excellent');
+    await student.get(path+'/certificate').set('X-DInterns','web').expect('Content-Type',/application\/pdf/).expect(200);
+    await student.get(path+'/offer-letter').set('X-DInterns','web').expect('Content-Type',/application\/pdf/).expect(200);
+    await student.get(path+'/recommendation-letter').set('X-DInterns','web').expect('Content-Type',/application\/pdf/).expect(200);
+    const certificate=await models.certificates.findOne({certificateId:studentInternshipId});
+    await write(admin.post('/api/admin/certificates/'+certificate!._id+'/revoke')).send({reason:'Correction requested.'}).expect(200);
+    await student.get(path+'/recommendation-letter').set('X-DInterns','web').expect(404);
+    await write(api.post('/api/certificates/verify')).send({id:studentInternshipId}).expect(200).expect({data:{status:'revoked'}});
+    await write(admin.post('/api/admin/certificates/'+certificate!._id+'/reissue')).send({reason:'Corrected spelling.',candidateName:'Maya Mittal'}).expect(200);
+    const reissued=(await write(api.post('/api/certificates/verify')).send({id:studentInternshipId})).body.data;
+    assert.equal(reissued.candidateName,'Maya Mittal');
+    assert.equal(reissued.issueDate,edited.issueDate);
+    assert.equal(await models.certificateVersions.countDocuments({enrollmentId:_id}),4);
+    assert.equal((await models.certificates.findById(certificate!._id))?.performance,'Excellent');
+    const ratingPath='/api/admin/submissions/'+second.body.data._id+'/performance';
+    await write(admin.patch(ratingPath)).send({performance:'Good'}).expect(409);
+    await models.certificates.updateOne({_id:certificate!._id},{$unset:{performance:1}});
+    await models.submissions.updateOne({_id:second.body.data._id},{$unset:{performance:1}});
+    await write(admin.patch(ratingPath)).send({performance:'Good'}).expect(200);
+    assert.equal((await models.certificates.findById(certificate!._id))?.performance,'Good');
+    assert.equal((await models.certificateVersions.findOne({enrollmentId:_id,documentVersion:5}))?.performance,'Good');
+    assert.equal((await api.get('/api/reviews/public')).body.data.total,0);
+    await models.reviews.updateOne({enrollmentId:_id},{$set:{consent:true,moderation:'approved'}});
+    await api.get('/api/reviews/public').expect(200).expect(({body})=>assert.equal(body.data.total,1));
+    const reviewVisibility={signatory:'DInterns Coordinator',showPublicReviews:false};
+    await write(student.patch('/api/admin/settings')).send(reviewVisibility).expect(403);
+    await write(admin.patch('/api/admin/settings')).send(reviewVisibility).expect(200);
+    await api.get('/api/reviews/public').expect(200,{data:{visible:false,items:[],average:0,total:0,page:1,limit:9}});
+    await write(admin.patch('/api/admin/settings')).send({...reviewVisibility,showPublicReviews:true}).expect(200);
+    await api.get('/api/reviews/public').expect(200).expect(({body})=>assert.equal(body.data.total,1));
+    status='refunded';
+    const refund=JSON.stringify({event:'refund.processed',payload:{refund:{entity:{payment_id:'pay_known'}}}});
+    await api.post('/api/payments/webhook').set('Content-Type','application/json').set('X-Razorpay-Signature',sign(secret,refund)).send(refund).expect(200);
+    await write(api.post('/api/certificates/verify')).send({id:studentInternshipId}).expect(200).expect({data:{status:'revoked'}});
+    const afterRefund=(await coordinator.get('/api/coordinator').expect(200)).body.data;
+    assert.equal(afterRefund.rewards,0);
+    assert.equal(afterRefund.financials.reversedPaise,1000);
+    assert.equal(afterRefund.financials.payablePaise,0);
+  }finally{globalThis.fetch=originalFetch;}
+});
+test('support and messaging remain scoped to the owning student',async()=>{
+  const input={category:'Technical Issue',subject:'I need some help',description:'Please help me find task instructions.'};
+  const ticket=(await write(student.post('/api/support/tickets')).send(input).expect(201)).body.data;
+  await other.get('/api/support/tickets/'+ticket._id).expect(404);
+  const adminTicket=(await admin.get('/api/admin/support/tickets/'+ticket._id).expect(200)).body.data;
+  await other.get('/api/conversations/'+adminTicket.conversationId+'/messages').expect(404);
+  await write(admin.post('/api/admin/support/tickets/'+ticket._id+'/reply')).send({content:'Please open the internship tracker.'}).expect(201);
+  await write(admin.post('/api/admin/support/tickets/'+ticket._id+'/reply')).send({content:'Contact us for more information. <script>ignored</script>',sender:'info'}).expect(201);
+  const next=await student.get('/api/notifications').expect(200);
+  assert.ok(next.body.data.items.some((row:{title:string})=>row.title==='Support ticket reply'));
+  await write(student.post('/api/support/tickets/'+ticket._id+'/reply')).send({content:'Thank you for your reply.'}).expect(201);
+  const direct=(await write(admin.post('/api/admin/messages')).send({userId:ticket.userId,subject:'Your internship',content:'Please check the tracker.'}).expect(201)).body.data;
+  const privatePopup=(await student.get('/api/notifications/pending-popup').expect(200)).body.data;
+  assert.equal(privatePopup._id,direct._id);
+  assert.equal(privatePopup.body,'Please check the tracker.');
+  assert.equal((await other.get('/api/notifications/pending-popup').expect(200)).body.data,null);
+  await write(other.patch('/api/notifications/'+direct._id+'/read')).expect(404);
+  await write(student.patch('/api/notifications/'+direct._id+'/read')).expect(200);
+  await write(student.post('/api/admin/announcements')).send({title:'Campus update',body:'A new internship is available.'}).expect(403);
+  await write(admin.post('/api/admin/announcements')).send({title:'Campus update',body:'A new internship is available.'}).expect(201);
+  for(const recipient of [student,other]){
+    const popup=(await recipient.get('/api/notifications/pending-popup').expect(200)).body.data;
+    assert.equal(popup.title,'Campus update');
+    await write(recipient.patch('/api/notifications/'+popup._id+'/read')).expect(200);
+    assert.equal((await recipient.get('/api/notifications/pending-popup').expect(200)).body.data,null);
+    const history=(await recipient.get('/api/notifications').expect(200)).body.data;
+    assert.ok(history.items.some((notice:{_id:string})=>notice._id===popup._id));
+  }
+});
+
+test('examinations enforce published access, timers, grading and certificate payment',async()=>{
+  const paper={name:'Web Fundamentals',durationMinutes:20,totalQuestions:2,passingPercentage:50,status:'draft',
+    questions:[{question:'Which is a markup language?',options:['HTML','CSS'],correctIndex:0},
+      {question:'Which applies styles?',options:['HTML','CSS'],correctIndex:1}]};
+  await write(student.post('/api/admin/examinations')).send(paper).expect(403);
+  await write(admin.post('/api/admin/examinations')).send({...paper,totalQuestions:3}).expect(400);
+  const created=(await write(admin.post('/api/admin/examinations')).field('exam',JSON.stringify(paper)).expect(201)).body.data;
+  const examId=created._id,examPath='/api/student/examinations/'+examId;
+  await api.get('/api/examinations').expect(200).expect(({body})=>assert.equal(body.data.total,0));
+  await write(student.post(examPath+'/start')).expect(404);
+  await write(admin.patch('/api/admin/examinations/'+examId)).send({...paper,status:'published',revision:1}).expect(200);
+  await write(admin.patch('/api/admin/examinations/'+examId)).send({...paper,revision:1}).expect(409);
+  await api.get('/api/examinations').expect(200).expect(({body})=>{
+    assert.equal(body.data.items[0]._id,examId);
+    assert.equal(body.data.items[0].questions,undefined);
+  });
+  await write(student.post('/api/payments/exam/order')).send({examId}).expect(409);
+  await write(api.post(examPath+'/start')).expect(401);
+  const first=(await write(student.post(examPath+'/start')).expect(201)).body.data;
+  assert.equal(first.questions[0].correctIndex,undefined);
+  assert.equal((await write(student.post(examPath+'/start')).expect(200)).body.data._id,first._id);
+  const firstPath='/api/student/examinations/attempts/'+first._id;
+  await other.get(firstPath).expect(404);
+  await write(student.patch(firstPath+'/answer')).send({index:0,option:1}).expect(200);
+  assert.deepEqual((await student.get(firstPath).expect(200)).body.data.answers,{'0':1});
+  await models.examAttempts.updateOne({_id:first._id},{$set:{deadline:new Date(Date.now()-1000)}});
+  const failed=(await write(student.patch(firstPath+'/answer')).send({index:0,option:0}).expect(200)).body.data;
+  assert.equal(failed.passed,false);
+  assert.equal(failed.correctCount,0);
+
+  const second=(await write(student.post(examPath+'/start')).expect(201)).body.data;
+  const secondPath='/api/student/examinations/attempts/'+second._id;
+  await write(admin.patch('/api/admin/examinations/'+examId)).send({...paper,status:'published',revision:2,passingPercentage:100}).expect(200);
+  await write(student.patch(secondPath+'/answer')).send({index:0,option:0}).expect(200);
+  const passed=(await write(student.post(secondPath+'/submit')).expect(200)).body.data;
+  assert.equal(passed.passed,true);
+  assert.equal(passed.correctCount,1);
+  const last=(await write(student.post(examPath+'/start')).expect(201)).body.data;
+  await write(student.post('/api/student/examinations/attempts/'+last._id+'/submit')).expect(200).expect(({body})=>assert.equal(body.data.passed,false));
+  const progress=(await student.get('/api/student/examinations/progress?ids='+examId).expect(200)).body.data[examId];
+  assert.equal(progress.passed,true);
+  assert.equal(progress.attempt.passed,false);
+  await student.get(examPath+'/certificate').set('X-DInterns','web').expect(404);
+
+  const originalFetch=globalThis.fetch;
+  let paymentStatus='captured',paymentAmount=2900;
+  const payment=()=>({id:'pay_examtest',order_id:'order_examtest',amount:paymentAmount,currency:'INR',status:paymentStatus,amount_refunded:paymentStatus==='refunded'?2900:0});
+  globalThis.fetch=async(input,options)=>{
+    const requestUrl=String(input);
+    if(requestUrl==='https://api.razorpay.com/v1/orders'&&options?.method==='POST'){
+      assert.equal(JSON.parse(String(options.body)).amount,2900);
+      return Response.json({id:'order_examtest',amount:2900,currency:'INR'});
+    }
+    if(requestUrl==='https://api.razorpay.com/v1/payments/pay_examtest')return Response.json(payment());
+    return originalFetch(input,options);
+  };
+  try{
+    await write(other.post('/api/payments/exam/order')).send({examId}).expect(409);
+    const order=(await write(student.post('/api/payments/exam/order')).send({examId}).expect(200)).body.data;
+    assert.equal(order.amountInPaise,2900);
+    const callback={paymentId:order._id,razorpay_order_id:'order_examtest',razorpay_payment_id:'pay_examtest',
+      razorpay_signature:sign(process.env.RAZORPAY_KEY_SECRET!,'order_examtest|pay_examtest')};
+    await write(student.post('/api/payments/exam/verify')).send({...callback,razorpay_signature:'0'.repeat(64)}).expect(400);
+    paymentAmount=1900;
+    await write(student.post('/api/payments/exam/verify')).send(callback).expect(409);
+    paymentAmount=2900;
+    const capture=JSON.stringify({event:'payment.captured',payload:{payment:{entity:payment()}}});
+    await api.post('/api/payments/webhook').set('Content-Type','application/json').set('X-Razorpay-Signature',sign(secret,capture)).send(capture).expect(200);
+    await write(student.post('/api/payments/exam/verify')).send(callback).expect(200).expect(({body})=>assert.equal(body.data.status,'paid'));
+    assert.equal(await models.examCertificates.countDocuments({examId}),1);
+    await student.get(examPath+'/certificate').set('X-DInterns','web').expect('Content-Type',/application\/pdf/).expect(200);
+    await other.get(examPath+'/certificate').set('X-DInterns','web').expect(404);
+    const {certificateId}=(await student.get('/api/student/examinations/progress?ids='+examId).expect(200)).body.data[examId];
+    assert.match(certificateId,/^DI\/EXAM\/[A-F0-9]{16}$/);
+    const verified=(await write(api.post('/api/certificates/verify')).send({id:certificateId}).expect(200)).body.data;
+    assert.equal(verified.candidateName,'Maya Kumar');
+    assert.equal(verified.examName,paper.name);
+    assert.equal(verified.type,'examination');
+    assert.equal(verified.correctCount,undefined);
+
+    paymentStatus='refunded';
+    const refund=JSON.stringify({event:'refund.processed',payload:{refund:{entity:{payment_id:'pay_examtest'}}}});
+    await api.post('/api/payments/webhook').set('Content-Type','application/json').set('X-Razorpay-Signature',sign(secret,refund)).send(refund).expect(200);
+    await student.get(examPath+'/certificate').set('X-DInterns','web').expect(404);
+    await write(api.post('/api/certificates/verify')).send({id:certificateId}).expect(200).expect({data:{status:'revoked'}});
+  }finally{globalThis.fetch=originalFetch;}
+});
+
+test('transactional email uses branded senders, escaped content and the requested logo',async()=>{
+  for(let index=0;index<40&&await deliverNextEmail();index++){}
+  for(const sender of ['verifyotp','info','internships','certificates','support','payments']){
+    assert.ok(delivered.some(mail=>mail.from.includes(sender+'@dinterns.online')),sender+' email missing');
+  }
+  const reply=delivered.find(mail=>mail.from.includes('info@')&&mail.subject.startsWith('Reply to DInterns ticket'))!;
+  assert.match(reply.html,/&lt;script&gt;ignored&lt;\/script&gt;/);
+  assert.match(reply.html,/res\.cloudinary\.com\/rrglr4rn\/image\/upload\/v1795752873\/logo\.png/);
+  assert.ok(delivered.some(mail=>mail.subject==='Your DInterns offer letter is ready'));
+  assert.ok(delivered.some(mail=>mail.subject==='Your DInterns test examination certificate is ready'));
+  assert.ok(delivered.some(mail=>mail.subject.includes('test payment confirmation')&&mail.text.includes('No money was charged')));
+  assert.equal(await models.emailOutbox.countDocuments({status:'pending'}),0);
+});
+
+
+test('public contact requests reach the support inbox and accept staff email replies',async()=>{
+  const contact={fullName:'Nisha Gupta',email:'visitor@example.com',phone:'+91 9812345670',category:'Other',subject:'Course enquiry',description:'I would like help choosing a programme.'};
+  await write(api.post('/api/contact')).send({...contact,email:'invalid'}).expect(400);
+  const {body:{data}}=await write(api.post('/api/contact')).send(contact).expect(201);
+  assert.deepEqual(Object.keys(data),['ticketId']);
+  const row=await models.tickets.findOne({ticketId:data.ticketId}).lean();
+  assert.equal(row?.phone,contact.phone);
+  const path='/api/admin/support/tickets/'+row?._id;
+  await student.get('/api/support/tickets/'+row?._id).expect(404);
+  const detail=(await admin.get(path).expect(200)).body.data;
+  const chat=(await admin.get('/api/conversations/'+detail.conversationId+'/messages').expect(200)).body.data;
+  assert.equal(chat.items[0].content,contact.description);
+  await write(admin.post(path+'/reply')).send({content:'Our team can help with your enquiry.'}).expect(201);
+  assert.equal(await deliverNextEmail(),true);
+  const reply=delivered.findLast(mail=>mail.to.includes(contact.email));
+  assert.match(reply?.from??'',/support@dinterns\.online/);
+  assert.match(reply?.text??'',/Our team can help with your enquiry/);
+  assert.ok(reply?.text.includes(data.ticketId));
+});
+
+test('admin inbox imports only support mail and sends a reply in the original email thread',async()=>{
+  const base='/api/admin/support-mails',address='contact@dinterns.online';
+  const first='d91c38d5-092b-49b7-9725-7fde887c00d2',next='6bd276d4-8b4c-4d5b-906e-45fb26428c9b';
+  const old='f7c73b77-5a4d-4a2d-9d1e-d7bea92646db',attachment='692990a8-7aee-4ec6-a310-c92d6d3dbfce';
+  const providerReply='f206b735-f257-4a68-abee-028dbfb6658a';
+  const originMessage='<first@example.com>',sentMessage='<reply@dinterns.online>';
+  const body=(id:string)=>({from:'Test Visitor <visitor@example.com>',to:[address],subject:'Questions about applying',
+    created_at:'2026-11-27T08:00:00Z',message_id:id===first?originMessage:'<'+id+'@example.com>',
+    reply_to:['visitor@example.com'],text:id===first?null:'Thanks for your help.',
+    html:id===first?'<p>Hello <b>DInterns</b></p><script>alert(1)</script>':null,
+    headers:id===next?{'In-Reply-To':sentMessage}:{},
+    attachments:id===first?[{id:attachment,filename:'information.pdf',size:1200}]:[],
+  });
+  const originalFetch=globalThis.fetch;
+  globalThis.fetch=async(input,options)=>{
+    const url=new URL(String(input));
+    if(url.hostname==='api.resend.com'&&url.pathname==='/emails/receiving')return Response.json({data:[{id:old,to:['support@dinterns.online']}],has_more:false});
+    if(url.hostname==='api.resend.com'&&url.pathname.startsWith('/emails/receiving/')){
+      if(url.pathname.endsWith('/'+attachment))return Response.json({download_url:'https://cdn.resend.app/test.pdf'});
+      return Response.json(body(url.pathname.split('/').at(-1)!));
+    }
+    return originalFetch(input,options);
+  };
+  try{
+    function event(type:string,data:Record<string,unknown>,valid=true){
+      const raw=JSON.stringify({type,data}),id='msg_test_'+String(data.email_id??''),timestamp=String(Math.floor(Date.now()/1000));
+      const key=Buffer.from(process.env.RESEND_WEBHOOK_SECRET!.slice(6),'base64');
+      const signature=createHmac('sha256',key).update(id+'.'+timestamp+'.'+raw).digest('base64');
+      return api.post('/api/webhooks/resend').set('Content-Type','application/json').set('svix-id',id)
+        .set('svix-timestamp',timestamp).set('svix-signature','v1,'+(valid?signature:'invalid')).send(raw);
+    }
+    await api.get(base).expect(401);
+    await student.get(base).expect(403);
+    await event('email.received',{email_id:first,to:[address]},false).expect(400);
+    await event('email.received',{email_id:first,to:['payments@dinterns.online']}).expect(200);
+    assert.equal(await models.supportMailThreads.countDocuments(),0);
+    await event('email.received',{email_id:first,to:[address]}).expect(200);
+    await event('email.received',{email_id:first,to:[address]}).expect(200);
+    const inbox=(await admin.get(base+'?unread=1&q=Questions').expect(200)).body.data;
+    assert.equal(inbox.total,1);
+    const thread=inbox.items[0],path=base+'/'+thread._id;
+    const detail=(await admin.get(path).expect(200)).body.data;
+    assert.equal(detail.items[0].body,'Hello DInterns');
+    assert.equal(detail.items.length,1);
+    const download=(await admin.get(base+'/messages/'+detail.items[0]._id+'/attachments/'+attachment).expect(200)).body.data;
+    assert.equal(download.url,'https://cdn.resend.app/test.pdf');
+    await write(admin.patch(path+'/read')).send({messageId:thread.lastIncomingId}).expect(200);
+    await admin.get(base+'?unread=1').expect(200).expect(({body})=>assert.equal(body.data.total,0));
+    const reply=(await write(admin.post(path+'/reply')).send({body:'Yes, we can help with your application.'}).expect(201)).body.data;
+    assert.equal(await deliverNextEmail(),true);
+    const sent=delivered.findLast(mail=>mail.to.includes('visitor@example.com'))!;
+    assert.match(sent.from,/contact@dinterns\.online/);
+    assert.equal(sent.subject,'Re: Questions about applying');
+    assert.equal(sent.headers?.['In-Reply-To'],originMessage);
+    assert.ok(sent.tags?.some(tag=>tag.name==='support_message'&&tag.value===reply.id));
+    await event('email.sent',{email_id:providerReply,message_id:sentMessage,tags:{support_message:reply.id}}).expect(200);
+    await event('email.received',{email_id:next,to:[address]}).expect(200);
+    const updated=(await admin.get(path).expect(200)).body.data;
+    assert.equal(updated.items.length,3);
+    assert.equal(updated.thread.unread,true);
+    assert.equal(updated.items.find((message:{_id:string})=>message._id===reply.id).deliveryStatus,'sent');
+    await write(admin.post(base+'/import')).send({}).expect(200).expect(({body})=>assert.equal(body.data.imported,1));
+    await write(admin.post(base+'/import')).send({}).expect(200).expect(({body})=>assert.equal(body.data.imported,0));
+    await admin.get(base+'?mailbox=support%40dinterns.online').expect(200).expect(({body})=>assert.equal(body.data.total,1));
+  }finally{globalThis.fetch=originalFetch;}
+});
+
+test('retention removes expired storage while preserving exam results and support mail status',async()=>{
+  const {runRetentionSweep}=await import('../src/retention.js');
+  const now=new Date(),daysAgo=(days:number)=>new Date(now.getTime()-days*86400000);
+  const user=await models.users.findOne({email:account(2).email});
+  const exam=await models.examinations.findOne({name:'Web Fundamentals'});
+  assert.ok(user&&exam);
+  const fixture={userId:user._id,examId:exam._id,examName:'Retention fixture',passingPercentage:50,totalQuestions:1,
+    questions:[{question:'What marks up a web page?',options:['HTML','CSS'],correctIndex:0}],answers:{0:0}};
+  const completed=await models.examAttempts.create({...fixture,active:false,submittedAt:daysAgo(90),correctCount:1,passed:true});
+  const recent=await models.examAttempts.create({...fixture,active:false,submittedAt:daysAgo(89),correctCount:1,passed:true});
+  const active=await models.examAttempts.create({...fixture,examId:new mongoose.Types.ObjectId(),active:true,deadline:new Date(now.getTime()+60_000)});
+  const expired=await models.examAttempts.create({...fixture,examId:new mongoose.Types.ObjectId(),active:true,deadline:daysAgo(91)});
+  const receipt=await models.examCertificates.create({examId:exam._id,attemptId:completed._id,userId:user._id,certificateId:'DI/EXAM/9999999999999999',status:'issued'});
+  const outbox=await models.emailOutbox.create([
+    {status:'sent',mail:{lines:['keep the sent message in support inbox']}},
+    {status:'failed',mail:{lines:['keep the delivery result']}},
+    {status:'pending',mail:{lines:['still queued']}},
+    {status:'sent',mail:{lines:['recently sent']}},
+  ]);
+  for(const job of outbox.slice(0,3))await models.emailOutbox.collection.updateOne({_id:job._id},{$set:{updatedAt:daysAgo(30)}});
+  const thread=await models.supportMailThreads.create({subject:'Retention test',mailbox:'support@dinterns.online'});
+  const messages=await models.supportMailMessages.create(outbox.slice(0,2).map(job=>({threadId:thread._id,direction:'outgoing',outboxId:job._id,body:'Keep this reply'})));
+  const codes=mongoose.connection.db!.collection('recovery_codes');
+  const staleCode=(await codes.insertOne({createdAt:daysAgo(31)})).insertedId;
+  const recentCode=(await codes.insertOne({createdAt:daysAgo(29)})).insertedId;
+  const unread=await models.notifications.create({userId:user._id,title:'Unread retention example',createdAt:daysAgo(91)});
+  const indexes=await models.notifications.collection.indexes();
+  assert.equal(indexes.find(index=>index.key.readAt===1&&Object.keys(index.key).length===1)?.expireAfterSeconds,30*86400);
+
+  await runRetentionSweep(now);
+  await runRetentionSweep(now);
+
+  for(const attempt of [completed,expired]){
+    const data=await models.examAttempts.collection.findOne({_id:attempt._id});
+    assert.equal(data?.questions,undefined);
+    assert.equal(data?.answers,undefined);
+    assert.equal(data?.passed,true);
+    assert.equal(data?.correctCount,1);
+  }
+  for(const attempt of [recent,active]){
+    assert.ok((await models.examAttempts.collection.findOne({_id:attempt._id}))?.questions.length);
+  }
+  assert.ok(await models.examCertificates.exists({_id:receipt._id,attemptId:completed._id}));
+  const attemptPath='/api/student/examinations/attempts/'+completed._id;
+  await student.get(attemptPath).expect(200).expect(({body})=>assert.equal(body.data.passed,true));
+  await write(student.patch(attemptPath+'/answer')).send({index:0,option:0}).expect(200).expect(({body})=>assert.equal(body.data.correctCount,1));
+  for(const [index,original] of messages.entries()){
+    assert.equal(await models.emailOutbox.exists({_id:outbox[index]._id}),null);
+    const message=await models.supportMailMessages.findById(original._id);
+    assert.equal(message?.deliveryStatus,outbox[index].status);
+    assert.equal(message?.body,'Keep this reply');
+  }
+  const mail=await admin.get('/api/admin/support-mails/'+thread._id).expect(200);
+  assert.deepEqual(mail.body.data.items.map((row:{deliveryStatus:string})=>row.deliveryStatus).sort(),['failed','sent']);
+  assert.ok(await models.emailOutbox.exists({_id:outbox[2]._id}));
+  assert.ok(await models.emailOutbox.exists({_id:outbox[3]._id}));
+  assert.equal(await codes.findOne({_id:staleCode}),null);
+  assert.ok(await codes.findOne({_id:recentCode}));
+  assert.ok(await models.notifications.exists({_id:unread._id}));
+});
