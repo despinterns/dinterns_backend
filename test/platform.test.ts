@@ -627,3 +627,39 @@ test('retention removes expired storage while preserving exam results and suppor
   assert.ok(await codes.findOne({_id:recentCode}));
   assert.ok(await models.notifications.exists({_id:unread._id}));
 });
+
+test('admin dashboard combines verified payment products and issued certificates within their payment mode',async()=>{
+  const fetchOverview=async(mode:'live'|'test')=>(await admin.get('/api/admin/dashboard?paymentMode='+mode).expect(200)).body.data;
+  const beforeLive=await fetchOverview('live'),beforeTest=await fetchOverview('test');
+  const liveEnrollment=new mongoose.Types.ObjectId(),testEnrollment=new mongoose.Types.ObjectId();
+  // The capture and issuance dates fall in April in India, even though UTC is still in March.
+  const recordedAt=new Date('2024-03-31T21:00:00.000Z'),printedDate=new Date('2024-02-01T00:00:00.000Z');
+  const paid={status:'paid',verifiedAt:recordedAt,currency:'INR'};
+  const internship=await models.payments.create({...paid,enrollmentId:liveEnrollment,testMode:false,amountInPaise:9900,refundAmount:500});
+  const testInternship=await models.payments.create({...paid,enrollmentId:testEnrollment,testMode:true,amountInPaise:9900});
+  const exam=await models.examPayments.create({...paid,testMode:false,amountInPaise:2900,refundAmount:400});
+  const sandboxExam=await models.examPayments.create({...paid,testMode:true,amountInPaise:2900});
+  await models.examPayments.create({...paid,testMode:false,amountInPaise:2900,status:'refunded'});
+  await models.certificateDatePayments.create({...paid,testMode:false,amountInPaise:1900,status:'needs_review'});
+  await models.certificateDatePayments.create({...paid,testMode:false,amountInPaise:1900,status:'pending'});
+  await models.certificates.create([
+    {enrollmentId:liveEnrollment,certificateId:'report-internship-live',status:'issued',paymentId:internship._id,createdAt:recordedAt,issueDate:printedDate},
+    {enrollmentId:testEnrollment,certificateId:'report-internship-test',status:'issued',paymentId:testInternship._id,createdAt:recordedAt,issueDate:printedDate},
+  ]);
+  await models.examCertificates.create([
+    {certificateId:'report-skill-live',status:'issued',testMode:false,paymentId:exam._id,createdAt:recordedAt,issueDate:recordedAt},
+    {certificateId:'report-skill-test',status:'issued',testMode:true,paymentId:sandboxExam._id,createdAt:recordedAt,issueDate:recordedAt},
+  ]);
+  const value=(data:{stats:{label:string;value:number}[]},label:string)=>data.stats.find(row=>row.label===label)!.value;
+  for(const [mode,baseline,expectedPayments,expectedAmount] of [
+    ['live',beforeLive,3,138],['test',beforeTest,2,128],
+  ] as const){
+    const result=await fetchOverview(mode);
+    assert.equal(value(result,'Successful payments')-value(baseline,'Successful payments'),expectedPayments);
+    assert.equal(value(result,'Certificate revenue')-value(baseline,'Certificate revenue'),expectedAmount);
+    assert.equal(value(result,'Certificates issued')-value(baseline,'Certificates issued'),2);
+    assert.equal(value(result,'Certificates unlocked')-value(baseline,'Certificates unlocked'),2);
+    assert.ok(result.charts['Certificates issued'].some((row:{_id:string;value:number})=>row._id==='2024-04'&&row.value===2));
+    assert.ok(result.charts['Monthly revenue (₹)'].some((row:{_id:string;value:number})=>row._id==='2024-04'&&row.value===expectedAmount));
+  }
+});

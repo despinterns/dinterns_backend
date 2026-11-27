@@ -97,7 +97,7 @@ export const certificateDatePayments=collection('certificate_date_payments',{
   startDate:Date,endDate:Date,previousStartDate:Date,previousEndDate:Date,active:Boolean,testMode:Boolean,
   gatewayOrderId:{type:String,unique:true,sparse:true},gatewayPaymentId:{type:String,unique:true,sparse:true},
   payuOrderIds:{type:[String],default:undefined,index:true,sparse:true},
-  amountInPaise:Number,currency:String,status:String,verifiedAt:Date,lease:Date,leaseToken:String,orderAttemptAt:Date,
+  amountInPaise:Number,currency:String,status:String,verifiedAt:Date,lease:Date,leaseToken:String,orderAttemptAt:Date,refundedAt:Date,refundAmount:Number,
 });
 certificateDatePayments.schema.index({enrollmentId:1,active:1},{unique:true,partialFilterExpression:{active:true}});
 export const paymentEvents = collection('payment_events',{eventId:{type:String,unique:true},paymentId:Id,type:String});
@@ -118,7 +118,7 @@ export const examPayments=collection('exam_payments',{
   examId:Id,attemptId:Id,userId:Id,examName:String,candidateName:String,testMode:Boolean,active:Boolean,
   gatewayOrderId:{type:String,unique:true,sparse:true},gatewayPaymentId:{type:String,unique:true,sparse:true},
   payuOrderIds:{type:[String],default:undefined,index:true,sparse:true},
-  amountInPaise:Number,currency:String,status:String,verifiedAt:Date,lease:Date,leaseToken:String,orderAttemptAt:Date,
+  amountInPaise:Number,currency:String,status:String,verifiedAt:Date,lease:Date,leaseToken:String,orderAttemptAt:Date,refundedAt:Date,refundAmount:Number,
 });
 examPayments.schema.index({userId:1,examId:1,testMode:1,active:1},{unique:true,partialFilterExpression:{active:true}});
 export const examCertificates=collection('exam_certificates',{

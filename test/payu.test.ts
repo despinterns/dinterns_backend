@@ -159,6 +159,12 @@ test('exam payment retries receive a new PayU transaction and a verified capture
     .expect('Location',origin+'/skill-certification/attempts/'+attempt._id+'?paymentReturn=payu');
   await postForm(webhook,callback(second)).expect(200);
   assert.equal(await models.examCertificates.countDocuments({examId,status:'issued',testMode:true}),1);
+  refunds.set('2002',{ref1:{mihpayid:'2002',amt:'4.00',status:'success',action:'refund'}});
+  await api.post(webhook).send({action:'refund',merchantTxnId:second.txnid,key:merchantKey,mihpayid:'2002',status:'success'}).expect(200);
+  const afterRefund=await models.examPayments.findById(retried._id);
+  assert.equal(afterRefund?.status,'paid');
+  assert.equal(afterRefund?.refundAmount,400);
+  assert.equal(await models.examCertificates.countDocuments({examId,status:'issued'}),1);
 });
 
 test('PayU date-edit payment updates the certificate and document dates only after capture',async()=>{
@@ -185,4 +191,9 @@ test('PayU date-edit payment updates the certificate and document dates only aft
   assert.equal(revised?.documentVersion,2);
   assert.equal(revised?.issueDate.toISOString(),'2026-03-02T00:00:00.000Z');
   assert.equal((await models.offerLetters.findOne({enrollmentId:row._id}))?.issueDate.toISOString(),'2026-02-02T00:00:00.000Z');
+  refunds.set('3001',{ref1:{mihpayid:'3001',amt:'3.00',status:'success',action:'refund'}});
+  await api.post(webhook).send({action:'refund',merchantTxnId:fields.txnid,key:merchantKey,mihpayid:'3001',status:'success'}).expect(200);
+  const afterRefund=await models.certificateDatePayments.findById(data._id);
+  assert.equal(afterRefund?.status,'paid');
+  assert.equal(afterRefund?.refundAmount,300);
 });

@@ -182,10 +182,13 @@ async function settleDateEdit(row:LocalPayment,result:GatewayPayment,eventId:str
       if(await paymentEvents.exists({eventId}))return;
       await paymentEvents.create({eventId,paymentId:row._id,type:result.status});
       if(current.status==='refunded'||!appliesToCurrentOrder(current,result))return;
-      if(result.status==='refunded'||(result.amount_refunded??0)>=row.amountInPaise){
-        await certificateDatePayments.updateOne({_id:row._id},{$set:{status:'refunded',active:false,gatewayPaymentId:result.id}});
-        await audit(actorId??row.userId,'certificate.date_edit_refund',row._id);
-        return;
+      const fullRefund=result.status==='refunded'||(result.amount_refunded??0)>=row.amountInPaise;
+      const refundAmount=fullRefund?row.amountInPaise:result.amount_refunded??0;
+      if(refundAmount>(current.refundAmount??0)&&(!current.gatewayPaymentId||current.gatewayPaymentId===result.id)){
+        await certificateDatePayments.updateOne({_id:row._id},{$set:{refundedAt:new Date(),refundAmount,
+          ...(fullRefund?{status:'refunded',active:false,gatewayPaymentId:result.id}:{})}});
+        await audit(actorId??row.userId,'certificate.date_edit_refund',row._id,{refundAmount});
+        if(fullRefund)return;
       }
       if(['paid','needs_review'].includes(current.status))return;
       if(result.status!=='captured'){
@@ -283,11 +286,16 @@ async function settleExamPayment(row:LocalPayment,result:GatewayPayment,eventId:
       if(current.status==='refunded'||await paymentEvents.exists({eventId}))return;
       await paymentEvents.create({eventId,paymentId:row._id,type:result.status});
       if((current.gatewayPaymentId&&result.id!==current.gatewayPaymentId)||!appliesToCurrentOrder(current,result))return;
-      if(result.status==='refunded'||(result.amount_refunded??0)>=row.amountInPaise){
-        await examPayments.updateOne({_id:row._id},{$set:{status:'refunded',active:false,gatewayPaymentId:result.id}});
-        await examCertificates.updateOne({paymentId:row._id},{$set:{status:'revoked'}});
-        await audit(actorId??row.userId,'exam.payment_refund',row._id);
-        return;
+      const fullRefund=result.status==='refunded'||(result.amount_refunded??0)>=row.amountInPaise;
+      const refundAmount=fullRefund?row.amountInPaise:result.amount_refunded??0;
+      if(refundAmount>(current.refundAmount??0)){
+        await examPayments.updateOne({_id:row._id},{$set:{refundedAt:new Date(),refundAmount,
+          ...(fullRefund?{status:'refunded',active:false,gatewayPaymentId:result.id}:{})}});
+        await audit(actorId??row.userId,'exam.payment_refund',row._id,{refundAmount});
+        if(fullRefund){
+          await examCertificates.updateOne({paymentId:row._id},{$set:{status:'revoked'}});
+          return;
+        }
       }
       if(current.status==='paid')return;
       if(result.status==='failed'||result.status==='authorized'){

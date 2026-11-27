@@ -1,7 +1,7 @@
 import {Router,type Request,type Response} from 'express';
-import type {Model} from 'mongoose';
+import type {Model,PipelineStage} from 'mongoose';
 import {z} from 'zod';
-import {users,sessions,domains,domainVersions,enrollments,offerLetters,submissions,evaluations,reviews,tickets,payments,certificates,certificateVersions,settings,transaction} from './models.js';
+import {users,sessions,domains,domainVersions,enrollments,offerLetters,submissions,evaluations,reviews,tickets,payments,certificateDatePayments,examPayments,certificates,examCertificates,certificateVersions,settings,transaction} from './models.js';
 import {audit,candidateName,date,duplicate,ensure,escaped,key,notify,pagination,send,string} from './http.js';
 import {decisions,stages,tracking} from './workflow.js';
 import {adminCommunication} from './communication.js';
@@ -261,23 +261,78 @@ admin.patch('/settings',async(req,res)=>{
 function series(model:Model<Record<string,any>>,expression:string,format:string,filter:Record<string,unknown>={},sum:unknown=1){
   return model.aggregate([{$match:filter},{$group:{_id:{$dateToString:{date:expression,format}},value:{$sum:sum}}},{$sort:{_id:-1}},{$limit:30},{$sort:{_id:1}}]);
 }
-admin.get('/dashboard',async(_req,res)=>{
-  const counts=await Promise.all([
+
+type DashboardMode='live'|'test';
+type ChartRow={_id:string;value:number};
+type MonthStages=Array<PipelineStage.Match|PipelineStage.Group|PipelineStage.Sort|PipelineStage.Limit>;
+function monthlyDashboardSeries(dateField:string,sum:string|number):MonthStages{
+  return [
+    {$match:{[dateField]:{$type:'date'}}},
+    {$group:{_id:{$dateToString:{date:'$'+dateField,format:'%Y-%m',timezone:'Asia/Kolkata'}},value:{$sum:sum}}},
+    {$sort:{_id:-1}},{$limit:30},{$sort:{_id:1}},
+  ];
+}
+function dashboardPayments(mode:DashboardMode){
+  const testMode=mode==='test'?true:{$ne:true};
+  const netPaise={$max:[0,{$subtract:['$amountInPaise',{$ifNull:['$refundAmount',0]}]}]};
+  function source(status:string|string[],unlocksCertificate:boolean):Array<PipelineStage.Match|PipelineStage.Project>{
+    return [
+      {$match:{testMode,status:typeof status==='string'?status:{$in:status}}},
+      {$project:{verifiedAt:1,netPaise,unlocked:{$literal:unlocksCertificate?1:0}}},
+    ];
+  }
+  return payments.aggregate<{
+    totals:{count:number;unlocked:number;paise:number}[];
+    monthly:ChartRow[];
+  }>([
+    ...source('paid',true),
+    {$unionWith:{coll:examPayments.collection.name,pipeline:source('paid',true)}},
+    {$unionWith:{coll:certificateDatePayments.collection.name,pipeline:source(['paid','needs_review'],false)}},
+    {$facet:{
+      totals:[{$group:{_id:null,count:{$sum:1},unlocked:{$sum:'$unlocked'},paise:{$sum:'$netPaise'}}}],
+      monthly:monthlyDashboardSeries('verifiedAt','$netPaise'),
+    }},
+  ]);
+}
+function dashboardCertificates(mode:DashboardMode){
+  const testMode=mode==='test'?true:{$ne:true};
+  const issuedAt={$ifNull:['$createdAt','$issueDate']};
+  return certificates.aggregate<{totals:{value:number}[];monthly:ChartRow[]}>([
+    {$match:{status:'issued'}},
+    {$lookup:{from:payments.collection.name,localField:'paymentId',foreignField:'_id',as:'payment'}},
+    {$match:{'payment.testMode':testMode}},
+    {$project:{issuedAt}},
+    {$unionWith:{coll:examCertificates.collection.name,pipeline:[{$match:{status:'issued',testMode}},{$project:{issuedAt}}]}},
+    {$facet:{totals:[{$count:'value'}],monthly:monthlyDashboardSeries('issuedAt',1)}},
+  ]);
+}
+
+admin.get('/dashboard',async(req,res)=>{
+  const mode=z.enum(['live','test']).default('live').parse(req.query.paymentMode);
+  const [registered,allDomains,activeDomains,allApplications,pendingApplications,approvedApplications,rejectedApplications,activeInterns,pendingSubmissions,completedInternships,pendingSupport,ratings,
+    registrations,applications,popularity,approval,paymentSummary,certificateSummary]=await Promise.all([
     users.countDocuments(),domains.countDocuments(),domains.countDocuments({status:'active'}),enrollments.countDocuments(),
     enrollments.countDocuments({applicationStatus:'pending'}),enrollments.countDocuments({applicationStatus:'approved'}),enrollments.countDocuments({applicationStatus:'rejected'}),
     enrollments.countDocuments({internshipStatus:{$in:[stages.rules,stages.active,stages.reviewing,stages.revision]}}),
     submissions.countDocuments({status:'pending'}),enrollments.countDocuments({submissionStatus:'approved'}),
-    certificates.countDocuments({status:'issued'}),enrollments.countDocuments({certificatePaymentStatus:'paid'}),
-    payments.countDocuments({status:'paid'}),payments.aggregate([{$match:{status:'paid'}},{$group:{_id:null,value:{$sum:{$subtract:['$amountInPaise',{$ifNull:['$refundAmount',0]}]}}}}]),
     tickets.countDocuments({status:{$nin:['Resolved','Closed']}}),reviews.aggregate([{$group:{_id:null,value:{$avg:'$rating'}}}]),
-  ]);
-  const names=['Registered users','Internship domains','Active domains','Applications','Pending applications','Approved applications','Rejected applications','Active interns','Pending submissions','Completed internships','Certificates issued','Certificates unlocked','Successful payments','Certificate revenue','Pending support requests','Average rating'];
-  const [registrations,applications,popularity,approval,issuance,revenue]=await Promise.all([
     series(users,'$createdAt','%Y-%m-%d'),series(enrollments,'$createdAt','%Y-%m'),
     enrollments.aggregate([{$group:{_id:'$domainCode',value:{$sum:1}}},{$sort:{value:-1}},{$limit:12}]),
     enrollments.aggregate([{$group:{_id:'$applicationStatus',value:{$sum:1}}}]),
-    series(certificates,'$issueDate','%Y-%m'),series(payments,'$verifiedAt','%Y-%m',{status:'paid'},{$subtract:['$amountInPaise',{$ifNull:['$refundAmount',0]}]}),
+    dashboardPayments(mode),dashboardCertificates(mode),
   ]);
-  send(res,{stats:names.map((label,index)=>({label,value:index===13?((counts[13] as any[])[0]?.value??0)/100:index===15?(counts[15] as any[])[0]?.value??0:counts[index]})),
-    charts:{'Daily registrations':registrations,'Monthly applications':applications,'Domain popularity':popularity,'Application decisions':approval,'Certificates issued':issuance,'Monthly revenue (₹)':revenue.map(row=>({...row,value:row.value/100}))}});
+  const [payment]=paymentSummary,[certificate]=certificateSummary;
+  const totals=payment?.totals[0];
+  const stats=[
+    ['Registered users',registered],['Internship domains',allDomains],['Active domains',activeDomains],['Applications',allApplications],
+    ['Pending applications',pendingApplications],['Approved applications',approvedApplications],['Rejected applications',rejectedApplications],
+    ['Active interns',activeInterns],['Pending submissions',pendingSubmissions],['Completed internships',completedInternships],
+    ['Certificates issued',certificate?.totals[0]?.value??0],['Certificates unlocked',totals?.unlocked??0],
+    ['Successful payments',totals?.count??0],['Certificate revenue',(totals?.paise??0)/100],
+    ['Pending support requests',pendingSupport],['Average rating',ratings[0]?.value??0],
+  ] as const;
+  send(res,{stats:stats.map(([label,value])=>({label,value})),charts:{
+    'Daily registrations':registrations,'Monthly applications':applications,'Domain popularity':popularity,'Application decisions':approval,
+    'Certificates issued':certificate?.monthly??[],'Monthly revenue (₹)':(payment?.monthly??[]).map(row=>({...row,value:row.value/100})),
+  }});
 });
