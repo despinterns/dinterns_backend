@@ -4,7 +4,7 @@ import {z} from 'zod';
 import {config,paymentsConfigured,payuConfigured,razorpayConfigured} from './config.js';
 import {payments,paymentEvents,certificateDatePayments,enrollments,certificates,certificateVersions,examAttempts,examCertificates,examPayments,transaction} from './models.js';
 import {audit,date,duplicate,ensure,equal,hmac,HttpError,key,noStore,notify,oid,send} from './http.js';
-import {stages,tracking} from './workflow.js';
+import {internshipPaymentStage,publishPaidSubmission,stages,tracking} from './workflow.js';
 import {creditReferral,paymentTestMode,reverseReferral} from './coordinators.js';
 import {certificateDateFeePaise,editableCertificate,reviseCertificate,sameDate,validateCertificateDates} from './certificate-edits.js';
 import {certificateOrder,certificateProduct,promoCodeInput,promoQuote} from './promos.js';
@@ -16,7 +16,7 @@ type GatewayOrder={id:string;amount:number;currency:string;status:string;receipt
 type LocalPayment=Record<string,any>;
 async function paymentEmail(row:LocalPayment,payment:GatewayPayment,description:string,href:string){
   await queueMail(row.userId,'payments',row.testMode?'DInterns test payment confirmation':'DInterns payment confirmation',{
-    lines:[payment.amount===0?'Your promo code covered the full certificate fee.':row.testMode?'A test payment was verified. No money was charged.':'We have received your payment.',
+    lines:[payment.amount===0?'Your promo code covered the full fee.':row.testMode?'A test payment was verified. No money was charged.':'We have received your payment.',
       description+' ? '+paymentAmount(payment.amount),'Payment reference: '+payment.id],href,action:'View Details',
   });
 }
@@ -48,6 +48,7 @@ async function settle(row:LocalPayment,result:GatewayPayment,eventId:string,acto
     await transaction(async()=>{
       const current=await payments.findById(row._id);
       ensure(current,404,'Payment record not found');
+      compatible(current,result);
       if(await paymentEvents.exists({eventId}))return;
       await paymentEvents.create({eventId,paymentId:row._id,type:result.status});
       if(current.status==='refunded'||!appliesToCurrentOrder(current,result))return;
@@ -67,12 +68,18 @@ async function settle(row:LocalPayment,result:GatewayPayment,eventId:string,acto
       }
       if(current.status==='paid')return;
       if(result.status==='captured'){
-        const changed=await enrollments.updateOne({_id:row.enrollmentId,internshipStatus:stages.payment,submissionStatus:'approved'},{$set:{internshipStatus:stages.review,certificatePaymentStatus:'paid'}});
-        ensure(changed.modifiedCount,409,'This enrollment is not eligible for payment');
+        const enrollment=await enrollments.findOne({_id:current.enrollmentId,userId:current.userId,...internshipPaymentStage});
+        ensure(enrollment,409,'This enrollment is not eligible for payment');
+        const legacyCheckout=enrollment.internshipStatus===stages.payment;
+        if(legacyCheckout){
+          await enrollments.updateOne({_id:enrollment._id},{$set:{internshipStatus:stages.review,certificatePaymentStatus:'paid'}});
+        }else{
+          await publishPaidSubmission(enrollment,enrollment.submissionDraft,current);
+        }
         await payments.updateOne({_id:row._id},{$set:{gatewayOrderId:result.order_id,gatewayPaymentId:result.id,status:'paid',verifiedAt:new Date()}});
         if(result.amount>0)await creditReferral(current);
-        await notify(row.userId,'Payment successful','Your certificate is unlocked. Submit your internship review to access it.',tracking(row.enrollmentId));
-        await paymentEmail(row,result,'Internship certificate for '+row.domainName,tracking(row.enrollmentId));
+        await notify(row.userId,'Payment successful',legacyCheckout?'Submit your internship review to access your certificate.':'Your tasks have been submitted for admin review.',tracking(row.enrollmentId));
+        await paymentEmail(row,result,(legacyCheckout?'Internship certificate for ':'Internship submission for ')+row.domainName,tracking(row.enrollmentId));
         await audit(actorId??row.userId,'payment.reconcile',row._id,{gatewayPaymentId:result.id});
       }else if(result.status==='failed'&&current.status!=='failed'){
         await payments.updateOne({_id:row._id},{$set:{status:'failed'}});
@@ -157,9 +164,9 @@ async function reserveGatewayOrder(row:LocalPayment,collection:typeof payments){
   }
   return row;
 }
-function checkoutView(row:LocalPayment,account:Request['account']){
+function checkoutView(row:LocalPayment,account:Request['account'],submission=false){
   if(!isPayuOrder(row.gatewayOrderId))return {orderId:row.gatewayOrderId,keyId:config.RAZORPAY_KEY_ID};
-  const product=row.examId?'DInterns Skill Certificate':row.certificateRecordId?'DInterns Certificate Date Edit':'DInterns Internship Certificate';
+  const product=row.examId?'DInterns Skill Certificate':row.certificateRecordId?'DInterns Certificate Date Edit':submission?'DInterns Internship Task Submission':'DInterns Internship Certificate';
   return {provider:'payu',orderId:row.gatewayOrderId,...(row.status==='created'?{checkout:payuCheckout(row.gatewayOrderId,row.amountInPaise,product,account)}:{})};
 }
 export const paymentRoutes=Router();
@@ -167,8 +174,8 @@ paymentRoutes.post('/promo/quote',async(req,res)=>{
   const {product,referenceId,code}=z.object({product:certificateProduct,referenceId:oid,code:promoCodeInput}).strict().parse(req.body);
   const userId=req.account._id;
   if(product==='internship'){
-    const eligible=await enrollments.exists({_id:referenceId,userId,internshipStatus:stages.payment,submissionStatus:'approved'});
-    ensure(eligible,409,'This internship is not eligible for certificate unlock');
+    const eligible=await enrollments.exists({_id:referenceId,userId,...internshipPaymentStage});
+    ensure(eligible,409,'This internship is not ready for payment');
     const order=await payments.findOne({userId,enrollmentId:referenceId}).lean();
     return send(res,await promoQuote(code,product,userId,order));
   }
@@ -179,9 +186,8 @@ paymentRoutes.post('/promo/quote',async(req,res)=>{
 });
 paymentRoutes.post('/create-order',async(req,res)=>{
   const {enrollmentId,promoCode}=z.object({enrollmentId:oid,promoCode:promoCodeInput.optional()}).strict().parse(req.body);
-  const enrollment=await enrollments.findOne({_id:enrollmentId,userId:req.account._id});
-  ensure(enrollment,404,'Internship enrollment not found');
-  ensure(enrollment.internshipStatus===stages.payment&&enrollment.submissionStatus==='approved',409,'This internship is not eligible for payment');
+  const enrollment=await enrollments.findOne({_id:enrollmentId,userId:req.account._id,...internshipPaymentStage});
+  ensure(enrollment,409,'This internship is not ready for payment. Save your tasks or refresh your tracker.');
   let row:LocalPayment|null=await certificateOrder(payments,{enrollmentId},{
     userId:req.account._id,studentInternshipId:enrollment.studentInternshipId,candidateName:enrollment.applicationDetails.fullName,
     domainName:enrollment.domainName,currency:'INR',status:'created',testMode:paymentTestMode(),
@@ -189,9 +195,10 @@ paymentRoutes.post('/create-order',async(req,res)=>{
   if(row.promoId&&row.amountInPaise===0)return send(res,paymentView(await completeFreeOrder(row,payments,req.account._id)));
   ensure(paymentsConfigured,503,'Certificate payments are currently unavailable');
   if(row.gatewayOrderId){await reconcile(row,req.account._id);row=await payments.findById(row._id);}
-  ensure(row&&!['paid','refunded'].includes(row.status),409,'Payment has already been processed. Refresh your tracker');
+  if(row?.status==='paid')return send(res,paymentView(row));
+  ensure(row&&row.status!=='refunded',409,'Payment has already been processed. Refresh your tracker');
   row=await reserveGatewayOrder(row,payments);
-  send(res,{...paymentView(row),...checkoutView(row,req.account)});
+  send(res,{...paymentView(row),...checkoutView(row,req.account,enrollment.internshipStatus!==stages.payment)});
 });
 const callback=z.object({paymentId:oid,razorpay_order_id:z.string().regex(/^order_[a-zA-Z\d]+$/),razorpay_payment_id:z.string().regex(/^pay_[a-zA-Z\d]+$/),razorpay_signature:z.string().regex(/^[a-f\d]{64}$/)}).strict();
 const dateEditRequest=z.object({enrollmentId:oid,startDate:date,endDate:date}).strict();

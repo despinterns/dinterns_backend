@@ -63,14 +63,14 @@ export const enrollments = collection('internship_enrollments',{
   active:Boolean, applicationDate:Date, approvedAt:Date, approvedBy:Id, startDate:Date, endDate:Date,
   decisionReason:String, rulesAcceptedAt:Date, rulesVersion:String, offerLetterIssuedAt:Date, offerLetterAccessedAt:Date,
   taskDocumentAccessedAt:Date, latestSubmissionId:Id, submissionVersion:Number, submissionStatus:{type:String,index:true},
-  certificatePaymentStatus:String, reviewSubmitted:Boolean, certificateStatus:String, completedAt:Date,
+  submissionDraft:Mixed, certificatePaymentStatus:String, reviewSubmitted:Boolean, certificateStatus:String, completedAt:Date,
   linkedinAlternative:String, reviewAssistance:Mixed,
 });
 enrollments.schema.index({userId:1,createdAt:-1});
 enrollments.schema.index({userId:1,domainId:1},{unique:true,partialFilterExpression:{active:true}});
 export const submissions = collection('internship_submissions',{
   enrollmentId:Id,userId:Id,certificateName:String,taskLinks:[String],linkedinPostLink:String,linkedinAlternative:String,
-  submissionVersion:Number,status:{type:String,index:true},feedback:String,reviewedBy:Id,reviewedAt:Date,submittedAt:Date,performance:performanceField,
+  submissionVersion:Number,status:{type:String,index:true},feedback:String,reviewedBy:Id,reviewedAt:Date,submittedAt:Date,performance:performanceField,paymentReceipt:Mixed,
 });
 submissions.schema.index({enrollmentId:1,submissionVersion:1},{unique:true});
 export const evaluations = collection('submission_evaluations',{submissionId:{type:Id,unique:true},reviewedBy:Id,decision:String,feedback:String,tasks:[String],performance:performanceField});

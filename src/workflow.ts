@@ -193,26 +193,59 @@ function projectLinkKey(value:string){
   }
   return value;
 }
-student.post('/enrollments/:id/submissions',async(req,res)=>{
-  const input=z.object({certificateName:candidateName,taskLinks:z.array(webLink).min(2).max(20),linkedinPostLink:webLink.optional(),confirmed:z.literal(true)}).strict().parse(req.body);
-  const row=await enrollment(req);
-  ensure(new Set(input.taskLinks.map(projectLinkKey)).size===input.taskLinks.length,400,'Submit distinct project links');
-  ensure(input.taskLinks.length>=row.minimumRequiredTasks&&input.taskLinks.length<=row.totalTasks,400,'Submit between '+row.minimumRequiredTasks+' and '+row.totalTasks+' tasks');
-  ensure(input.linkedinPostLink||row.linkedinAlternative,400,'Provide an offer-letter link or request an alternative through support');
-  const result=await transaction(async()=>{
-    const updated=await enrollments.findOneAndUpdate({_id:row._id,submissionVersion:row.submissionVersion,internshipStatus:{$in:[stages.active,stages.revision]},taskDocumentAccessedAt:{$exists:true}},{$inc:{submissionVersion:1},$set:{internshipStatus:stages.reviewing,submissionStatus:'pending'}},{new:true});
-    ensure(updated,409,'This internship is not ready for submission');
-    const submission=await submissions.create({
-      enrollmentId:row._id,userId:row.userId,certificateName:input.certificateName,taskLinks:input.taskLinks,
-      linkedinPostLink:input.linkedinPostLink,linkedinAlternative:row.linkedinAlternative,submissionVersion:updated.submissionVersion,status:'pending',submittedAt:dateNow(),
-    });
-    await enrollments.updateOne({_id:row._id},{$set:{latestSubmissionId:submission._id}});
-    await notify(row.userId,'Submission received','Your projects are awaiting evaluation.',tracking(row._id));
-    const admins=await users.find({role:'admin',accountStatus:'active'}).select('_id').lean();
-    if(admins.length) await notifications.insertMany(admins.map(admin=>({userId:admin._id,title:'Projects ready for review',body:row.studentInternshipId,href:'/admin/submissions?record='+submission._id})));
-    return submission;
+const submissionForm=z.object({certificateName:candidateName,taskLinks:z.array(webLink).min(2).max(20),linkedinPostLink:webLink.optional(),confirmed:z.literal(true)}).strict();
+const submissionStages=[stages.active,stages.revision];
+type SubmissionDraft=Omit<z.infer<typeof submissionForm>,'confirmed'>;
+
+function submissionTarget(row:Record<string,any>){
+  return {_id:row._id,submissionVersion:row.submissionVersion,internshipStatus:{$in:submissionStages},taskDocumentAccessedAt:{$exists:true}};
+}
+
+export const internshipPaymentStage={$or:[
+  {internshipStatus:stages.payment,submissionStatus:'approved'},
+  {internshipStatus:{$in:submissionStages},'submissionDraft.taskLinks.0':{$exists:true},taskDocumentAccessedAt:{$exists:true}},
+],certificatePaymentStatus:{$nin:['paid','refunded']}};
+
+export function submissionReceipt(payment:Record<string,any>){
+  const originalAmountInPaise=payment.originalAmountInPaise??payment.amountInPaise;
+  return {amountInPaise:payment.amountInPaise,originalAmountInPaise,discountInPaise:originalAmountInPaise-payment.amountInPaise,
+    promoCode:payment.promoCode,testMode:payment.testMode};
+}
+
+// The caller's transaction commits the verified payment and submission together.
+export async function publishPaidSubmission(row:Record<string,any>,draft:SubmissionDraft,payment:Record<string,any>){
+  const updated=await enrollments.findOneAndUpdate(submissionTarget(row),{
+    $inc:{submissionVersion:1},$set:{internshipStatus:stages.reviewing,submissionStatus:'pending',certificatePaymentStatus:'paid'},$unset:{submissionDraft:1},
+  },{new:true});
+  ensure(updated,409,'This internship is not ready for submission');
+  const submission=await submissions.create({
+    ...draft,enrollmentId:row._id,userId:row.userId,linkedinAlternative:row.linkedinAlternative,
+    submissionVersion:updated.submissionVersion,status:'pending',submittedAt:dateNow(),paymentReceipt:submissionReceipt(payment),
   });
-  send(res,result,201);
+  await enrollments.updateOne({_id:row._id},{$set:{latestSubmissionId:submission._id}});
+  await notify(row.userId,'Submission received','Your projects are awaiting evaluation.',tracking(row._id));
+  const admins=await users.find({role:'admin',accountStatus:'active'}).select('_id').lean();
+  if(admins.length) await notifications.insertMany(admins.map(admin=>({userId:admin._id,title:'Projects ready for review',body:row.studentInternshipId,href:'/admin/submissions?record='+submission._id})));
+  return submission;
+}
+
+student.post('/enrollments/:id/submissions',async(req,res)=>{
+  const {certificateName,taskLinks,linkedinPostLink}=submissionForm.parse(req.body);
+  const row=await enrollment(req);
+  ensure(new Set(taskLinks.map(projectLinkKey)).size===taskLinks.length,400,'Submit distinct project links');
+  ensure(taskLinks.length>=row.minimumRequiredTasks&&taskLinks.length<=row.totalTasks,400,'Submit between '+row.minimumRequiredTasks+' and '+row.totalTasks+' tasks');
+  ensure(linkedinPostLink||row.linkedinAlternative,400,'Provide an offer-letter link or request an alternative through support');
+  const draft={certificateName,taskLinks,linkedinPostLink};
+  const result=await transaction(async()=>{
+    const payment=await payments.findOne({enrollmentId:row._id,userId:row.userId});
+    ensure(payment?.status!=='refunded',409,'This internship payment was refunded. Contact support for help.');
+    if(payment?.status==='paid')return await publishPaidSubmission(row,draft,payment);
+    const updated=await enrollments.findOneAndUpdate({...submissionTarget(row),certificatePaymentStatus:{$nin:['paid','refunded']}},{$set:{submissionDraft:draft}});
+    ensure(updated,409,'This internship is not ready for submission');
+    return null;
+  });
+  if(result)send(res,result,201);
+  else send(res,{awaitingPayment:true});
 });
 
 export const reviewForm=z.object({
@@ -330,7 +363,7 @@ decisions.post('/submissions/:id/review',async(req,res)=>{
     }else ensure(!input.performance,400,'Performance can be assigned only when approving');
     await evaluations.create({submissionId:work._id,reviewedBy:req.account._id,...input});
     await submissions.updateOne({_id:work._id},{$set:{status:input.decision,feedback:input.feedback,reviewedBy:req.account._id,reviewedAt:dateNow(),performance:input.performance}});
-    const outcome={approved:stages.payment,rejected:stages.denied,revision:stages.revision}[input.decision];
+    const outcome={approved:row.certificatePaymentStatus==='paid'?stages.review:stages.payment,rejected:stages.denied,revision:stages.revision}[input.decision];
     await enrollments.updateOne({_id:row._id},{$set:{internshipStatus:outcome,submissionStatus:input.decision}});
     await notify(row.userId,outcome,input.feedback,tracking(row._id));
     await audit(req.account._id,'submission.'+input.decision,work._id);

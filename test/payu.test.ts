@@ -128,6 +128,30 @@ test('internship payment requires a valid callback and matching captured amount,
   assert.equal((await models.payments.findById(data._id))?.status,'refunded');
 });
 
+test('discounted PayU checkout publishes the saved internship tasks after verified capture',async()=>{
+  const row=await models.enrollments.create({
+    userId,studentInternshipId:'DI/PY/000004',domainName:'Python',applicationDetails:{fullName:'Maya Kumar'},
+    internshipStatus:stages.active,submissionVersion:0,totalTasks:4,minimumRequiredTasks:2,taskDocumentAccessedAt:new Date(),
+  });
+  const code='HALF099';
+  await models.promos.create({code,product:'internship',percent:50,maxUsers:1,used:0,audience:'everyone',expiresAt:new Date(Date.now()+86_400_000)});
+  await write('/api/student/enrollments/'+row._id+'/submissions').send({
+    certificateName:'Maya Kumar',taskLinks:['https://example.com/task1','https://example.com/task2'],
+    linkedinPostLink:'https://example.com/offer',confirmed:true,
+  }).expect(200);
+  const {body:{data}}=await write('/api/payments/create-order').send({enrollmentId:String(row._id),promoCode:code}).expect(200);
+  const fields=verifyFields(data,'49.50');
+  assert.equal(fields.productinfo,'DInterns Internship Task Submission');
+  assert.equal(await models.submissions.countDocuments({enrollmentId:row._id}),0);
+  providerResult(fields,'1004');
+  await postForm(webhook,callback(fields)).expect(200);
+  await postForm(webhook,callback(fields)).expect(200);
+  assert.equal(await models.submissions.countDocuments({enrollmentId:row._id}),1);
+  const submission=await models.submissions.findOne({enrollmentId:row._id}).lean();
+  assert.equal(submission?.status,'pending');
+  assert.deepEqual(submission?.paymentReceipt,{originalAmountInPaise:9900,amountInPaise:4950,discountInPaise:4950,promoCode:code,testMode:true});
+});
+
 test('exam payment retries receive a new PayU transaction and a verified capture creates one certificate',async()=>{
   const examId=new mongoose.Types.ObjectId();
   const attempt=await models.examAttempts.create({examId,userId,examName:'Python',passed:true,active:false,submittedAt:new Date()});
