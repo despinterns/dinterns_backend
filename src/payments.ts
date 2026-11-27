@@ -7,7 +7,7 @@ import {audit,date,duplicate,ensure,equal,hmac,HttpError,key,noStore,notify,oid,
 import {stages,tracking} from './workflow.js';
 import {creditReferral,paymentTestMode,reverseReferral} from './coordinators.js';
 import {certificateDateFeePaise,editableCertificate,reviseCertificate,sameDate,validateCertificateDates} from './certificate-edits.js';
-import {examCertificateFee} from './exams.js';
+import {certificateOrder,certificateProduct,promoCodeInput,promoQuote} from './promos.js';
 import {paymentAmount,queueMail} from './email.js';
 import {authenticatePayuCallback,payuCheckout,payuRefundWebhook,payuTransactionId,requirePayu,verifiedPayuRefunds,verifyPayuPayment} from './payu.js';
 
@@ -16,7 +16,7 @@ type GatewayOrder={id:string;amount:number;currency:string;status:string;receipt
 type LocalPayment=Record<string,any>;
 async function paymentEmail(row:LocalPayment,payment:GatewayPayment,description:string,href:string){
   await queueMail(row.userId,'payments',row.testMode?'DInterns test payment confirmation':'DInterns payment confirmation',{
-    lines:[row.testMode?'A test payment was verified. No money was charged.':'We have received your payment.',
+    lines:[payment.amount===0?'Your promo code covered the full certificate fee.':row.testMode?'A test payment was verified. No money was charged.':'We have received your payment.',
       description+' ? '+paymentAmount(payment.amount),'Payment reference: '+payment.id],href,action:'View Details',
   });
 }
@@ -70,7 +70,7 @@ async function settle(row:LocalPayment,result:GatewayPayment,eventId:string,acto
         const changed=await enrollments.updateOne({_id:row.enrollmentId,internshipStatus:stages.payment,submissionStatus:'approved'},{$set:{internshipStatus:stages.review,certificatePaymentStatus:'paid'}});
         ensure(changed.modifiedCount,409,'This enrollment is not eligible for payment');
         await payments.updateOne({_id:row._id},{$set:{gatewayOrderId:result.order_id,gatewayPaymentId:result.id,status:'paid',verifiedAt:new Date()}});
-        await creditReferral(current);
+        if(result.amount>0)await creditReferral(current);
         await notify(row.userId,'Payment successful','Your certificate is unlocked. Submit your internship review to access it.',tracking(row.enrollmentId));
         await paymentEmail(row,result,'Internship certificate for '+row.domainName,tracking(row.enrollmentId));
         await audit(actorId??row.userId,'payment.reconcile',row._id,{gatewayPaymentId:result.id});
@@ -85,6 +85,7 @@ async function settle(row:LocalPayment,result:GatewayPayment,eventId:string,acto
 }
 async function reconcile(row:LocalPayment,actorId?:string){
   if(!row.gatewayOrderId)return;
+  if(row.promoId&&row.amountInPaise===0)return;
   if(isPayuOrder(row.gatewayOrderId)){
     await reconcilePayu(row,row.gatewayOrderId,actorId);
     return;
@@ -103,17 +104,28 @@ async function reconcilePayu(row:LocalPayment,transactionId:string,actorId?:stri
   if(payment)await paymentSettlement(row)(row,payment,`payu:${transactionId}:${payment.status}`,actorId);
 }
 export function paymentView(row:LocalPayment){
-  const {_id,enrollmentId,amountInPaise,currency,status,verifiedAt,refundAmount,refundedAt}=row;
-  return {_id,enrollmentId,amountInPaise,currency,status,verifiedAt,refundAmount,refundedAt};
+  const {_id,enrollmentId,amountInPaise,currency,status,verifiedAt,refundAmount,refundedAt,promoCode,originalAmountInPaise}=row;
+  return {_id,enrollmentId,amountInPaise,currency,status,verifiedAt,refundAmount,refundedAt,promoCode,originalAmountInPaise};
+}
+async function completeFreeOrder(row:LocalPayment,collection:typeof payments,actorId:string){
+  const id='promo_'+row._id;
+  const registered=await collection.findOneAndUpdate({_id:row._id,promoId:row.promoId,amountInPaise:0,
+    $or:[{gatewayOrderId:{$exists:false}},{gatewayOrderId:id}]},{$set:{gatewayOrderId:id}},{new:true});
+  ensure(registered,409,'The checkout changed. Refresh and try again');
+  await paymentSettlement(registered)(registered,{id,order_id:id,amount:0,currency:'INR',status:'captured'},id,actorId);
+  const settled=await collection.findById(row._id);
+  ensure(settled?.status==='paid',409,'The certificate unlock could not be completed');
+  return settled;
 }
 async function reserveGatewayOrder(row:LocalPayment,collection:typeof payments){
+  ensure(row.amountInPaise>0,409,'The checkout amount changed. Refresh and try again');
   if((payuConfigured&&!row.gatewayOrderId)||isPayuOrder(row.gatewayOrderId)){
     requirePayu();
     ensure(row.testMode===paymentTestMode(),409,'The existing order uses a different payment mode');
     if(row.gatewayOrderId&&row.status!=='failed')return row;
     const transactionId='di'+randomBytes(11).toString('hex');
     const previousOrder=row.gatewayOrderId??{$exists:false};
-    const registered=await collection.findOneAndUpdate({_id:row._id,status:row.status,gatewayOrderId:previousOrder},{
+    const registered=await collection.findOneAndUpdate({_id:row._id,status:row.status,amountInPaise:row.amountInPaise,gatewayOrderId:previousOrder},{
       $set:{gatewayOrderId:transactionId,status:'created'},$addToSet:{payuOrderIds:transactionId},
     },{new:true});
     ensure(registered,409,'An order changed. Check the payment status and try again');
@@ -121,7 +133,7 @@ async function reserveGatewayOrder(row:LocalPayment,collection:typeof payments){
   }
   if(!row.gatewayOrderId){
     const leaseToken=randomUUID(),now=new Date();
-    const lock=await collection.findOneAndUpdate({_id:row._id,gatewayOrderId:{$exists:false},$or:[{lease:{$exists:false}},{lease:{$lte:now}}]},{$set:{lease:new Date(Date.now()+60_000),leaseToken}});
+    const lock=await collection.findOneAndUpdate({_id:row._id,amountInPaise:row.amountInPaise,gatewayOrderId:{$exists:false},$or:[{lease:{$exists:false}},{lease:{$lte:now}}]},{$set:{lease:new Date(Date.now()+60_000),leaseToken}});
     ensure(lock,409,'An order is being created. Retry shortly');
     const receipt='di_'+String(row._id);
     let existing:GatewayOrder|undefined;
@@ -151,20 +163,31 @@ function checkoutView(row:LocalPayment,account:Request['account']){
   return {provider:'payu',orderId:row.gatewayOrderId,...(row.status==='created'?{checkout:payuCheckout(row.gatewayOrderId,row.amountInPaise,product,account)}:{})};
 }
 export const paymentRoutes=Router();
+paymentRoutes.post('/promo/quote',async(req,res)=>{
+  const {product,referenceId,code}=z.object({product:certificateProduct,referenceId:oid,code:promoCodeInput}).strict().parse(req.body);
+  const userId=req.account._id;
+  if(product==='internship'){
+    const eligible=await enrollments.exists({_id:referenceId,userId,internshipStatus:stages.payment,submissionStatus:'approved'});
+    ensure(eligible,409,'This internship is not eligible for certificate unlock');
+    const order=await payments.findOne({userId,enrollmentId:referenceId}).lean();
+    return send(res,await promoQuote(code,product,userId,order));
+  }
+  const eligible=await examAttempts.exists({examId:referenceId,userId,passed:true,active:false});
+  ensure(eligible,409,'Pass this exam to unlock a certificate');
+  const order=await examPayments.findOne({userId,examId:referenceId,testMode:paymentTestMode(),active:true}).lean();
+  return send(res,await promoQuote(code,product,userId,order));
+});
 paymentRoutes.post('/create-order',async(req,res)=>{
-  const {enrollmentId}=z.object({enrollmentId:oid}).strict().parse(req.body);
-  ensure(paymentsConfigured,503,'Certificate payments are currently unavailable');
+  const {enrollmentId,promoCode}=z.object({enrollmentId:oid,promoCode:promoCodeInput.optional()}).strict().parse(req.body);
   const enrollment=await enrollments.findOne({_id:enrollmentId,userId:req.account._id});
   ensure(enrollment,404,'Internship enrollment not found');
   ensure(enrollment.internshipStatus===stages.payment&&enrollment.submissionStatus==='approved',409,'This internship is not eligible for payment');
-  let row;
-  try{
-    row=await payments.findOneAndUpdate({enrollmentId},{$setOnInsert:{
-      userId:req.account._id,studentInternshipId:enrollment.studentInternshipId,candidateName:enrollment.applicationDetails.fullName,
-      domainName:enrollment.domainName,amountInPaise:config.CERTIFICATE_FEE_PAISE,currency:'INR',status:'created',testMode:paymentTestMode(),
-    }},{upsert:true,new:true});
-  }catch(error){if(!duplicate(error,'enrollmentId'))throw error;row=await payments.findOne({enrollmentId});}
-  ensure(row,503,'The payment order could not be reserved');
+  let row:LocalPayment|null=await certificateOrder(payments,{enrollmentId},{
+    userId:req.account._id,studentInternshipId:enrollment.studentInternshipId,candidateName:enrollment.applicationDetails.fullName,
+    domainName:enrollment.domainName,currency:'INR',status:'created',testMode:paymentTestMode(),
+  },'internship',promoCode);
+  if(row.promoId&&row.amountInPaise===0)return send(res,paymentView(await completeFreeOrder(row,payments,req.account._id)));
+  ensure(paymentsConfigured,503,'Certificate payments are currently unavailable');
   if(row.gatewayOrderId){await reconcile(row,req.account._id);row=await payments.findById(row._id);}
   ensure(row&&!['paid','refunded'].includes(row.status),409,'Payment has already been processed. Refresh your tracker');
   row=await reserveGatewayOrder(row,payments);
@@ -323,20 +346,16 @@ async function settleExamPayment(row:LocalPayment,result:GatewayPayment,eventId:
 }
 
 paymentRoutes.post('/exam/order',async(req,res)=>{
-  ensure(paymentsConfigured,503,'Certificate payments are currently unavailable');
-  const {examId}=z.object({examId:oid}).strict().parse(req.body);
+  const {examId,promoCode}=z.object({examId:oid,promoCode:promoCodeInput.optional()}).strict().parse(req.body);
   const userId=req.account._id,testMode=paymentTestMode();
   const attempt=await examAttempts.findOne({examId,userId,passed:true,active:false}).sort({_id:-1});
   ensure(attempt,409,'Pass this exam to unlock a certificate');
   const filter={examId,userId,testMode,active:true};
-  let row;
-  try{
-    row=await examPayments.findOneAndUpdate(filter,{$setOnInsert:{
-      attemptId:attempt._id,examName:attempt.examName,candidateName:req.account.fullName,
-      amountInPaise:examCertificateFee,currency:'INR',status:'created',
-    }},{upsert:true,new:true});
-  }catch(error){if(!duplicate(error,'active'))throw error;row=await examPayments.findOne(filter);}
-  ensure(row,409,'Payment changed. Please try again');
+  let row:LocalPayment|null=await certificateOrder(examPayments,filter,{
+    attemptId:attempt._id,examName:attempt.examName,candidateName:req.account.fullName,currency:'INR',status:'created',
+  },'skill',promoCode);
+  if(row.promoId&&row.amountInPaise===0)return send(res,paymentView(await completeFreeOrder(row,examPayments,userId)));
+  ensure(paymentsConfigured||row.status==='paid',503,'Certificate payments are currently unavailable');
   if(row.gatewayOrderId&&row.status!=='paid'){
     await reconcile(row,userId);
     row=await examPayments.findById(row._id);

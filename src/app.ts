@@ -82,7 +82,7 @@ export function createApp(){
   });
   app.get('/api/settings/public',async(_req,res)=>{
     const row=await settings.findOne({key:'main'}).lean();
-    send(res,{policyVersion,rulesVersion,fee:config.CERTIFICATE_FEE_PAISE,examCertificateFee,paymentsConfigured,reviewTime:row?.reviewTime||''});
+    send(res,{policyVersion,rulesVersion,fee:config.CERTIFICATE_FEE_PAISE,examCertificateFee,paymentsConfigured,promoCodesEnabled:true,reviewTime:row?.reviewTime||''});
   });
   app.use('/api/student/examinations',auth,role('student','coordinator'),studentExams);
   app.use('/api/student',auth,role('student','coordinator'),student);

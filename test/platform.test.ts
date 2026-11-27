@@ -664,3 +664,117 @@ test('admin dashboard combines verified payment products and issued certificates
     assert.ok(result.charts['Monthly revenue (₹)'].some((row:{_id:string;value:number})=>row._id==='2024-04'&&row.value===expectedAmount));
   }
 });
+
+async function featureStudent(name:string,number:string){
+  const row=await models.users.create({
+    fullName:'Feature Student',email:name+'@example.com',mobileNumber:'+91'+number,
+    passwordHash:await bcrypt.hash(initialPassword,4),emailVerified:true,
+  });
+  const agent=supertest.agent(createApp());
+  await write(agent.post('/api/auth/login')).send({identifier:row.email,password:initialPassword}).expect(200);
+  return {row,agent};
+}
+
+test('promo codes enforce audience, certificate type, expiry and usage cap, and waive 100% orders without a gateway',async()=>{
+  const primary=await featureStudent('promo-primary','9812345741'),secondary=await featureStudent('promo-secondary','9812345742');
+  const enrolled=async(userId:unknown,number:string)=>models.enrollments.create({
+    userId,studentInternshipId:'DI/PROMO/'+number,domainName:'Python',
+    applicationDetails:{fullName:'Feature Student'},submissionStatus:'approved',internshipStatus:workflow.stages.payment,
+  });
+  const internship=await enrolled(primary.row._id,'000001'),otherInternship=await enrolled(secondary.row._id,'000002');
+  await models.referrals.create({userId:primary.row._id,coordinatorId:new mongoose.Types.ObjectId(),revision:0});
+  const expiryDate=new Date(Date.now()+86_400_000).toISOString().slice(0,10);
+  const selected={code:'free099',product:'internship',percent:100,audience:'selected',selectedEmails:[primary.row.email],expiryDate,maxUsers:1};
+  await write(primary.agent.post('/api/admin/promos')).send(selected).expect(403);
+  await write(admin.post('/api/admin/promos')).send(selected).expect(201).expect(({body})=>assert.equal(body.data.code,'FREE099'));
+  const quote='/api/payments/promo/quote';
+  await write(secondary.agent.post(quote)).send({product:'internship',referenceId:String(otherInternship._id),code:'FREE099'}).expect(400);
+  await write(primary.agent.post(quote)).send({product:'internship',referenceId:String(internship._id),code:'free099'}).expect(200)
+    .expect(({body})=>assert.equal(body.data.amountInPaise,0));
+  const free=await write(primary.agent.post('/api/payments/create-order')).send({enrollmentId:String(internship._id),promoCode:'FREE099'}).expect(200);
+  assert.equal(free.body.data.status,'paid');
+  assert.equal(free.body.data.amountInPaise,0);
+  assert.equal((await models.enrollments.findById(internship._id))?.internshipStatus,workflow.stages.review);
+  assert.equal(await models.referralRewards.countDocuments({paymentId:free.body.data._id}),0);
+  assert.equal((await models.payments.findById(free.body.data._id))?.gatewayOrderId,'promo_'+free.body.data._id);
+
+  const examId=new mongoose.Types.ObjectId(),freeExamId=new mongoose.Types.ObjectId();
+  for(const [person,id] of [[primary,examId],[secondary,examId],[secondary,freeExamId]] as const){
+    await models.examAttempts.create({examId:id,userId:person.row._id,examName:'Python',passed:true,active:false,submittedAt:new Date()});
+  }
+  await write(primary.agent.post(quote)).send({product:'skill',referenceId:String(examId),code:'FREE099'}).expect(400);
+  const publicCode={code:'HALF029',product:'skill',percent:50,audience:'everyone',expiryDate,maxUsers:1};
+  await write(admin.post('/api/admin/promos')).send(publicCode).expect(201);
+  await write(admin.post('/api/admin/promos')).send({...publicCode,code:'FREE029',percent:100}).expect(201);
+  const freeExam=await write(secondary.agent.post('/api/payments/exam/order')).send({examId:String(freeExamId),promoCode:'FREE029'}).expect(200);
+  assert.equal(freeExam.body.data.status,'paid');
+  assert.ok(await models.examCertificates.exists({paymentId:freeExam.body.data._id,status:'issued'}));
+  await write(primary.agent.post(quote)).send({product:'skill',referenceId:String(examId),code:'HALF029'}).expect(200)
+    .expect(({body})=>assert.equal(body.data.amountInPaise,1450));
+
+  const originalFetch=globalThis.fetch;
+  let calls=0;
+  globalThis.fetch=async(input,options)=>{
+    if(String(input)==='https://api.razorpay.com/v1/orders'){
+      calls++;
+      const data=JSON.parse(String(options?.body));
+      assert.equal(data.amount,1450);
+      return Response.json({id:'order_PromoCase',amount:data.amount,currency:'INR',status:'created',receipt:data.receipt});
+    }
+    return originalFetch(input,options);
+  };
+  try{
+    const attempts=await Promise.all([primary,secondary].map(({agent})=>write(agent.post('/api/payments/exam/order'))
+      .send({examId:String(examId),promoCode:'HALF029'})));
+    assert.deepEqual(attempts.map(response=>response.status).sort(),[200,409]);
+    assert.equal(attempts.find(response=>response.status===200)?.body.data.amountInPaise,1450);
+    assert.equal(calls,1);
+    assert.equal((await models.promos.findOne({code:'HALF029'}))?.used,1);
+  }finally{globalThis.fetch=originalFetch;}
+  await models.promos.updateOne({code:'HALF029'},{$set:{expiresAt:new Date(0)}});
+  await write(primary.agent.post(quote)).send({product:'skill',referenceId:String(examId),code:'HALF029'}).expect(400);
+  assert.equal((await models.promos.collection.indexes()).find(index=>index.key.expiresAt===1)?.expireAfterSeconds,0);
+});
+
+test('confirmed account deletion removes owned records and releases promo slots while preserving other users',async()=>{
+  const target=await featureStudent('delete-target','9812345751'),unrelated=await featureStudent('delete-keep','9812345752');
+  const id=target.row._id;
+  const path='/api/admin/users/'+id;
+  const enrollment=await models.enrollments.create({userId:id,studentInternshipId:'DI/DEL/000001'});
+  const submission=await models.submissions.create({userId:id,enrollmentId:enrollment._id,submissionVersion:1});
+  const payment=await models.payments.create({userId:id,enrollmentId:enrollment._id,status:'paid'});
+  const examPayment=await models.examPayments.create({userId:id});
+  const certificate=await models.certificates.create({userId:id,enrollmentId:enrollment._id,certificateId:'test-delete-cert'});
+  const ticket=await models.tickets.create({userId:id,ticketId:'T-delete-owned'});
+  const conversation=await models.conversations.create({userId:id,ticketId:ticket._id});
+  const thread=await models.supportMailThreads.create({contact:target.row.email});
+  const promo=await models.promos.create({code:'DELETE7',userIds:[id,unrelated.row._id],used:1,expiresAt:new Date(Date.now()+86_400_000)});
+  const rows=await Promise.all([
+    models.policies.create({userId:id}),
+    models.evaluations.create({submissionId:submission._id}),
+    models.offerLetters.create({enrollmentId:enrollment._id}),
+    models.certificateVersions.create({enrollmentId:enrollment._id,userId:id,documentVersion:1}),
+    models.paymentEvents.create({eventId:'event-delete-test',paymentId:payment._id}),
+    models.examAttempts.create({userId:id}),models.examCertificates.create({userId:id,paymentId:examPayment._id,certificateId:'exam-delete-cert'}),
+    models.reviews.create({userId:id,enrollmentId:enrollment._id}),
+    models.messages.create({conversationId:conversation._id,senderId:unrelated.row._id,content:'Reply'}),
+    models.notifications.create({userId:id}),models.emailOutbox.create({to:target.row.email,status:'pending'}),
+    models.supportMailMessages.create({threadId:thread._id,to:[target.row.email]}),
+    models.promoRedemptions.create({promoId:promo._id,userId:id,paymentId:payment._id}),
+  ]);
+  const keep=await models.tickets.create({userId:unrelated.row._id,ticketId:'T-delete-keep',phone:target.row.mobileNumber});
+  await write(target.agent.delete(path)).send({confirmEmail:target.row.email}).expect(403);
+  await write(admin.delete(path)).send({confirmEmail:unrelated.row.email}).expect(400);
+  assert.ok(await models.users.exists({_id:id}));
+  await write(admin.delete(path)).send({confirmEmail:target.row.email}).expect(200).expect({data:{deleted:true}});
+  await target.agent.get('/api/auth/me').expect(401);
+  for(const row of [target.row,enrollment,submission,payment,examPayment,certificate,ticket,conversation,thread,...rows]){
+    const model=row.constructor as typeof models.users;
+    assert.equal(await model.exists({_id:row._id}),null);
+  }
+  assert.ok(await models.tickets.exists({_id:keep._id}));
+  assert.ok(await models.users.exists({_id:unrelated.row._id}));
+  const updatedPromo=await models.promos.findById(promo._id);
+  assert.equal(updatedPromo?.used,0);
+  assert.deepEqual(updatedPromo?.userIds.map(String),[String(unrelated.row._id)]);
+});

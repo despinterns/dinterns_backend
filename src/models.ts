@@ -6,6 +6,7 @@ const Mixed = Schema.Types.Mixed;
 export const certificatePerformance=['Good','Excellent'] as const;
 export type CertificatePerformance=typeof certificatePerformance[number];
 const performanceField={type:String,enum:[...certificatePerformance]};
+const promoFields={promoId:Id,promoCode:String,originalAmountInPaise:Number};
 
 function collection(name: string, fields: ConstructorParameters<typeof Schema<Record<string, any>>>[0]) {
   return mongoose.model<Record<string, any>>(name, new Schema(fields, {
@@ -87,6 +88,7 @@ export const certificates = collection('certificates',{
 export const certificateVersions = collection('certificate_versions',certFields);
 certificateVersions.schema.index({enrollmentId:1,documentVersion:1},{unique:true});
 export const payments = collection('payments',{
+  ...promoFields,
   enrollmentId:{type:Id,unique:true},userId:{type:Id,index:true},studentInternshipId:String,candidateName:String,domainName:String,
   gatewayOrderId:{type:String,unique:true,sparse:true},gatewayPaymentId:{type:String,unique:true,sparse:true},
   payuOrderIds:{type:[String],default:undefined,index:true,sparse:true},
@@ -115,6 +117,7 @@ examAttempts.schema.index({userId:1,examId:1,active:1},{unique:true,partialFilte
 examAttempts.schema.index({active:1,submittedAt:1});
 examAttempts.schema.index({active:1,deadline:1});
 export const examPayments=collection('exam_payments',{
+  ...promoFields,
   examId:Id,attemptId:Id,userId:Id,examName:String,candidateName:String,testMode:Boolean,active:Boolean,
   gatewayOrderId:{type:String,unique:true,sparse:true},gatewayPaymentId:{type:String,unique:true,sparse:true},
   payuOrderIds:{type:[String],default:undefined,index:true,sparse:true},
@@ -175,5 +178,13 @@ export async function preparePayoutIndexes(){
   catch(error){if((error as {code?:number}).code!==27)throw error;}
 }
 coordinatorPayouts.schema.index({testMode:1,reference:1},{unique:true});
+export const promos=collection('certificate_promos',{
+  code:{type:String,unique:true},product:String,percent:Number,audience:String,userIds:[Id],maxUsers:Number,used:Number,
+  expiresAt:{type:Date,expires:0},
+});
+export const promoRedemptions=collection('certificate_promo_redemptions',{
+  promoId:Id,userId:{type:Id,index:true},paymentId:Id,expiresAt:{type:Date,expires:0},
+});
+promoRedemptions.schema.index({promoId:1,userId:1},{unique:true});
 export const models = Object.values(mongoose.models);
 export const transaction = <T>(work:()=>Promise<T>) => mongoose.connection.transaction(work);

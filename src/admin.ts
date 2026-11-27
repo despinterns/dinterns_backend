@@ -6,6 +6,8 @@ import {audit,candidateName,date,duplicate,ensure,escaped,key,notify,pagination,
 import {decisions,stages,tracking} from './workflow.js';
 import {adminCommunication} from './communication.js';
 import {adminReconcile} from './payments.js';
+import {deleteUserAccount} from './account-deletion.js';
+import {adminPromos} from './promos.js';
 import {removeAsset,storeAsset,uploads,validateAsset} from './storage.js';
 import {certificatePdf,servePdf} from './documents.js';
 import {sameDate} from './certificate-edits.js';
@@ -15,6 +17,7 @@ import {adminCoordinators,rewardPaise} from './coordinators.js';
 
 export const admin=Router();
 admin.use('/coordinators',adminCoordinators);
+admin.use('/promos',adminPromos);
 admin.use(decisions,adminCommunication);
 function filters(req:Request, search:string[], statusKey='status', domainKey?:string, dateKey='createdAt'){
   const input=pagination.parse(req.query);
@@ -164,6 +167,7 @@ async function userCounts(rows:Record<string,any>[]){
   return rows.map(row=>({...row,stats:lookup.get(String(row._id))??{applied:0,completed:0}}));
 }
 admin.get('/users',(req,res)=>listing(req,res,users,filters(req,['fullName','email','mobileNumber'],'accountStatus'),userCounts));
+admin.delete('/users/:id',deleteUserAccount);
 admin.get('/users/:id',async(req,res)=>{
   const user=await users.findById(key(req)).lean();ensure(user,404,'Account not found');
   const [applications,transactions,issued]=await Promise.all([
@@ -278,7 +282,7 @@ function dashboardPayments(mode:DashboardMode){
   function source(status:string|string[],unlocksCertificate:boolean):Array<PipelineStage.Match|PipelineStage.Project>{
     return [
       {$match:{testMode,status:typeof status==='string'?status:{$in:status}}},
-      {$project:{verifiedAt:1,netPaise,unlocked:{$literal:unlocksCertificate?1:0}}},
+      {$project:{verifiedAt:1,netPaise,charged:{$cond:[{$gt:['$amountInPaise',0]},1,0]},unlocked:{$literal:unlocksCertificate?1:0}}},
     ];
   }
   return payments.aggregate<{
@@ -289,8 +293,8 @@ function dashboardPayments(mode:DashboardMode){
     {$unionWith:{coll:examPayments.collection.name,pipeline:source('paid',true)}},
     {$unionWith:{coll:certificateDatePayments.collection.name,pipeline:source(['paid','needs_review'],false)}},
     {$facet:{
-      totals:[{$group:{_id:null,count:{$sum:1},unlocked:{$sum:'$unlocked'},paise:{$sum:'$netPaise'}}}],
-      monthly:monthlyDashboardSeries('verifiedAt','$netPaise'),
+      totals:[{$group:{_id:null,count:{$sum:'$charged'},unlocked:{$sum:'$unlocked'},paise:{$sum:'$netPaise'}}}],
+      monthly:[{$match:{charged:1}},...monthlyDashboardSeries('verifiedAt','$netPaise')],
     }},
   ]);
 }

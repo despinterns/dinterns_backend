@@ -1,7 +1,7 @@
 import {Router,type Request,type Response} from 'express';
 import multer from 'multer';
 import {z} from 'zod';
-import {examinations,examAttempts,examCertificates,transaction} from './models.js';
+import {examinations,examAttempts,examCertificates,examPayments,transaction} from './models.js';
 import {audit,duplicate,ensure,HttpError,key,oid,pagination,send,string} from './http.js';
 import {removeAsset,storeAsset} from './storage.js';
 import {paymentTestMode} from './coordinators.js';
@@ -107,17 +107,20 @@ studentExams.get('/progress',async(req,res)=>{
   const filter={examId:{$in:ids},userId};
   const expired=await examAttempts.find({...filter,active:true,deadline:{$lte:new Date()}}).select('_id').lean();
   await Promise.all(expired.map(row=>finishAttempt(row._id,userId)));
-  const [attempts,passed,certificates]=await Promise.all([
+  const testMode=paymentTestMode();
+  const [attempts,passed,certificates,orders]=await Promise.all([
     Promise.all(ids.map(examId=>examAttempts.findOne({examId,userId}).sort({_id:-1}).lean())),
     examAttempts.distinct('examId',{...filter,passed:true}),
-    examCertificates.find({...filter,testMode:paymentTestMode(),status:'issued'}).select('examId certificateId').lean(),
+    examCertificates.find({...filter,testMode,status:'issued'}).select('examId certificateId').lean(),
+    examPayments.find({...filter,testMode,active:true}).select('examId amountInPaise').lean(),
   ]);
   const unlocked=new Map(certificates.map(cert=>[String(cert.examId),cert.certificateId]));
+  const prices=new Map(orders.map(order=>[String(order.examId),{amountInPaise:order.amountInPaise}]));
   const hasPassed=new Set(passed.map(String));
   send(res,Object.fromEntries(ids.map((id,index)=>{
     const attempt=attempts[index];
     return [id,{attempt:attempt?(attempt.active?{_id:attempt._id,active:true}:resultView(attempt)):null,
-      passed:hasPassed.has(id),certificateId:unlocked.get(id)}];
+      passed:hasPassed.has(id),certificateId:unlocked.get(id),payment:prices.get(id)}];
   })));
 });
 studentExams.post('/:id/start',async(req,res)=>{
