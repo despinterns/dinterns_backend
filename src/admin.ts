@@ -331,7 +331,7 @@ admin.get('/dashboard',async(req,res)=>{
     ['Successful payments',totals?.count??0],['Certificate revenue',(totals?.paise??0)/100],
     ['Pending support requests',pendingSupport],['Average rating',ratings[0]?.value??0],
   ] as const;
-  send(res,{stats:stats.map(([label,value])=>({label,value})),charts:{
+  send(res,{paymentMode:mode,stats:stats.map(([label,value])=>({label,value})),charts:{
     'Daily registrations':registrations,'Monthly applications':applications,'Domain popularity':popularity,'Application decisions':approval,
     'Certificates issued':certificate?.monthly??[],'Monthly revenue (₹)':(payment?.monthly??[]).map(row=>({...row,value:row.value/100})),
   }});

@@ -655,6 +655,7 @@ test('admin dashboard combines verified payment products and issued certificates
     ['live',beforeLive,3,138],['test',beforeTest,2,128],
   ] as const){
     const result=await fetchOverview(mode);
+    assert.equal(result.paymentMode,mode);
     assert.equal(value(result,'Successful payments')-value(baseline,'Successful payments'),expectedPayments);
     assert.equal(value(result,'Certificate revenue')-value(baseline,'Certificate revenue'),expectedAmount);
     assert.equal(value(result,'Certificates issued')-value(baseline,'Certificates issued'),2);
