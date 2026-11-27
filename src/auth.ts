@@ -58,7 +58,18 @@ export function accountView(account:Account){
 }
 const challengePrefix = config.NODE_ENV==='test'?'00':'0000';
 export const authentication = Router();
-const limited = rateLimit({windowMs:15*60_000,limit:config.NODE_ENV==='test'?100:12});
+function tooManyAuthRequests(_req:Request,res:Response){
+  noStore(res);
+  const retryAfterSeconds=Number(res.getHeader('Retry-After'));
+  res.status(429).json({error:{message:'Too many requests. Please try again later.',retryAfterSeconds}});
+}
+const authWindow=15*60_000;
+const limited=rateLimit({windowMs:authWindow,limit:config.NODE_ENV==='test'?100:12,handler:tooManyAuthRequests});
+const limitLoginTraffic=rateLimit({windowMs:60_000,limit:120,handler:tooManyAuthRequests});
+const limitLoginAttempts=rateLimit({
+  windowMs:authWindow,limit:12,skipSuccessfulRequests:true,handler:tooManyAuthRequests,
+  keyGenerator:(_req,res)=>res.locals.loginLimitKey,
+});
 authentication.get('/challenge',limited,(_req,res)=>{
   const challenge=Date.now()+'.'+randomBytes(24).toString('hex');
   noStore(res);
@@ -107,9 +118,20 @@ authentication.post('/signup',limited,async(req,res)=>{
 function loginFilter(identifier:string){
   return identifier.includes('@')?{email:email.parse(identifier)}:{mobileNumber:mobile.parse(identifier)};
 }
-authentication.post('/login',limited,async(req,res)=>{
-  const input=z.object({identifier:string(3,254),password:z.string().min(1).max(100),remember:z.boolean().default(false)}).strict().parse(req.body);
-  const user=await users.findOne(loginFilter(input.identifier)).select('+passwordHash');
+const loginInput=z.object({identifier:string(3,254),password:z.string().min(1).max(100),remember:z.boolean().default(false)}).strict();
+const findLoginUser=(filter:ReturnType<typeof loginFilter>)=>users.findOne(filter).select('+passwordHash').exec();
+type LoginAttempt={input:z.infer<typeof loginInput>;user:Awaited<ReturnType<typeof findLoginUser>>};
+authentication.post('/login',limitLoginTraffic,async(req,res,next)=>{
+  const input=loginInput.parse(req.body);
+  const filter=loginFilter(input.identifier);
+  const user=await findLoginUser(filter);
+  // Email and mobile share a limit for the same account.
+  const identity=user?`account:${user._id}`:`identifier:${filter.email??filter.mobileNumber}`;
+  res.locals.loginLimitKey=hmac(config.JWT_SECRET,'login:'+identity);
+  res.locals.loginAttempt={input,user} satisfies LoginAttempt;
+  next();
+},limitLoginAttempts,async(_req,res)=>{
+  const {input,user}=res.locals.loginAttempt as LoginAttempt;
   const match=await bcrypt.compare(input.password,user?.passwordHash||fakeHash);
   ensure(match&&user&&user.accountStatus==='active',401,'Invalid credentials or unavailable account');
   const session=await transaction(async()=>{

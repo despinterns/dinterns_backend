@@ -37,7 +37,11 @@ export function createApp(){
     origin:(origin,callback)=>callback(null,origin===config.FRONTEND_URL),credentials:true,
     allowedHeaders:['Content-Type','X-DInterns'],methods:['GET','POST','PATCH','DELETE','OPTIONS'],maxAge:600,
   }));
-  app.use('/api',rateLimit({windowMs:60_000,limit:config.NODE_ENV==='test'?2000:240}));
+  app.use('/api',rateLimit({
+    windowMs:60_000,limit:config.NODE_ENV==='test'?2000:240,
+    // Sign-in has its own traffic and account limits.
+    skip:req=>req.method==='POST'&&/^\/auth\/login\/?$/i.test(req.path),
+  }));
   app.use('/api',(req,res,next)=>{
     if(!['GET','HEAD','OPTIONS'].includes(req.method)&&(req.get('Origin')!==config.FRONTEND_URL||req.get('X-DInterns')!=='web')){
       return next(new HttpError(403,'The request origin could not be verified'));

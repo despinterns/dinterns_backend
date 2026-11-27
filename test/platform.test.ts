@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {after,before,test} from 'node:test';
 import {createHash,createHmac} from 'node:crypto';
+import bcrypt from 'bcryptjs';
 import mongoose from 'mongoose';
 import {MongoMemoryReplSet} from 'mongodb-memory-server';
 import supertest from 'supertest';
@@ -71,6 +72,22 @@ after(async()=>{
   }
   await mongo?.stop();
   globalThis.fetch=realFetch;
+});
+test('login limits failures per account and shares the limit across its email and mobile aliases',async()=>{
+  const passwordHash=await bcrypt.hash(initialPassword,4);
+  const target=await models.users.create({fullName:'Login Target',email:'login-target@example.com',mobileNumber:'+919812345710',passwordHash});
+  const unrelated=await models.users.create({fullName:'Separate Account',email:'separate-account@example.com',mobileNumber:'+919812345711',passwordHash});
+  for(let attempt=0;attempt<12;attempt++){
+    const identifier=attempt%2?target.email:target.mobileNumber;
+    await write(api.post('/api/auth/login')).send({identifier,password:'wrong-password'}).expect(401);
+  }
+  const blocked=await write(api.post('/api/auth/login')).send({identifier:target.email,password:initialPassword}).expect(429);
+  const seconds=blocked.body.error.retryAfterSeconds;
+  assert.equal(seconds,Number(blocked.headers['retry-after']));
+  assert.ok(seconds>60&&seconds<=900);
+  for(let attempt=0;attempt<13;attempt++){
+    await write(api.post('/api/auth/login')).send({identifier:unrelated.email,password:initialPassword}).expect(200);
+  }
 });
 test('verified signup, automatic login, policy acceptance, role checks and email password reset',async()=>{
   const enrolled=await signup(1);
