@@ -1053,6 +1053,49 @@ test('coordinator credits each purchase once and removal preserves accrued commi
   assert.equal((await admin.get(path+'/referrals').expect(200)).body.data.items[0].student.email,person.row.email);
 });
 
+test('admins can delete a submitted internship, invalidate its certificate, and retain live receipts',async()=>{
+  const student=await featureStudent('delete-internship','9812345753');
+  const userId=student.row._id,studentInternshipId='DI/DEL/000071';
+  const enrollment=await models.enrollments.create({userId,studentInternshipId,internshipStatus:workflow.stages.complete});
+  const enrollmentId=enrollment._id;
+  const earlier=await models.submissions.create({userId,enrollmentId,submissionVersion:1,status:'revision'});
+  const submission=await models.submissions.create({userId,enrollmentId,submissionVersion:2,status:'approved'});
+  const payment=await models.payments.create({userId,enrollmentId,status:'paid',testMode:false,amountInPaise:9900});
+  const datePayment=await models.certificateDatePayments.create({userId,enrollmentId,status:'pending',testMode:false,amountInPaise:1900});
+  const certificate=await models.certificates.create({userId,enrollmentId,certificateId:studentInternshipId,status:'issued'});
+  const removed=await Promise.all([
+    models.evaluations.create({submissionId:submission._id,decision:'approved'}),
+    models.offerLetters.create({enrollmentId}),
+    models.certificateVersions.create({enrollmentId,documentVersion:1}),
+    models.reviews.create({userId,enrollmentId}),
+    models.notifications.create({userId,href:workflow.tracking(enrollmentId)}),
+    models.emailOutbox.create({to:student.row.email,mail:{href:workflow.tracking(enrollmentId)}}),
+    models.paymentEvents.create({eventId:'delete-internship-test-event',paymentId:datePayment._id}),
+  ]);
+  const keep=await models.enrollments.create({userId,studentInternshipId:'DI/DEL/000072'});
+  const path='/api/admin/submissions/'+submission._id;
+  const payload={confirmInternshipId:studentInternshipId};
+  await write(student.agent.delete(path)).send(payload).expect(403);
+  await write(admin.delete(path)).send({confirmInternshipId:keep.studentInternshipId}).expect(400);
+  await write(admin.delete(path)).send(payload).expect(409);
+  assert.ok(await models.enrollments.exists({_id:enrollmentId}));
+  await models.certificateDatePayments.updateOne({_id:datePayment._id},{$set:{status:'paid',testMode:true}});
+  await write(api.post('/api/certificates/verify')).send({id:studentInternshipId}).expect(200)
+    .expect(({body})=>assert.equal(body.data.status,'issued'));
+  await write(admin.delete(path)).send(payload).expect(200).expect({data:{deleted:true}});
+  await admin.get(path).expect(404);
+  await student.agent.get('/api/student/enrollments/'+enrollmentId).expect(404);
+  await write(api.post('/api/certificates/verify')).send({id:studentInternshipId}).expect(200).expect({data:{status:'invalid'}});
+  for(const row of [enrollment,earlier,submission,datePayment,certificate,...removed]){
+    const model=row.constructor as typeof models.users;
+    assert.equal(await model.exists({_id:row._id}),null);
+  }
+  assert.ok(await models.payments.exists({_id:payment._id,status:'paid'}));
+  assert.ok(await models.enrollments.exists({_id:keep._id}));
+  assert.ok(await models.users.exists({_id:userId}));
+  assert.ok(await models.retiredInternshipIds.exists({_id:internshipLifecycle.internshipIdFingerprint(studentInternshipId)}));
+});
+
 test('confirmed account deletion removes owned records and releases promo slots while preserving other users',async()=>{
   const target=await featureStudent('delete-target','9812345751'),unrelated=await featureStudent('delete-keep','9812345752');
   const id=target.row._id;

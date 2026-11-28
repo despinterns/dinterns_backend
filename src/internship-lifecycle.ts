@@ -1,10 +1,11 @@
+import {createHash} from 'node:crypto';
 import {shiftCalendarMonth} from './certificate-edits.js';
 import {queueMail} from './email.js';
-import {notify} from './http.js';
+import {audit,ensure,notify} from './http.js';
 import {
   audits,certificates,certificateDatePayments,certificateVersions,conversations,emailOutbox,enrollments,
   evaluations,messages,notifications,offerLetters,paymentEvents,payments,promoRedemptions,promos,
-  referralRewards,reviews,submissions,tickets,transaction,
+  referralRewards,retiredInternshipIds,reviews,submissions,tickets,transaction,
 } from './models.js';
 
 export const stages={
@@ -13,6 +14,7 @@ export const stages={
   payment:'Certificate Unlock Pending', review:'Review Pending', available:'Certificate Available', complete:'Completed',
 } as const;
 export const tracking=(id:unknown)=>'/student/internships/'+id;
+export const internshipIdFingerprint=(id:string)=>createHash('sha256').update(id).digest('hex');
 const expiringStages=[stages.rules,stages.active,stages.revision,stages.denied];
 const day=86_400_000,indiaOffset=330*60_000;
 const statusScope={applicationStatus:'approved',internshipStatus:{$in:expiringStages},
@@ -83,15 +85,38 @@ async function purgeExpiredEnrollment(id:unknown,now:Date){
   await transaction(async()=>{
     const filter={_id:id,internshipStatus:stages.expired,reapplyUntil:{$lte:now}};
     const row=await enrollments.findOneAndDelete(filter);
-    if(!row)return;
+    if(row)await purgeEnrollmentRecords(row);
+  });
+}
+
+export async function deleteSubmittedInternship(submissionId:string,confirmation:string,actorId:unknown){
+  await transaction(async()=>{
+    const submission=await submissions.findById(submissionId).select('enrollmentId').lean();
+    ensure(submission,404,'Submission not found');
+    const row=await enrollments.findOneAndDelete({_id:submission.enrollmentId,studentInternshipId:confirmation});
+    ensure(row,400,'Enter the internship ID shown in the submission to confirm deletion');
+    const openPayment={enrollmentId:row._id,amountInPaise:{$gt:0},testMode:{$ne:true},status:{$in:['created','pending']}};
+    ensure(!await payments.exists(openPayment)&&!await certificateDatePayments.exists(openPayment),
+      409,'Resolve the pending live payment before deleting this internship');
+    // Reserve a fingerprint so an old certificate QR can never verify a different student's certificate.
+    await retiredInternshipIds.create({_id:internshipIdFingerprint(row.studentInternshipId)});
+    await purgeEnrollmentRecords(row,true);
+    await audit(actorId,'submission.delete','deleted-internship');
+  });
+}
+
+async function purgeEnrollmentRecords(row:Record<string,any>,removeTestPayments=false){
     const scope={enrollmentId:row._id};
     const submissionIds=await submissions.distinct('_id',scope);
     const ticketIds=await tickets.distinct('_id',scope);
     const conversationScope={$or:[scope,{ticketId:{$in:ticketIds}}]};
     const conversationIds=await conversations.distinct('_id',conversationScope);
     const certificateIds=await certificates.distinct('_id',scope);
-    // Captured or refunded money remains in the payment ledger for refunds and payout reconciliation.
-    const removablePayment={...scope,$nor:[{amountInPaise:{$gt:0},status:{$in:['paid','refunded']}}]};
+    // Real receipts remain available for refunds and payout reconciliation.
+    const removablePayment={...scope,$nor:[{
+      amountInPaise:{$gt:0},status:{$in:['paid','refunded','needs_review']},
+      ...(removeTestPayments?{testMode:{$ne:true}}:{}),
+    }]};
     const paymentIds=[...await payments.distinct('_id',removablePayment),...await certificateDatePayments.distinct('_id',removablePayment)];
     const redemptions=await promoRedemptions.find({paymentId:{$in:paymentIds}}).select('promoId').lean();
     for(const redemption of redemptions)await promos.updateOne({_id:redemption.promoId,used:{$gt:0}},{$inc:{used:-1}});
@@ -109,14 +134,14 @@ async function purgeExpiredEnrollment(id:unknown,now:Date){
     await messages.deleteMany({conversationId:{$in:conversationIds}});
     await conversations.deleteMany(conversationScope);
     await tickets.deleteMany(scope);
-    const relatedLinks=[tracking(row._id),...ticketIds.map(ticketId=>'/student/support?record='+ticketId)];
+    const relatedLinks=[tracking(row._id),'/admin/applications?record='+row._id,
+      ...ticketIds.map(ticketId=>'/student/support?record='+ticketId)];
     const noteScope={href:{$in:[...relatedLinks,...submissionIds.map(submissionId=>'/admin/submissions?record='+submissionId)]}};
     const noteIds=await notifications.distinct('_id',noteScope);
     await notifications.deleteMany(noteScope);
     await emailOutbox.deleteMany({'mail.href':{$in:relatedLinks}});
     const targets=[row._id,...submissionIds,...paymentIds,...certificateIds,...ticketIds,...conversationIds,...noteIds].map(String);
     await audits.deleteMany({targetId:{$in:targets}});
-  });
 }
 
 export async function runInternshipSweep(now:Date,stillAuthorized:(payment:Record<string,any>)=>Promise<boolean>){

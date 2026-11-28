@@ -71,6 +71,7 @@ enrollments.schema.index({userId:1,createdAt:-1});
 enrollments.schema.index({internshipStatus:1,deadlineAt:1});
 enrollments.schema.index({internshipStatus:1,reapplyUntil:1});
 enrollments.schema.index({userId:1,domainId:1},{unique:true,partialFilterExpression:{active:true}});
+export const retiredInternshipIds=collection('retired_internship_ids',{_id:String});
 export const submissions = collection('internship_submissions',{
   enrollmentId:Id,userId:Id,certificateName:String,taskLinks:[String],linkedinPostLink:String,linkedinAlternative:String,
   submissionVersion:Number,status:{type:String,index:true},feedback:String,reviewedBy:Id,reviewedAt:Date,submittedAt:Date,performance:performanceField,paymentReceipt:Mixed,

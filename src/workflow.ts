@@ -2,15 +2,15 @@ import {randomInt} from 'node:crypto';
 import {Router,type Request} from 'express';
 import {z} from 'zod';
 import {config,rulesVersion} from './config.js';
-import {domains,enrollments,domainVersions,notifications,offerLetters,submissions,evaluations,reviews,certificates,certificateVersions,payments,transaction,users,certificatePerformance} from './models.js';
-import {audit,candidateName,duplicate,email,ensure,key,notify,oid,send,signatory,string} from './http.js';
+import {domains,enrollments,domainVersions,notifications,offerLetters,submissions,evaluations,reviews,certificates,certificateVersions,payments,retiredInternshipIds,transaction,users,certificatePerformance} from './models.js';
+import {audit,candidateName,duplicate,email,enrollmentCode,ensure,key,notify,oid,send,signatory,string} from './http.js';
 import {accountView} from './auth.js';
 import {certificatePdf,offerPdf,recommendationPdf,servePdf} from './documents.js';
 import {changeCertificateName,reviseCertificate,shiftCalendarMonth} from './certificate-edits.js';
 import {fetchTask} from './storage.js';
 import {queueMail} from './email.js';
 import {hasSiteReview,programReviewForm} from './review-workflow.js';
-import {expiredInternship,indiaDay,internshipDeadline,openDeadline,refreshInternship,stages,tracking} from './internship-lifecycle.js';
+import {deleteSubmittedInternship,expiredInternship,indiaDay,internshipDeadline,internshipIdFingerprint,openDeadline,refreshInternship,stages,tracking} from './internship-lifecycle.js';
 
 export {stages,tracking};
 const openFilter={status:'active'};
@@ -80,9 +80,10 @@ student.post('/applications',async(req,res)=>{
       const row=await transaction(async()=>{
         const domain=await domains.findOne({_id:input.domainId,...openFilter});
         ensure(domain,409,'This domain is closed to applications');
-        await domains.updateOne({_id:domain._id},{$inc:{applicationCount:1}},{timestamps:false});
         const {domainId,...details}=input;
         const id='DI/'+domain.domainCode+'/'+randomInt(1_000_000).toString().padStart(6,'0');
+        if(await retiredInternshipIds.exists({_id:internshipIdFingerprint(id)}))return null;
+        await domains.updateOne({_id:domain._id},{$inc:{applicationCount:1}},{timestamps:false});
         const applicationDate=dateNow();
         const row=await enrollments.create({
           durationMonths:1,
@@ -94,7 +95,7 @@ student.post('/applications',async(req,res)=>{
         await notify(req.account._id,'Application submitted',domain.domainName+' is under review.',tracking(row._id));
         return row;
       });
-      return send(res,row,201);
+      if(row)return send(res,row,201);
     }catch(error){
       if(duplicate(error,'studentInternshipId')) continue;
       if(duplicate(error,'domainId')) ensure(false,409,'You already have an application for this internship');
@@ -316,6 +317,11 @@ student.get(['/enrollments/:id/certificate','/enrollments/:id/recommendation-let
 });
 
 export const decisions=Router();
+decisions.delete('/submissions/:id',async(req,res)=>{
+  const {confirmInternshipId}=z.object({confirmInternshipId:enrollmentCode}).strict().parse(req.body);
+  await deleteSubmittedInternship(key(req),confirmInternshipId,req.account._id);
+  send(res,{deleted:true});
+});
 decisions.post('/applications/:id/approve',async(req,res)=>{
   z.object({}).strict().parse(req.body??{});
   await transaction(async()=>{
