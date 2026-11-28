@@ -167,7 +167,7 @@ export const settings = collection('platform_settings',{key:{type:String,unique:
 export const coordinatorApplications=collection('coordinator_applications',{
   userId:{type:Id,unique:true},fullName:String,email:String,mobileNumber:String,college:String,collegeKey:String,city:String,
   branch:String,year:String,motivation:String,status:{type:String,index:true},feedback:String,reviewedBy:Id,reviewedAt:Date,
-  inviteCode:{type:String,unique:true,sparse:true},revision:Number,upiId:String,
+  inviteCode:{type:String,unique:true,sparse:true},revision:Number,upiId:String,policyAcceptedAt:Date,
 });
 coordinatorApplications.schema.index({collegeKey:1},{unique:true,partialFilterExpression:{status:'approved'}});
 

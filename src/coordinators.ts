@@ -49,19 +49,21 @@ export async function reverseReferral(payment:Record<string,any>){
 }
 const application=z.object({
   college:string(3,150),city:string(2,100),branch:string(2,100),year:string(1,40),motivation:string(0,1000).default(''),
+  policyAccepted:z.literal(true,{error:'Accept the College Coordinator Policy to submit your application'}),
 }).strict();
 export const coordinatorApply=Router();
 coordinatorApply.get('/',async(req,res)=>send(res,await coordinatorApplications.findOne({userId:req.account._id})
-  .select('college city branch year motivation status feedback reviewedAt').lean()));
+  .select('college city branch year motivation status feedback reviewedAt policyAcceptedAt').lean()));
 coordinatorApply.post('/',async(req,res)=>{
   ensure(req.account.role==='student',403,'A student account is required to apply');
-  const input=application.parse(req.body);
-  const collegeKey=input.college.normalize('NFKC').toLowerCase().replace(/\s+/g,' ');
+  const {college,city,branch,year,motivation}=application.parse(req.body);
+  const collegeKey=college.normalize('NFKC').toLowerCase().replace(/\s+/g,' ');
   const applicant=req.account;
   try{
     await transaction(async()=>{
       const row=await coordinatorApplications.findOneAndUpdate({userId:applicant._id,status:{$ne:'approved'}},{$set:{
-        ...input,collegeKey,fullName:applicant.fullName,email:applicant.email,mobileNumber:applicant.mobileNumber,status:'pending',
+        college,city,branch,year,motivation,collegeKey,policyAcceptedAt:new Date(),
+        fullName:applicant.fullName,email:applicant.email,mobileNumber:applicant.mobileNumber,status:'pending',
       },$unset:{feedback:1,reviewedAt:1,reviewedBy:1},$setOnInsert:{revision:0}},{upsert:true,new:true});
       ensure(row,409,'Coordinator approval has already been granted');
     });

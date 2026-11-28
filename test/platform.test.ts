@@ -110,7 +110,11 @@ test('verified signup, automatic login, policy acceptance, role checks and email
   await write(coordinator.post('/api/auth/login')).send(authInput(4)).expect(200);
   await coordinator.get('/api/coordinator').expect(403);
   const college={college:'Example Institute',city:'Delhi',branch:'Computer Science',year:'Third year',motivation:'Help students find projects'};
-  await write(coordinator.post('/api/coordinator-application')).send(college).expect(201);
+  await write(coordinator.post('/api/coordinator-application')).send(college).expect(400);
+  await write(coordinator.post('/api/coordinator-application')).send({...college,policyAccepted:false}).expect(400);
+  await write(coordinator.post('/api/coordinator-application')).send({...college,policyAccepted:true}).expect(201);
+  const application=(await coordinator.get('/api/coordinator-application').expect(200)).body.data;
+  assert.ok(Number.isFinite(Date.parse(application.policyAcceptedAt)));
   const pending=(await admin.get('/api/admin/coordinators?status=pending').expect(200)).body.data;
   coordinatorApplicationId=pending.items[0]._id;
   await write(coordinator.post('/api/admin/coordinators/'+coordinatorApplicationId+'/review')).send({decision:'approved'}).expect(403);
