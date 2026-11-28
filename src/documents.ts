@@ -1,5 +1,6 @@
 import {createRequire} from 'node:module';
 import PDFDocument from 'pdfkit';
+import QRCode from 'qrcode';
 import {readFile} from 'node:fs/promises';
 import {PDFDocument as TemplatePdf,PDFName,PDFString} from 'pdf-lib';
 import {config} from './config.js';
@@ -46,7 +47,7 @@ function pdfBuffer(pdf:PDFKit.PDFDocument){
 
 type DocumentLink={url:string;x:number;y:number;width:number;height:number};
 
-async function renderLetter(asset:string,write:(pdf:PDFKit.PDFDocument)=>DocumentLink[]|void,certificateId?:string){
+async function renderLetter(asset:string,write:(pdf:PDFKit.PDFDocument)=>DocumentLink[]|void){
   const template=await TemplatePdf.load(await readFile(new URL('../assets/'+asset,import.meta.url)));
   const page=template.getPage(0);
   const pdf=new PDFDocument({size:[page.getWidth(),page.getHeight()],margin:0});
@@ -56,7 +57,6 @@ async function renderLetter(asset:string,write:(pdf:PDFKit.PDFDocument)=>Documen
   const [overlay]=await template.embedPdf(await output);
   page.drawPage(overlay);
   for(const link of links??[])addDocumentLink(template,link);
-  if(certificateId)addVerificationLink(template,certificateId);
   return Buffer.from(await template.save());
 }
 
@@ -67,13 +67,6 @@ function addDocumentLink(template:TemplatePdf,{url,x,y,width,height}:DocumentLin
     Border:[0,0,0],A:{S:PDFName.of('URI'),URI:PDFString.of(url)},
   });
   page.node.addAnnot(template.context.register(link));
-}
-
-function addVerificationLink(template:TemplatePdf,certificateId:string){
-  const width=template.getPage(0).getWidth();
-  const verificationUrl=new URL('/verify-certificate',config.PUBLIC_SITE_URL);
-  verificationUrl.searchParams.set('id',certificateId);
-  addDocumentLink(template,{url:verificationUrl.href,x:width/2-125,y:523,width:250,height:14});
 }
 
 const letterRole=(domain:string)=>domain.replace(/\s+(internship|intern)$/i,'')+' Intern';
@@ -154,7 +147,69 @@ export function recommendationPdf(data:DocumentInfo){
   });
 }
 
-const certificateTemplate=new URL('../assets/internship-certificate-template.pdf',import.meta.url);
+const certificateBlue='#0066CC';
+function certificateVerificationUrl(id:string){
+  const url=new URL('/verify-certificate',config.PUBLIC_SITE_URL);
+  if(id!=='SAMPLE')url.searchParams.set('id',id);
+  return url;
+}
+
+function certificateBody(pdf:PDFKit.PDFDocument,text:string,y:number){
+  const width=pdf.page.width-252;
+  const options={width,align:'center' as const,lineGap:2};
+  pdf.font('Helvetica').fontSize(11).fillColor('#1E293B');
+  for(let size=11;pdf.heightOfString(text,options)>65&&size>9;size-=0.5)pdf.fontSize(size-0.5);
+  pdf.text(text,126,y,options);
+}
+
+function certificateName(pdf:PDFKit.PDFDocument,name:string){
+  const width=455,x=(pdf.page.width-width)/2;
+  pdf.fillColor(certificateBlue);
+  if(!/^[A-Za-z .’'\-]+$/.test(name)){
+    writeName(pdf,name,x,219,width,26,true);
+    return;
+  }
+  pdf.font('Times-BoldItalic').fontSize(28);
+  const fittedSize=Math.min(28,28*width/Math.max(1,pdf.widthOfString(name)));
+  pdf.fontSize(fittedSize).text(name,(pdf.page.width-pdf.widthOfString(name))/2,247,{lineBreak:false,baseline:'alphabetic'});
+}
+
+function certificateFooter(pdf:PDFKit.PDFDocument,id:string,issueDate:Date,qrSize:number){
+  const verification=certificateVerificationUrl(id);
+  const url=verification.href;
+  const x=88,y=501.5-qrSize/2,textX=x+qrSize+12;
+  pdf.save();
+  pdf.rect(88,499,174,35).fill('#FCFDFF');
+  pdf.roundedRect(x,y,qrSize,qrSize,7).fillAndStroke('#FFFFFF','#C7D1DE');
+  const {modules}=QRCode.create(url,{errorCorrectionLevel:'M'});
+  const unit=(qrSize-2)/(modules.size+8);
+  const inset=1+4*unit;
+  for(let row=0;row<modules.size;row++){
+    for(let column=0;column<modules.size;column++){
+      if(modules.get(row,column))pdf.rect(x+inset+column*unit,y+inset+row*unit,unit,unit);
+    }
+  }
+  pdf.fill(letterNavy).restore();
+
+  pdf.font('Helvetica-Bold').fontSize(12).fillColor(letterNavy).text(usDateText(issueDate),textX,476,{lineBreak:false});
+  pdf.font('Helvetica').fontSize(9).fillColor(letterInk).text('Date of Issue  •  Delhi, India',textX,496,{lineBreak:false});
+  const label='Verify: '+verification.origin+verification.pathname;
+  pdf.fontSize(7.5).fillColor(certificateBlue);
+  const labelWidth=pdf.widthOfString(label);
+  pdf.text(label,textX,516,{lineBreak:false});
+  pdf.save().strokeColor(certificateBlue).lineWidth(0.4).moveTo(textX,524.5).lineTo(textX+labelWidth,524.5).stroke().restore();
+  pdf.fontSize(7.8).fillColor('#526785');
+  const idLabel='Certificate ID: '+id;
+  const idWidth=pdf.widthOfString(idLabel);
+  const idX=(pdf.page.width-idWidth)/2;
+  pdf.text(idLabel,idX,525,{lineBreak:false});
+
+  return [
+    {url,x,y,width:qrSize,height:qrSize},
+    {url,x:textX,y:513,width:labelWidth,height:14},
+    {url,x:idX,y:522,width:idWidth,height:14},
+  ];
+}
 
 export function examCertificatePdf(data:DocumentInfo){
   return renderLetter('examination-certificate-template.pdf',pdf=>{
@@ -162,19 +217,19 @@ export function examCertificatePdf(data:DocumentInfo){
       pdf.fillColor(color);
       writeName(pdf,value,x-width/2,y,width,size,true);
     };
-    center(data.candidateName,pdf.page.width/2,218,455,28,'#0066CC');
-    pdf.font('Helvetica').fontSize(11).fillColor(letterInk).text(
-      'for successfully completing the DInterns skill certification examination.',120,281,{width:602,align:'center'},
-    );
+    certificateName(pdf,data.candidateName);
+    certificateBody(pdf,'for successfully completing the DInterns skill certification examination in '+data.examName+'.\n'+
+      "This credential recognizes the candidate's understanding of core concepts, ability to interpret technical questions, "+
+      'and application of subject knowledge to problem-solving scenarios.',278);
     const fields=[['EXAMINATION',data.examName],['COMPLETED ON',usDateText(data.completedAt)],['VERIFY CERTIFICATE',new URL(config.PUBLIC_SITE_URL).hostname]];
     fields.forEach(([label,value],index)=>{
       const x=235+index*186;
       center(label,x,357,157,7.2,'#526785');
       center(value,x,371,157,9.4,letterNavy);
     });
-    center(usDateText(data.issueDate),175,480,164,10.8,letterNavy);
-    center('Certificate ID: '+data.certificateId,pdf.page.width/2,524,250,7.8,'#526785');
-  },data.certificateId);
+    return [...certificateFooter(pdf,data.certificateId,data.issueDate,82),
+      {url:certificateVerificationUrl(data.certificateId).href,x:521,y:352,width:171,height:38}];
+  });
 }
 
 function certificateDuration(start:Date,end:Date){
@@ -184,50 +239,29 @@ function certificateDuration(start:Date,end:Date){
   return days+' '+(days===1?'Day':'Days');
 }
 
-export async function certificatePdf(data:DocumentInfo){
-  const template=await TemplatePdf.load(await readFile(certificateTemplate));
-  const page=template.getPage(0);
-  const {width,height}=page.getSize();
-  const fields=new PDFDocument({size:[width,height],margin:0});
-  const rendered=pdfBuffer(fields);
+export function certificatePdf(data:DocumentInfo){
+  return renderLetter('internship-certificate-template.pdf',pdf=>{
+    const width=pdf.page.width;
+    function center(text:string,centerX:number,y:number,maxWidth:number,size:number,font:string,color:string){
+      pdf.font(font).fontSize(size).fillColor(color);
+      const fittedSize=Math.min(size,size*maxWidth/Math.max(1,pdf.widthOfString(text)));
+      pdf.fontSize(fittedSize);
+      pdf.text(text,centerX-pdf.widthOfString(text)/2,y,{lineBreak:false,baseline:'alphabetic'});
+    }
 
-  function center(text:string,centerX:number,y:number,maxWidth:number,size:number,font:string,color:string){
-    fields.font(font).fontSize(size).fillColor(color);
-    const fittedSize=Math.min(size,size*maxWidth/Math.max(1,fields.widthOfString(text)));
-    fields.fontSize(fittedSize);
-    fields.text(text,centerX-fields.widthOfString(text)/2,y,{lineBreak:false,baseline:'alphabetic'});
-  }
+    certificateName(pdf,data.candidateName);
 
-  const navy='#0A2B6E';
-  const blue='#0066CC';
-  const role=data.domainName;
-  const duration=certificateDuration(data.startDate,data.endDate);
-  const dateRange=dateText(data.startDate)+' – '+dateText(data.endDate);
-  const issueDate=usDateText(data.issueDate);
-  if(/^[A-Za-z .’'\-]+$/.test(data.candidateName)){
-    center(data.candidateName,width/2,247,455,28,'Times-BoldItalic',blue);
-  }else{
-    fields.fillColor(blue);
-    writeName(fields,data.candidateName,(width-455)/2,219,455,26,true);
-  }
-
-  fields.font('Helvetica').fontSize(10.6).fillColor('#1E293B').text(
-    'for the successful completion of the '+role+' internship at Dinterns, from '+dateRange+
-    '. We sincerely appreciate their dedication, professionalism, and valuable contributions throughout the program.',
-    124,277,{width:width-248,align:'center',lineGap:2},
-  );
-  center(role,247,380,145,9.3,'Helvetica-Bold',navy);
-  center(duration,width/2,380,145,9.3,'Helvetica-Bold',navy);
-  const performance=data.performance==='Good'||data.performance==='Excellent'?data.performance:'Not rated';
-  center(performance,595,380,145,9.3,'Helvetica-Bold',navy);
-  center(issueDate,175,491,164,10.8,'Helvetica-Bold',navy);
-  center('Certificate ID: '+data.certificateId,width/2,532,210,7.8,'Helvetica','#64748B');
-  fields.end();
-
-  const [overlay]=await template.embedPdf(await rendered);
-  page.drawPage(overlay);
-  if(data.certificateId!=='SAMPLE')addVerificationLink(template,data.certificateId);
-  return Buffer.from(await template.save());
+    const start=dateText(data.startDate);
+    const dateRange=(data.startDate.getUTCFullYear()===data.endDate.getUTCFullYear()?start.replace(/ \d{4}$/,''):start)+' to '+dateText(data.endDate);
+    certificateBody(pdf,'for successfully completing the '+data.domainName+' internship at DInterns, from '+dateRange+'.\n'+
+      'We commend the intern for their outstanding dedication, strong willingness to learn consistently, and structured approach to technical problem-solving. '+
+      'They applied domain concepts to practical projects and documented their deliverables with care and professionalism.',275);
+    center(data.domainName,247,380,145,9.3,'Helvetica-Bold',letterNavy);
+    center(certificateDuration(data.startDate,data.endDate),width/2,380,145,9.3,'Helvetica-Bold',letterNavy);
+    const performance=data.performance==='Good'||data.performance==='Excellent'?data.performance:'Not rated';
+    center(performance,595,380,145,9.3,'Helvetica-Bold',letterNavy);
+    return certificateFooter(pdf,data.certificateId,data.issueDate,69);
+  });
 }
 export function servePdf(req:Request,res:Response,bytes:Buffer,filename:string){
   noStore(res);

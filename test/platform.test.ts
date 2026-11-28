@@ -4,13 +4,14 @@ import {createHash,createHmac} from 'node:crypto';
 import bcrypt from 'bcryptjs';
 import mongoose from 'mongoose';
 import {MongoMemoryReplSet} from 'mongodb-memory-server';
+import {PDFArray,PDFDict,PDFDocument,PDFName,PDFString} from 'pdf-lib';
 import supertest from 'supertest';
 
 const origin='http://localhost:5173';
 const secret='webhook-test-key';
 Object.assign(process.env,{
   NODE_ENV:'test',MONGODB_URI:'mongodb://127.0.0.1:27017/dinterns',JWT_SECRET:'test-access-key-with-at-least-32-characters',
-  JWT_REFRESH_SECRET:'test-refresh-key-with-at-least-32-characters',FRONTEND_URL:origin,
+  JWT_REFRESH_SECRET:'test-refresh-key-with-at-least-32-characters',FRONTEND_URL:origin,PUBLIC_SITE_URL:'https://dinterns.online',
   CLOUDINARY_CLOUD_NAME:'test-cloud',CLOUDINARY_API_KEY:'test-key',CLOUDINARY_API_SECRET:'test-secret',
   RESEND_API_KEY:'re_test_dinterns_local_fixture',RESEND_INBOUND_API_KEY:'re_test_inbox_fixture',
   GEMINI_API_KEY:'gemini-test-fixture',GEMINI_MAIL_MODEL:'gemini-3.5-flash-lite',
@@ -46,6 +47,26 @@ const api=supertest(createApp());
 const admin=supertest.agent(createApp()),student=supertest.agent(createApp()),other=supertest.agent(createApp()),coordinator=supertest.agent(createApp());
 let coordinatorApplicationId:string;
 const write=(request:ReturnType<typeof api.post>)=>request.set('Origin',origin).set('X-DInterns','web');
+async function certificateVerificationId(request:ReturnType<typeof api.get>,certificateId:string,linkCount:number){
+  const response=await request.set('X-DInterns','web').buffer(true).parse((res,done)=>{
+    const chunks:Buffer[]=[];
+    res.on('data',(chunk:Buffer)=>chunks.push(chunk));
+    res.on('end',()=>done(null,Buffer.concat(chunks)));
+    res.on('error',done);
+  }).expect('Content-Type',/application\/pdf/).expect(200);
+  const pdf=await PDFDocument.load(response.body);
+  assert.equal(pdf.getPageCount(),1);
+  const links=pdf.getPage(0).node.Annots();
+  assert.ok(links instanceof PDFArray);
+  assert.equal(links.size(),linkCount);
+  const verification=new URL('https://dinterns.online/verify-certificate');
+  verification.searchParams.set('id',certificateId);
+  for(let index=0;index<linkCount;index++){
+    const uri=links.lookup(index,PDFDict).lookup(PDFName.of('A'),PDFDict).lookup(PDFName.of('URI'),PDFString);
+    assert.equal(uri.decodeText(),verification.href);
+  }
+  return verification.searchParams.get('id');
+}
 const sign=(key:string,payload:string)=>createHmac('sha256',key).update(payload).digest('hex');
 const initialPassword='Original!12345';
 const newPassword='Updated!12345P';
@@ -327,13 +348,13 @@ test('student and admin lifecycle, protected documents, verified payments and ce
     await write(student.post('/api/student/site-review')).send({rating:2,text:'The dashboard was easy to use.',consent:true}).expect(201);
     await student.get(path+'/certificate').set('X-DInterns','web').expect(404);
     await write(student.post(path+'/review')).send(programReview).expect(201);
-    await student.get(path+'/certificate').set('X-DInterns','web').expect('Content-Type',/application\/pdf/).expect(200);
+    const linkedInternshipId=await certificateVerificationId(student.get(path+'/certificate'),studentInternshipId,3);
     await other.get(path+'/certificate').set('X-DInterns','web').expect(404);
     await student.get(path+'/recommendation-letter').expect(403);
     await other.get(path+'/recommendation-letter').set('X-DInterns','web').expect(404);
     await student.get(path+'/recommendation-letter?view=1').set('X-DInterns','web').expect('Content-Type',/application\/pdf/)
       .expect('Content-Disposition',/^inline; filename="DInterns-Letter-of-Recommendation\.pdf"$/).expect(200);
-    const verified=await write(api.post('/api/certificates/verify')).send({id:studentInternshipId}).expect(200);
+    const verified=await write(api.post('/api/certificates/verify')).send({id:linkedInternshipId}).expect(200);
     assert.equal(verified.body.data.status,'issued');
     assert.equal(verified.body.data.email,undefined);
     await write(api.post('/api/certificates/verify')).send({id:'DI/ZZ/999999'}).expect(200).expect({data:{status:'invalid'}});
@@ -506,9 +527,9 @@ test('examinations enforce published access, timers, grading and certificate pay
     await write(student.post('/api/payments/exam/verify')).send(callback).expect(200).expect(({body})=>assert.equal(body.data.status,'paid'));
     assert.equal(await models.examCertificates.countDocuments({examId}),1);
     assert.equal((await models.referralRewards.findOne({paymentId:order._id}))?.amountPaise,261);
-    await student.get(examPath+'/certificate').set('X-DInterns','web').expect('Content-Type',/application\/pdf/).expect(200);
     await other.get(examPath+'/certificate').set('X-DInterns','web').expect(404);
     const {certificateId}=(await student.get('/api/student/examinations/progress?ids='+examId).expect(200)).body.data[examId];
+    const linkedExamId=await certificateVerificationId(student.get(examPath+'/certificate'),certificateId,4);
     const adminList='/api/admin/certificates';
     const listed=(await admin.get(adminList+'?kind=skill&q='+encodeURIComponent(certificateId)).expect(200)).body.data;
     assert.equal(listed.total,1);
@@ -525,7 +546,7 @@ test('examinations enforce published access, timers, grading and certificate pay
     await admin.get(preview).set('X-DInterns','web').expect('Content-Type',/application\/pdf/)
       .expect('Content-Disposition','inline; filename="DInterns-Examination-Certificate.pdf"').expect(200);
     assert.match(certificateId,/^DI\/EXAM\/[A-F0-9]{16}$/);
-    const verified=(await write(api.post('/api/certificates/verify')).send({id:certificateId}).expect(200)).body.data;
+    const verified=(await write(api.post('/api/certificates/verify')).send({id:linkedExamId}).expect(200)).body.data;
     assert.equal(verified.candidateName,'Maya Kumar');
     assert.equal(verified.examName,paper.name);
     assert.equal(verified.type,'examination');
