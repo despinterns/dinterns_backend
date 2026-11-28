@@ -9,6 +9,7 @@ import {certificatePdf,offerPdf,recommendationPdf,servePdf} from './documents.js
 import {changeCertificateName,reviseCertificate,shiftCalendarMonth} from './certificate-edits.js';
 import {fetchTask} from './storage.js';
 import {queueMail} from './email.js';
+import {hasSiteReview,programReviewForm} from './review-workflow.js';
 import {expiredInternship,indiaDay,internshipDeadline,openDeadline,refreshInternship,stages,tracking} from './internship-lifecycle.js';
 
 export {stages,tracking};
@@ -110,12 +111,13 @@ student.get('/enrollments',async(req,res)=>{
 });
 student.get('/enrollments/:id',async(req,res)=>{
   const row=await enrollment(req);
-  const [history,certificate,payment]=await Promise.all([
+  const [history,certificate,payment,siteReviewSubmitted]=await Promise.all([
     submissions.find({enrollmentId:row._id}).sort({submissionVersion:-1}).lean(),
     certificates.findOne({enrollmentId:row._id}).select('status issueDate certificateId documentVersion candidateName startDate endDate').lean(),
     payments.findOne({enrollmentId:row._id}).select('status amountInPaise').lean(),
+    hasSiteReview(row.userId),
   ]);
-  send(res,{...row,history,certificate,payment,serverTime:dateNow()});
+  send(res,{...row,history,certificate,payment,siteReviewSubmitted,serverTime:dateNow()});
 });
 student.post('/enrollments/:id/reapply',async(req,res)=>{
   z.object({}).strict().parse(req.body??{});
@@ -266,9 +268,6 @@ student.post('/enrollments/:id/submissions',async(req,res)=>{
   else send(res,{awaitingPayment:true});
 });
 
-export const reviewForm=z.object({
-  rating:z.coerce.number().int().min(1).max(5),text:string(5,2000),experience:string(3,2000),suggestions:string(0,2000).default(''),consent:z.boolean().default(false),
-}).strict();
 export async function issueCertificate(row:Record<string,any>,actorId:unknown){
   const payment=await payments.findOne({enrollmentId:row._id,status:'paid'});
   const project=await submissions.findOne({_id:row.latestSubmissionId,status:'approved'});
@@ -286,12 +285,13 @@ export async function issueCertificate(row:Record<string,any>,actorId:unknown){
   await audit(actorId,'certificate.issue',certificate._id);
 }
 student.post('/enrollments/:id/review',async(req,res)=>{
-  const input=reviewForm.parse(req.body);
+  const input=programReviewForm.parse(req.body);
   const row=await enrollment(req);
   await transaction(async()=>{
+    ensure(await hasSiteReview(row.userId),409,'Submit your site review first');
     const changed=await enrollments.findOneAndUpdate({_id:row._id,internshipStatus:stages.review,certificatePaymentStatus:'paid'},{$set:{reviewSubmitted:true}});
     ensure(changed,409,'A verified certificate payment is required before submitting a review');
-    await reviews.create({...input,enrollmentId:row._id,userId:row.userId,displayName:row.applicationDetails.fullName,domainName:row.domainName,moderation:'pending'});
+    await reviews.create({...input,text:input.experience,kind:'program',enrollmentId:row._id,userId:row.userId,displayName:row.applicationDetails.fullName,domainName:row.domainName,moderation:'pending'});
     await issueCertificate(row,req.account._id);
   });
   send(res,{available:true},201);

@@ -189,6 +189,12 @@ test('exam payment retries receive a new PayU transaction and a verified capture
     .expect('Location',origin+'/skill-certification/attempts/'+attempt._id+'?paymentReturn=payu');
   await postForm(webhook,callback(second)).expect(200);
   assert.equal(await models.examCertificates.countDocuments({examId,status:'issued',testMode:true}),1);
+  const pdfPath='/api/student/examinations/'+examId+'/certificate';
+  await student.get(pdfPath).set('X-DInterns','web').expect(409);
+  await write('/api/student/site-review').send({rating:1,text:'I would like clearer exam instructions.',consent:false}).expect(201);
+  await student.get(pdfPath).set('X-DInterns','web').expect('Content-Type',/application\/pdf/).expect(200);
+  await write('/api/student/site-review').send({rating:5,text:'A duplicate submission.'}).expect(200);
+  assert.equal(await models.siteReviews.countDocuments({userId}),1);
   refunds.set('2002',{ref1:{mihpayid:'2002',amt:'4.00',status:'success',action:'refund'}});
   await api.post(webhook).send({action:'refund',merchantTxnId:second.txnid,key:merchantKey,mihpayid:'2002',status:'success'}).expect(200);
   const afterRefund=await models.examPayments.findById(retried._id);

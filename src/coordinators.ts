@@ -3,8 +3,9 @@ import QRCode from 'qrcode';
 import {Router} from 'express';
 import {z} from 'zod';
 import {config,payuConfigured} from './config.js';
-import {coordinatorApplications,coordinatorPayouts,referralRewards,referrals,settings,transaction,users,notifications} from './models.js';
+import {coordinatorApplications,coordinatorPayouts,referralRewards,referrals,transaction,users,notifications} from './models.js';
 import {audit,duplicate,ensure,escaped,key,notify,send,string} from './http.js';
+import {commissionAmounts,readCommissionSettings,type CommissionProduct} from './coordinator-commission.js';
 
 export const inviteCode=z.string().regex(/^[a-f\d]{32}$/,'This coordinator invitation link is invalid');
 export const rewardPaise=z.number().int().min(0).max(100_000_000);
@@ -18,29 +19,32 @@ const nextMonth=(month:string)=>{
   const [year,index]=month.split('-').map(Number);
   return new Date(Date.UTC(year,index,1)-indiaOffset);
 };
-export async function referralRate(){
-  return (await settings.findOne({key:'main'}).select('referralRewardPaise').lean())?.referralRewardPaise??1000;
-}
 export async function attributeReferral(code:string|undefined,userId:unknown){
   if(!code)return;
   const coordinator=await coordinatorApplications.findOne({inviteCode:code,status:'approved'}).select('userId');
   ensure(coordinator&&await users.exists({_id:coordinator.userId,role:'coordinator',accountStatus:'active'}),400,'This coordinator invitation is unavailable. Open the sign-up page directly to continue without it.');
   await referrals.create({userId,coordinatorId:coordinator.userId,revision:0});
 }
-export async function creditReferral(payment:Record<string,any>){
+export async function creditReferral(payment:Record<string,any>,product:CommissionProduct){
+  if(!(payment.amountInPaise>0)||await referralRewards.exists({paymentId:payment._id}))return;
   const referral=await referrals.findOneAndUpdate({userId:payment.userId},{$inc:{revision:1}});
   if(!referral)return;
-  const isTest=payment.testMode??testMode();
-  if(await referralRewards.exists({userId:payment.userId,testMode:isTest,active:true}))return;
-  await coordinatorApplications.updateOne({userId:referral.coordinatorId,status:'approved'},{$inc:{revision:1}},{timestamps:false});
-  await referralRewards.create({coordinatorId:referral.coordinatorId,userId:payment.userId,paymentId:payment._id,
-    amountPaise:await referralRate(),earnedAt:new Date(),testMode:isTest,active:true});
+  const {rows}=await readCommissionSettings();
+  const rule=rows.find(row=>row.product===product);
+  if(!rule)return;
+  const {commissionPaise,receivingPaise}=commissionAmounts(rule,payment.amountInPaise-(payment.refundAmount??0));
+  if(commissionPaise<=0)return;
+  const coordinator=await coordinatorApplications.updateOne({userId:referral.coordinatorId,status:'approved'},{$inc:{revision:1}},{timestamps:false});
+  if(!coordinator.matchedCount)return;
+  await referralRewards.create({coordinatorId:referral.coordinatorId,userId:payment.userId,paymentId:payment._id,product,
+    amountPaise:commissionPaise,earnedAt:new Date(),testMode:payment.testMode??testMode(),active:true,
+    commissionTerms:{...rule,paidPaise:payment.amountInPaise,receivingPaise,commissionPaise}});
 }
 export async function reverseReferral(payment:Record<string,any>){
   const reward=await referralRewards.findOne({paymentId:payment._id,active:true});
   if(!reward)return;
   await referrals.updateOne({userId:reward.userId},{$inc:{revision:1}});
-  await coordinatorApplications.updateOne({userId:reward.coordinatorId,status:'approved'},{$inc:{revision:1}},{timestamps:false});
+  await coordinatorApplications.updateOne({userId:reward.coordinatorId},{$inc:{revision:1}},{timestamps:false});
   await referralRewards.updateOne({_id:reward._id,active:true},{$set:{active:false,reversedAt:new Date()}});
 }
 const application=z.object({
@@ -96,20 +100,20 @@ coordinatorDashboard.get('/',async(req,res)=>{
   const profile=await coordinatorApplications.findOne({userId:req.account._id,status:'approved'}).lean();
   ensure(profile,404,'Coordinator profile is unavailable');
   const isTest=testMode(),coordinatorId=profile.userId;
-  const [financials,signups,rewards,history,rate]=await Promise.all([
+  const [financials,signups,rewards,history,commission]=await Promise.all([
     summary(coordinatorId,month,isTest),referrals.countDocuments({coordinatorId}),
     referralRewards.countDocuments({coordinatorId,testMode:isTest,active:true}),
     coordinatorPayouts.find({coordinatorId,testMode:isTest}).select('month reference amountPaise createdAt upiId emailStatus').sort({createdAt:-1}).limit(24).lean(),
-    referralRate(),
+    readCommissionSettings(),
   ]);
   const currentMonth=indianMonth();
   const balance=month===currentMonth?financials.payablePaise:(await summary(coordinatorId,currentMonth,isTest)).payablePaise;
-  send(res,{college:profile.college,inviteCode:profile.inviteCode,upiId:profile.upiId,signups,rewards,financials,balancePaise:balance,history,rate,testMode:isTest,currentMonth});
+  send(res,{college:profile.college,inviteCode:profile.inviteCode,upiId:profile.upiId,signups,rewards,financials,balancePaise:balance,history,commission,testMode:isTest,currentMonth});
 });
 export const adminCoordinators=Router();
 adminCoordinators.get('/',async(req,res)=>{
   const input=z.object({page:z.coerce.number().int().min(1).max(10000).default(1),q:string(0,100).default(''),
-    status:z.enum(['pending','approved','rejected']).optional(),month:monthSchema.default(indianMonth())}).parse(req.query);
+    status:z.enum(['pending','approved','rejected','removed']).optional(),month:monthSchema.default(indianMonth())}).parse(req.query);
   ensure(input.month<=indianMonth(),400,'Choose the current month or an earlier month');
   const filter={...(input.status?{status:input.status}:{}),...(input.q?{$or:['fullName','college','email'].map(field=>({[field]:new RegExp(escaped(input.q),'i')}))}:{})};
   const limit=15,isTest=testMode();
@@ -117,11 +121,37 @@ adminCoordinators.get('/',async(req,res)=>{
     coordinatorApplications.find(filter).sort({createdAt:-1,_id:-1}).skip((input.page-1)*limit).limit(limit).lean(),
     coordinatorApplications.countDocuments(filter),
   ]);
-  const items=await Promise.all(rows.map(async row=>row.status==='approved'?{
+  const items=await Promise.all(rows.map(async row=>['approved','removed'].includes(row.status)?{
     ...row,signups:await referrals.countDocuments({coordinatorId:row.userId}),
     financials:await summary(row.userId,indianMonth(),isTest),
   }:row));
   send(res,{items,total,page:input.page,limit,month:input.month,currentMonth:indianMonth(),testMode:isTest});
+});
+adminCoordinators.get('/:id/referrals',async(req,res)=>{
+  const page=z.coerce.number().int().min(1).max(10000).default(1).parse(req.query.page);
+  const row=await coordinatorApplications.findById(key(req)).select('userId').lean();
+  ensure(row,404,'Coordinator application not found');
+  const filter={coordinatorId:row.userId},limit=15;
+  const [items,total]=await Promise.all([
+    referrals.aggregate([
+      {$match:filter},{$sort:{createdAt:-1,_id:-1}},{$skip:(page-1)*limit},{$limit:limit},
+      {$lookup:{from:users.collection.name,localField:'userId',foreignField:'_id',pipeline:[{$project:{fullName:1,email:1}}],as:'student'}},
+      {$set:{student:{$first:'$student'}}},{$project:{'student.fullName':1,'student.email':1,createdAt:1}},
+    ]),referrals.countDocuments(filter),
+  ]);
+  send(res,{items,total,page,limit});
+});
+adminCoordinators.post('/:id/remove',async(req,res)=>{
+  const {reason}=z.object({reason:string(3,1000)}).strict().parse(req.body);
+  await transaction(async()=>{
+    const row=await coordinatorApplications.findOneAndUpdate({_id:key(req),status:'approved'},
+      {$set:{status:'removed',feedback:reason,reviewedBy:req.account._id,reviewedAt:new Date()},$unset:{inviteCode:1},$inc:{revision:1}});
+    ensure(row,409,'This coordinator is no longer active');
+    await users.updateOne({_id:row.userId,role:'coordinator'},{$set:{role:'student'}});
+    await notify(row.userId,'Coordinator role removed',reason,'/college-coordinator');
+    await audit(req.account._id,'coordinator.remove',row._id,{reason});
+  });
+  send(res,{removed:true});
 });
 adminCoordinators.post('/:id/review',async(req,res)=>{
   const input=z.object({decision:z.enum(['approved','rejected']),feedback:string(0,1000).default('')}).strict().parse(req.body);
@@ -151,7 +181,7 @@ adminCoordinators.post('/:id/review',async(req,res)=>{
   send(res,{status:input.decision});
 });
 adminCoordinators.get('/:id/payout-qr',async(req,res)=>{
-  const row=await coordinatorApplications.findOne({_id:key(req),status:'approved'}).select('userId fullName upiId').lean();
+  const row=await coordinatorApplications.findOne({_id:key(req),status:{$in:['approved','removed']}}).select('userId fullName upiId').lean();
   ensure(row?.upiId,409,'The approved coordinator must save a UPI ID first');
   const isTest=testMode();
   const {payablePaise:amountPaise}=await summary(row.userId,indianMonth(),isTest);
@@ -164,7 +194,7 @@ adminCoordinators.get('/:id/payout-qr',async(req,res)=>{
   send(res,{qr,upiId:row.upiId,amountPaise,testMode:isTest});
 });
 adminCoordinators.get('/:id/payouts',async(req,res)=>{
-  const row=await coordinatorApplications.findOne({_id:key(req),status:'approved'}).select('userId');
+  const row=await coordinatorApplications.findOne({_id:key(req),status:{$in:['approved','removed']}}).select('userId');
   ensure(row,404,'Approved coordinator not found');
   const reports=await coordinatorPayouts.find({coordinatorId:row.userId,testMode:testMode()})
     .select('month reference amountPaise createdAt upiId recipientName college emailStatus').sort({createdAt:-1}).limit(100).lean();
@@ -176,7 +206,7 @@ adminCoordinators.post('/:id/payout',async(req,res)=>{
   const isTest=testMode();
   try{
     await transaction(async()=>{
-      const row=await coordinatorApplications.findOneAndUpdate({_id:key(req),status:'approved'},{$inc:{revision:1}},{timestamps:false});
+      const row=await coordinatorApplications.findOneAndUpdate({_id:key(req),status:{$in:['approved','removed']}},{$inc:{revision:1}},{timestamps:false});
       ensure(row,404,'Approved coordinator not found');
       ensure(row.upiId&&row.upiId===input.upiId,409,'The coordinator must save a UPI ID. Refresh to confirm the current UPI ID.');
       const financials=await summary(row.userId,month,isTest);
@@ -187,7 +217,7 @@ adminCoordinators.post('/:id/payout',async(req,res)=>{
         ...(!isTest&&recipient?.email?{emailTo:recipient.email,emailStatus:'pending',emailNextAt:new Date(),emailAttempts:0}:{}),
       });
       const amount=new Intl.NumberFormat('en-IN',{style:'currency',currency:'INR'}).format(input.amountPaise/100);
-      await notifications.create({userId:row.userId,popup:true,href:'/coordinator',
+      await notifications.create({userId:row.userId,popup:true,href:row.status==='removed'?'/college-coordinator':'/coordinator',
         title:isTest?'Test payout recorded':'Coordinator payout received',
         body:amount+' payout recorded. Transfer reference: '+input.reference,
       });

@@ -1,7 +1,10 @@
 import {Router,type Request,type Response} from 'express';
 import type {Model,PipelineStage} from 'mongoose';
 import {z} from 'zod';
-import {users,sessions,domains,domainVersions,enrollments,offerLetters,submissions,evaluations,reviews,tickets,payments,certificateDatePayments,examPayments,certificates,examCertificates,certificateVersions,settings,transaction} from './models.js';
+import {users,sessions,domains,domainVersions,enrollments,offerLetters,submissions,evaluations,reviews,siteReviews,tickets,payments,certificateDatePayments,examPayments,certificates,examCertificates,certificateVersions,settings,transaction} from './models.js';
+import {legacySiteReview} from './review-workflow.js';
+import {adminCommission} from './coordinator-commission.js';
+import {adminActivity} from './admin-activity.js';
 import {audit,candidateName,date,duplicate,ensure,escaped,key,notify,pagination,send,string} from './http.js';
 import {decisions,stages,tracking} from './workflow.js';
 import {adminCommunication} from './communication.js';
@@ -18,6 +21,8 @@ import {adminCoordinators,rewardPaise} from './coordinators.js';
 
 export const admin=Router();
 admin.use('/coordinators',adminCoordinators);
+admin.use('/coordinator-commission',adminCommission);
+admin.use('/activity',adminActivity);
 admin.use('/promos',adminPromos);
 admin.use('/send-mail',adminSendMail);
 admin.use('/payments',adminPayments);
@@ -200,11 +205,28 @@ admin.patch('/users/:id/status',async(req,res)=>{
   });
   send(res,{accountStatus});
 });
-admin.get('/reviews',(req,res)=>listing(req,res,reviews,filters(req,['displayName','domainName','text'],'moderation'),withEnrollment));
+admin.get('/reviews',async(req,res)=>{
+  const kind=z.enum(['','site','program']).default('').parse(req.query.kind);
+  const {filter,sort,page,limit}=filters(req,['displayName','domainName','text'],'moderation');
+  const source=kind==='program'?reviews:siteReviews;
+  const pipeline:PipelineStage[]=kind==='program'?[
+    {$match:{...filter,kind:'program'}},
+  ]:[
+    {$match:filter},{$set:{kind:'site'}},
+    {$unionWith:{coll:reviews.collection.name,pipeline:[
+      {$match:kind==='site'?{...filter,...legacySiteReview}:filter},
+      {$set:{kind:{$ifNull:['$kind','site']}}},
+    ]}},
+  ];
+  pipeline.push({$facet:{items:[{$sort:{createdAt:sort,_id:sort}},{$skip:(page-1)*limit},{$limit:limit}],count:[{$count:'total'}]}});
+  const [result]=await source.aggregate(pipeline);
+  send(res,{items:result.items,total:result.count[0]?.total??0,page,limit});
+});
 admin.patch('/reviews/:id/moderation',async(req,res)=>{
   const {moderation}=z.object({moderation:z.enum(['approved','hidden','removed'])}).strict().parse(req.body);
   await transaction(async()=>{
-    const row=await reviews.findOneAndUpdate({_id:key(req),...(moderation==='approved'?{consent:true}:{})},{$set:{moderation}});
+    const filter={_id:key(req),...(moderation==='approved'?{consent:true}:{})};
+    const row=await reviews.findOneAndUpdate(filter,{$set:{moderation}})??await siteReviews.findOneAndUpdate(filter,{$set:{moderation}});
     ensure(row,409,'Review is missing or publication consent was withheld');
     await audit(req.account._id,'review.moderation',row._id,{moderation});
   });
@@ -315,7 +337,8 @@ admin.post('/certificates/:id/reissue',async(req,res)=>{
 });
 admin.get('/settings',async(_req,res)=>send(res,(await settings.findOne({key:'main'}).lean())??{}));
 admin.patch('/settings',async(req,res)=>{
-  const input=z.object({signatory:string(3,100),reviewTime:string(0,150).default(''),referralRewardPaise:rewardPaise.optional(),showPublicReviews:z.boolean().optional()}).strict().parse(req.body);
+  const input=z.object({signatory:string(3,100),reviewTime:string(0,150).default(''),referralRewardPaise:rewardPaise.optional(),
+    showPublicReviews:z.boolean().optional(),showProgramReviews:z.boolean().optional()}).strict().parse(req.body);
   await transaction(async()=>{
     await settings.updateOne({key:'main'},{$set:input},{upsert:true});
     await audit(req.account._id,'platform.settings','main');

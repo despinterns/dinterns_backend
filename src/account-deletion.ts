@@ -4,7 +4,7 @@ import {email,ensure,key,send} from './http.js';
 import {
   users,sessions,emailOtps,emailOutbox,policies,enrollments,submissions,evaluations,offerLetters,
   certificates,certificateVersions,payments,certificateDatePayments,examAttempts,examPayments,examCertificates,paymentEvents,
-  reviews,tickets,conversations,messages,notifications,supportMailThreads,supportMailMessages,
+  reviews,siteReviews,tickets,conversations,messages,notifications,supportMailThreads,supportMailMessages,
   coordinatorApplications,coordinatorPayouts,referrals,referralRewards,audits,promos,promoRedemptions,transaction,
 } from './models.js';
 
@@ -41,7 +41,7 @@ export async function deleteUserAccount(req:Request,res:Response){
     const mailScope={$or:[{threadId:{$in:threadIds}},{from:account.email},{replyTo:account.email},{to:account.email}]};
     const mailIds=await supportMailMessages.distinct('_id',mailScope);
     const mailOutboxIds=await supportMailMessages.distinct('outboxId',mailScope);
-    const reviewIds=await reviews.distinct('_id',enrollmentScope);
+    const reviewIds=[...await reviews.distinct('_id',enrollmentScope),...await siteReviews.distinct('_id',owner)];
     const notificationIds=await notifications.distinct('_id',owner);
     const coordinatorApplicationIds=await coordinatorApplications.distinct('_id',owner);
     const coordinatorScope={$or:[owner,{coordinatorId:id}]};
@@ -64,6 +64,7 @@ export async function deleteUserAccount(req:Request,res:Response){
     await certificateDatePayments.deleteMany(enrollmentScope);
     await examPayments.deleteMany(owner);
     await reviews.deleteMany(enrollmentScope);
+    await siteReviews.deleteMany(owner);
     await messages.deleteMany({$or:[{conversationId:{$in:conversationIds}},{senderId:id}]});
     await conversations.deleteMany(conversationScope);
     await tickets.deleteMany(ticketScope);

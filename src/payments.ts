@@ -6,6 +6,7 @@ import {payments,paymentEvents,certificateDatePayments,enrollments,certificates,
 import {audit,date,duplicate,ensure,equal,hmac,HttpError,key,noStore,notify,oid,send} from './http.js';
 import {internshipPaymentStage,publishPaidSubmission,stages,tracking} from './workflow.js';
 import {openDeadline} from './internship-lifecycle.js';
+import {hasSiteReview} from './review-workflow.js';
 import {creditReferral,paymentTestMode,reverseReferral} from './coordinators.js';
 import {certificateDateFeePaise,editableCertificate,reviseCertificate,sameDate,validateCertificateDates} from './certificate-edits.js';
 import {certificateOrder,certificateProduct,promoCodeInput,promoQuote} from './promos.js';
@@ -82,7 +83,7 @@ async function settle(row:LocalPayment,result:GatewayPayment,eventId:string,acto
           await publishPaidSubmission(enrollment,enrollment.submissionDraft,current,true);
         }
         await payments.updateOne({_id:row._id},{$set:{gatewayOrderId:result.order_id,gatewayPaymentId:result.id,status:'paid',verifiedAt:new Date()}});
-        if(result.amount>0)await creditReferral(current);
+        if(result.amount>0)await creditReferral({...current.toObject(),refundAmount:Math.max(refundAmount,current.refundAmount??0)},'internship');
         await notify(row.userId,'Payment successful',legacyCheckout?'Submit your internship review to access your certificate.':'Your tasks have been submitted for admin review.',tracking(row.enrollmentId));
         await paymentEmail(row,result,(legacyCheckout?'Internship certificate for ':'Internship submission for ')+row.domainName,tracking(row.enrollmentId));
         await audit(actorId??row.userId,'payment.reconcile',row._id,{gatewayPaymentId:result.id});
@@ -344,6 +345,7 @@ async function settleExamPayment(row:LocalPayment,result:GatewayPayment,eventId:
           ...(fullRefund?{status:'refunded',active:false,gatewayPaymentId:result.id}:{})}});
         await audit(actorId??row.userId,'exam.payment_refund',row._id,{refundAmount});
         if(fullRefund){
+          await reverseReferral(current);
           await examCertificates.updateOne({paymentId:row._id},{$set:{status:'revoked'}});
           return;
         }
@@ -360,13 +362,15 @@ async function settleExamPayment(row:LocalPayment,result:GatewayPayment,eventId:
       const certificate=await examCertificates.create({
         userId:row.userId,attemptId:row.attemptId,examId:row.examId,examName:row.examName,candidateName:row.candidateName,testMode:row.testMode,
         status:'issued',certificateId:'DI/EXAM/'+randomBytes(8).toString('hex').toUpperCase(),paymentId:row._id,
-        completedAt:attempt.submittedAt,issueDate,
+        completedAt:attempt.submittedAt,issueDate,requiresSiteReview:true,
       });
       await examPayments.updateOne({_id:row._id},{$set:{status:'paid',verifiedAt:issueDate,gatewayOrderId:result.order_id,gatewayPaymentId:result.id}});
-      await notify(row.userId,'Examination certificate available','Your '+row.examName+' certificate is ready to download.','/skill-certification');
+      if(result.amount>0)await creditReferral({...current.toObject(),refundAmount:Math.max(refundAmount,current.refundAmount??0)},'skill');
+      const reviewed=await hasSiteReview(row.userId);
+      await notify(row.userId,'Examination certificate unlocked',reviewed?'Your '+row.examName+' certificate is ready to download.':'Submit a DInterns site review to download your certificate.','/skill-certification');
       await paymentEmail(row,result,'Examination certificate for '+row.examName,'/skill-certification');
-      await queueMail(row.userId,'certificates',row.testMode?'Your DInterns test examination certificate is ready':'Your examination certificate is ready',{
-        lines:['Your '+row.examName+' examination certificate is available.','Certificate ID: '+certificate.certificateId],href:'/skill-certification',action:'View Skill Certification',
+      await queueMail(row.userId,'certificates',(row.testMode?'Your DInterns test examination certificate':'Your examination certificate')+(reviewed?' is ready':' is unlocked'),{
+        lines:[reviewed?'Your '+row.examName+' examination certificate is available.':'Your '+row.examName+' certificate is unlocked. Submit a DInterns site review to download it.','Certificate ID: '+certificate.certificateId],href:'/skill-certification',action:'View Skill Certification',
       });
       await audit(actorId??row.userId,'exam.certificate_issue',certificate._id,{paymentId:row._id});
     });

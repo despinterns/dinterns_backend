@@ -13,7 +13,9 @@ import {admin} from './admin.js';
 import {coordinatorApply,coordinatorDashboard,paymentTestMode} from './coordinators.js';
 import {contactRoutes,conversationRoutes,notificationRoutes,supportRoutes} from './communication.js';
 import {paymentRoutes,payuReturn,payuWebhook,webhook} from './payments.js';
-import {certificates,examCertificates,reviews,settings} from './models.js';
+import {certificates,examCertificates,settings} from './models.js';
+import {publicReviews,studentSiteReview} from './review-workflow.js';
+import {publicCommission} from './coordinator-commission.js';
 import {enrollmentCode,HttpError,noStore,send} from './http.js';
 import {adminExams,examCatalogue,examCertificateFee,studentExams} from './exams.js';
 import {adminSupportMails,resendWebhook} from './support-mails.js';
@@ -67,26 +69,14 @@ export function createApp(){
     if(!row||row.status!=='issued')return send(res,{status:row?.status==='revoked'?'revoked':'invalid'});
     send(res,row);
   });
-  app.get('/api/reviews/public',async(req,res)=>{
-    noStore(res);
-    const page=z.coerce.number().int().min(1).max(1000).default(1).parse(req.query.page);
-    const limit=z.coerce.number().int().min(1).max(50).default(9).parse(req.query.limit);
-    const visibility=await settings.findOne({key:'main'}).select('showPublicReviews').lean();
-    if(visibility?.showPublicReviews===false)return send(res,{visible:false,items:[],average:0,total:0,page,limit});
-    const [{items,stats}]=await reviews.aggregate([
-      {$match:{consent:true,moderation:'approved'}},
-      {$lookup:{from:'certificates',localField:'enrollmentId',foreignField:'enrollmentId',as:'certificate'}},
-      {$match:{'certificate.status':'issued'}},
-      {$facet:{items:[{$sort:{createdAt:-1,_id:-1}},{$skip:(page-1)*limit},{$limit:limit},{$project:{displayName:1,domainName:1,rating:1,text:1,createdAt:1,verified:{$literal:true}}}],
-        stats:[{$group:{_id:null,average:{$avg:'$rating'},total:{$sum:1}}}]}},
-    ]);
-    send(res,{visible:true,items,average:stats[0]?.average??0,total:stats[0]?.total??0,page,limit});
-  });
+  app.use('/api/reviews/public',publicReviews);
+  app.use('/api/coordinator-policy',publicCommission);
   app.get('/api/settings/public',async(_req,res)=>{
     const row=await settings.findOne({key:'main'}).lean();
     send(res,{policyVersion,rulesVersion,fee:config.CERTIFICATE_FEE_PAISE,examCertificateFee,paymentsConfigured,promoCodesEnabled:true,reviewTime:row?.reviewTime||''});
   });
   app.use('/api/student/examinations',auth,role('student','coordinator'),studentExams);
+  app.use('/api/student/site-review',auth,role('student','coordinator'),studentSiteReview);
   app.use('/api/student',auth,role('student','coordinator'),student);
   app.use('/api/coordinator-application',auth,role('student','coordinator'),coordinatorApply);
   app.use('/api/coordinator',auth,role('coordinator'),coordinatorDashboard);

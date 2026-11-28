@@ -129,14 +129,20 @@ export const examPayments=collection('exam_payments',{
 examPayments.schema.index({userId:1,examId:1,testMode:1,active:1},{unique:true,partialFilterExpression:{active:true}});
 export const examCertificates=collection('exam_certificates',{
   examId:Id,attemptId:Id,userId:Id,examName:String,candidateName:String,testMode:Boolean,
-  certificateId:{type:String,unique:true},paymentId:{type:Id,unique:true},status:String,completedAt:Date,issueDate:Date,
+  certificateId:{type:String,unique:true},paymentId:{type:Id,unique:true},status:String,completedAt:Date,issueDate:Date,requiresSiteReview:Boolean,
 });
 examCertificates.schema.index({userId:1,examId:1,testMode:1,status:1});
 export const reviews = collection('reviews',{
   enrollmentId:{type:Id,unique:true},userId:Id,displayName:String,domainName:String,rating:Number,text:String,experience:String,
-  suggestions:String,consent:Boolean,moderation:{type:String,index:true},
+  suggestions:String,consent:Boolean,moderation:{type:String,index:true},kind:String,
 });
 reviews.schema.index({consent:1,moderation:1,createdAt:-1});
+reviews.schema.index({userId:1,kind:1});
+export const siteReviews=collection('site_reviews',{
+  userId:{type:Id,unique:true},displayName:String,rating:Number,text:String,suggestions:String,
+  consent:Boolean,moderation:{type:String,index:true},
+});
+siteReviews.schema.index({consent:1,moderation:1,createdAt:-1});
 export const tickets = collection('support_tickets',{
   ticketId:{type:String,unique:true},userId:{type:Id,index:true},studentName:String,email:String,phone:String,enrollmentId:Id,studentInternshipId:String,
   category:String,subject:String,description:String,status:{type:String,index:true},priority:String,
@@ -154,7 +160,10 @@ notifications.schema.index({userId:1,popup:1,readAt:1,createdAt:1,_id:1});
 notifications.schema.index({readAt:1},{expireAfterSeconds:30*86400});
 export const announcements = collection('announcements',{actorId:Id,domainId:Id,title:String,body:String});
 export const audits = collection('audit_logs',{actorId:Id,action:String,targetId:String,metadata:Mixed});
-export const settings = collection('platform_settings',{key:{type:String,unique:true},signatory:String,reviewTime:String,referralRewardPaise:Number,showPublicReviews:Boolean});
+export const adminSectionReads=collection('admin_section_reads',{adminId:Id,section:String,seenThrough:Date});
+adminSectionReads.schema.index({adminId:1,section:1},{unique:true});
+export const settings = collection('platform_settings',{key:{type:String,unique:true},signatory:String,reviewTime:String,referralRewardPaise:Number,showPublicReviews:Boolean,
+  showProgramReviews:Boolean,coordinatorCommission:Mixed,adminActivitySince:Date});
 export const coordinatorApplications=collection('coordinator_applications',{
   userId:{type:Id,unique:true},fullName:String,email:String,mobileNumber:String,college:String,collegeKey:String,city:String,
   branch:String,year:String,motivation:String,status:{type:String,index:true},feedback:String,reviewedBy:Id,reviewedAt:Date,
@@ -167,9 +176,8 @@ export const referrals=collection('coordinator_referrals',{
 });
 export const referralRewards=collection('coordinator_rewards',{
   userId:Id,coordinatorId:Id,paymentId:{type:Id,unique:true},testMode:Boolean,amountPaise:Number,
-  earnedAt:Date,reversedAt:Date,active:Boolean,
+  earnedAt:Date,reversedAt:Date,active:Boolean,product:String,commissionTerms:Mixed,
 });
-referralRewards.schema.index({userId:1,testMode:1,active:1},{unique:true,partialFilterExpression:{active:true}});
 referralRewards.schema.index({coordinatorId:1,testMode:1,earnedAt:1});
 export const coordinatorPayouts=collection('coordinator_payouts',{
   coordinatorId:Id,month:String,testMode:Boolean,amountPaise:Number,reference:String,recordedBy:Id,upiId:String,recipientName:String,college:String,emailTo:String,emailStatus:String,emailNextAt:Date,emailAttempts:Number,emailFirstAt:Date,
@@ -178,6 +186,8 @@ coordinatorPayouts.schema.index({coordinatorId:1,testMode:1,createdAt:-1});
 coordinatorPayouts.schema.index({emailStatus:1,emailNextAt:1});
 export async function preparePayoutIndexes(){
   try{await coordinatorPayouts.collection.dropIndex('coordinatorId_1_testMode_1_month_1');}
+  catch(error){if((error as {code?:number}).code!==27)throw error;}
+  try{await referralRewards.collection.dropIndex('userId_1_testMode_1_active_1');}
   catch(error){if((error as {code?:number}).code!==27)throw error;}
 }
 coordinatorPayouts.schema.index({testMode:1,reference:1},{unique:true});

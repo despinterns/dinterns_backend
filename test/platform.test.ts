@@ -23,6 +23,7 @@ const models=await import('../src/models.js');
 const workflow=await import('../src/workflow.js');
 const internshipLifecycle=await import('../src/internship-lifecycle.js');
 const {deliverNextEmail}=await import('../src/email.js');
+const {creditReferral}=await import('../src/coordinators.js');
 const realFetch=globalThis.fetch;
 const delivered:Array<{from:string;to:string[];subject:string;text:string;html:string;headers?:Record<string,string>;tags?:{name:string;value:string}[]}>=[];
 globalThis.fetch=async(input,options)=>{
@@ -117,11 +118,14 @@ test('verified signup, automatic login, policy acceptance, role checks and email
   assert.equal((await coordinator.get('/api/auth/me').expect(200)).body.data.role,'coordinator');
   await coordinator.get('/api/student/dashboard').expect(200);
   const invited=(await coordinator.get('/api/coordinator').expect(200)).body.data;
-  assert.equal(invited.rate,1000);
+  assert.equal(invited.commission.rows[0].commissionPaise,990);
   assert.equal(invited.signups,0);
   await signup(2,201,invited.inviteCode);
   const joined=(await coordinator.get('/api/coordinator').expect(200)).body.data;
   assert.equal(joined.signups,1);
+  const attributed=(await admin.get('/api/admin/coordinators/'+coordinatorApplicationId+'/referrals').expect(200)).body.data;
+  assert.equal(attributed.total,1);
+  assert.equal(attributed.items[0].student.email,account(2).email);
   assert.equal(joined.financials.earnedPaise,0);
   await write(student.post('/api/auth/login')).send(authInput(2)).expect(200);
   await write(other.post('/api/auth/login')).send(authInput(3)).expect(200);
@@ -253,7 +257,8 @@ test('student and admin lifecycle, protected documents, verified payments and ce
     assert.deepEqual(first.taskLinks,submitted.taskLinks);
     assert.equal(first.linkedinPostLink,submitted.linkedinPostLink);
     assert.equal(first.paymentReceipt.amountInPaise,9900);
-    await write(student.post(path+'/review')).send({rating:5,text:'This review is too early.',experience:'Waiting for approval.'}).expect(409);
+    await write(student.post(path+'/review')).send({rating:5,experience:'Waiting for approval.'}).expect(409);
+    await write(student.post('/api/student/site-review')).send({rating:5,text:'This review is too early.'}).expect(409);
     await write(student.post(path+'/submissions')).send(submitted).expect(409);
     const feedback={feedback:'Review and improve the two repositories.',tasks:['Needs Improvement','Accepted']};
     await write(admin.post('/api/admin/submissions/'+first._id+'/review')).send({decision:'approved',performance:'Good',...feedback}).expect(400);
@@ -278,10 +283,10 @@ test('student and admin lifecycle, protected documents, verified payments and ce
     assert.equal((await student.get('/api/student/dashboard').expect(200)).body.data.stats.completed,1);
     const rewardBefore=(await coordinator.get('/api/coordinator').expect(200)).body.data;
     assert.equal(rewardBefore.rewards,1);
-    assert.equal(rewardBefore.financials.earnedPaise,1000);
+    assert.equal(rewardBefore.financials.earnedPaise,990);
     assert.equal(await models.referralRewards.countDocuments(),1);
     const payoutPath='/api/admin/coordinators/'+coordinatorApplicationId+'/payout';
-    const payoutInput={upiId:'coordinator@bank',amountPaise:1000,reference:'test-upi-transfer'};
+    const payoutInput={upiId:'coordinator@bank',amountPaise:990,reference:'test-upi-transfer'};
     await write(admin.post(payoutPath)).send(payoutInput).expect(409);
     await write(coordinator.patch('/api/coordinator/upi')).send({upiId:'invalid'}).expect(400);
     await write(coordinator.patch('/api/coordinator/upi')).send({upiId:payoutInput.upiId}).expect(200);
@@ -296,19 +301,28 @@ test('student and admin lifecycle, protected documents, verified payments and ce
     await write(admin.post(payoutPath)).send(payoutInput).expect(409);
     const reports=(await admin.get('/api/admin/coordinators/'+coordinatorApplicationId+'/payouts').expect(200)).body.data;
     assert.equal(reports[0].upiId,payoutInput.upiId);
-    assert.equal(reports[0].amountPaise,1000);
+    assert.equal(reports[0].amountPaise,990);
     const popup=(await coordinator.get('/api/notifications/pending-popup').expect(200)).body.data;
     assert.equal(popup.title,'Test payout recorded');
     assert.equal((await coordinator.get('/api/coordinator').expect(200)).body.data.balancePaise,0);
-    await write(admin.patch('/api/admin/settings')).send({signatory:'Programme Coordinator',referralRewardPaise:1500}).expect(200);
+    await write(admin.patch('/api/admin/coordinator-commission')).send({payoutDay:18,rows:[
+      {product:'internship',label:'Internship Certificate',originalPaise:9900,taxPercent:0,commissionPercent:15},
+      {product:'skill',label:'Skill Exam Certificate',originalPaise:2900,taxPercent:10,commissionPercent:10},
+    ]}).expect(200);
     const prior=(await coordinator.get('/api/coordinator?month='+rewardBefore.currentMonth).expect(200)).body.data;
-    assert.equal(prior.rate,1500);
-    assert.equal(prior.financials.paidPaise,1000);
+    assert.equal(prior.commission.rows[0].commissionPaise,1485);
+    assert.equal(prior.commission.payoutDay,18);
+    assert.equal(prior.financials.paidPaise,990);
+    await api.get('/api/coordinator-policy').expect(200).expect(({body})=>assert.equal(body.data.rows[1].commissionPaise,261));
     assert.equal((await student.get(path)).body.data.internshipStatus,workflow.stages.review);
     await write(student.post('/api/payments/create-order')).send({enrollmentId:_id}).expect(409);
     await student.get(path+'/certificate').set('X-DInterns','web').expect(404);
     await student.get(path+'/recommendation-letter').set('X-DInterns','web').expect(404);
-    await write(student.post(path+'/review')).send({rating:1,text:'The project directions were unclear.',experience:'Completed the projects successfully.',consent:false}).expect(201);
+    const programReview={rating:1,experience:'The project directions were unclear.',consent:true};
+    await write(student.post(path+'/review')).send(programReview).expect(409);
+    await write(student.post('/api/student/site-review')).send({rating:2,text:'The dashboard was easy to use.',consent:true}).expect(201);
+    await student.get(path+'/certificate').set('X-DInterns','web').expect(404);
+    await write(student.post(path+'/review')).send(programReview).expect(201);
     await student.get(path+'/certificate').set('X-DInterns','web').expect('Content-Type',/application\/pdf/).expect(200);
     await other.get(path+'/certificate').set('X-DInterns','web').expect(404);
     await student.get(path+'/recommendation-letter').expect(403);
@@ -363,21 +377,27 @@ test('student and admin lifecycle, protected documents, verified payments and ce
     assert.equal((await models.certificates.findById(certificate!._id))?.performance,'Good');
     assert.equal((await models.certificateVersions.findOne({enrollmentId:_id,documentVersion:5}))?.performance,'Good');
     assert.equal((await api.get('/api/reviews/public')).body.data.total,0);
-    await models.reviews.updateOne({enrollmentId:_id},{$set:{consent:true,moderation:'approved'}});
+    const program=await models.reviews.findOne({enrollmentId:_id});
+    const site=await models.siteReviews.findOne({userId:program?.userId});
+    await write(admin.patch('/api/admin/reviews/'+program?._id+'/moderation')).send({moderation:'approved'}).expect(200);
+    await write(admin.patch('/api/admin/reviews/'+site?._id+'/moderation')).send({moderation:'approved'}).expect(200);
     await api.get('/api/reviews/public').expect(200).expect(({body})=>assert.equal(body.data.total,1));
     const reviewVisibility={signatory:'DInterns Coordinator',showPublicReviews:false};
     await write(student.patch('/api/admin/settings')).send(reviewVisibility).expect(403);
     await write(admin.patch('/api/admin/settings')).send(reviewVisibility).expect(200);
     await api.get('/api/reviews/public').expect(200,{data:{visible:false,items:[],average:0,total:0,page:1,limit:9}});
-    await write(admin.patch('/api/admin/settings')).send({...reviewVisibility,showPublicReviews:true}).expect(200);
+    await api.get('/api/reviews/public?kind=program').expect(200).expect(({body})=>assert.equal(body.data.total,1));
+    await write(admin.patch('/api/admin/settings')).send({...reviewVisibility,showPublicReviews:true,showProgramReviews:false}).expect(200);
     await api.get('/api/reviews/public').expect(200).expect(({body})=>assert.equal(body.data.total,1));
+    await api.get('/api/reviews/public?kind=program').expect(200).expect(({body})=>assert.equal(body.data.visible,false));
+    await write(admin.patch('/api/admin/settings')).send({...reviewVisibility,showPublicReviews:true,showProgramReviews:true}).expect(200);
     status='refunded';
     const refund=JSON.stringify({event:'refund.processed',payload:{refund:{entity:{payment_id:'pay_known'}}}});
     await api.post('/api/payments/webhook').set('Content-Type','application/json').set('X-Razorpay-Signature',sign(secret,refund)).send(refund).expect(200);
     await write(api.post('/api/certificates/verify')).send({id:studentInternshipId}).expect(200).expect({data:{status:'revoked'}});
     const afterRefund=(await coordinator.get('/api/coordinator').expect(200)).body.data;
     assert.equal(afterRefund.rewards,0);
-    assert.equal(afterRefund.financials.reversedPaise,1000);
+    assert.equal(afterRefund.financials.reversedPaise,990);
     assert.equal(afterRefund.financials.payablePaise,0);
   }finally{globalThis.fetch=originalFetch;}
 });
@@ -481,6 +501,7 @@ test('examinations enforce published access, timers, grading and certificate pay
     await api.post('/api/payments/webhook').set('Content-Type','application/json').set('X-Razorpay-Signature',sign(secret,capture)).send(capture).expect(200);
     await write(student.post('/api/payments/exam/verify')).send(callback).expect(200).expect(({body})=>assert.equal(body.data.status,'paid'));
     assert.equal(await models.examCertificates.countDocuments({examId}),1);
+    assert.equal((await models.referralRewards.findOne({paymentId:order._id}))?.amountPaise,261);
     await student.get(examPath+'/certificate').set('X-DInterns','web').expect('Content-Type',/application\/pdf/).expect(200);
     await other.get(examPath+'/certificate').set('X-DInterns','web').expect(404);
     const {certificateId}=(await student.get('/api/student/examinations/progress?ids='+examId).expect(200)).body.data[examId];
@@ -512,6 +533,7 @@ test('examinations enforce published access, timers, grading and certificate pay
     await student.get(examPath+'/certificate').set('X-DInterns','web').expect(404);
     await write(api.post('/api/certificates/verify')).send({id:certificateId}).expect(200).expect({data:{status:'revoked'}});
     await admin.get(preview).set('X-DInterns','web').expect(404);
+    assert.equal((await models.referralRewards.findOne({paymentId:order._id}))?.active,false);
   }finally{globalThis.fetch=originalFetch;}
 });
 
@@ -966,6 +988,44 @@ test('internship sweep sends four lifecycle emails and cleans expired work after
   assert.equal(await models.emailOutbox.countDocuments(mailFilter),0);
   assert.ok(await models.payments.exists({_id:payment._id}));
   assert.ok(await models.enrollments.exists({_id:retained._id}));
+});
+
+test('admin section dots only track new data and each admin has an independent read checkpoint',async()=>{
+  const path='/api/admin/activity';
+  await student.get(path).expect(403);
+  const baseline=(await admin.get(path).expect(200)).body.data;
+  assert.equal(baseline.sections.support,false);
+  const another=await featureStudent('second-admin-indicators','9790001234');
+  await models.users.updateOne({_id:another.row._id},{$set:{role:'admin'}});
+  await models.tickets.create({ticketId:'NEW-ADMIN-ACTIVITY',subject:'New inbound support'});
+  const first=(await admin.get(path).expect(200)).body.data;
+  assert.equal(first.sections.support,true);
+  await write(admin.patch(path)).send({section:'support',through:first.through}).expect(200);
+  assert.equal((await admin.get(path).expect(200)).body.data.sections.support,false);
+  assert.equal((await another.agent.get(path).expect(200)).body.data.sections.support,true);
+  await models.tickets.create({ticketId:'ANOTHER-ADMIN-ACTIVITY',subject:'Another new support request'});
+  assert.equal((await admin.get(path).expect(200)).body.data.sections.support,true);
+});
+
+test('coordinator credits each purchase once and removal preserves accrued commission',async()=>{
+  const person=await featureStudent('commission-repeat','9790001235');
+  const profile=await models.coordinatorApplications.findById(coordinatorApplicationId).lean();
+  await models.referrals.create({userId:person.row._id,coordinatorId:profile?.userId,revision:0});
+  const internship={_id:new mongoose.Types.ObjectId(),userId:person.row._id,amountInPaise:9900,testMode:true};
+  const skill={...internship,_id:new mongoose.Types.ObjectId(),amountInPaise:2500};
+  await models.referralRewards.collection.createIndex({userId:1,testMode:1,active:1},{unique:true,partialFilterExpression:{active:true}});
+  await models.preparePayoutIndexes();
+  await models.transaction(()=>creditReferral(internship,'internship'));
+  await models.transaction(()=>creditReferral(skill,'skill'));
+  await models.transaction(()=>creditReferral(skill,'skill'));
+  const rewards=await models.referralRewards.find({userId:person.row._id,active:true}).lean();
+  assert.deepEqual(Object.fromEntries(rewards.map(row=>[row.product,row.amountPaise])),{internship:1485,skill:225});
+  const path='/api/admin/coordinators/'+coordinatorApplicationId;
+  await write(admin.post(path+'/remove')).send({reason:'Coordinator assignment ended.'}).expect(200);
+  await coordinator.get('/api/coordinator').expect(403);
+  await models.transaction(()=>creditReferral({...skill,_id:new mongoose.Types.ObjectId()},'skill'));
+  assert.equal(await models.referralRewards.countDocuments({userId:person.row._id,active:true}),2);
+  assert.equal((await admin.get(path+'/referrals').expect(200)).body.data.items[0].student.email,person.row.email);
 });
 
 test('confirmed account deletion removes owned records and releases promo slots while preserving other users',async()=>{
