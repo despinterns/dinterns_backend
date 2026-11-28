@@ -24,6 +24,8 @@ export function createApp(){
   app.set('trust proxy',config.TRUST_PROXY_HOPS);
   app.use(helmet({crossOriginResourcePolicy:{policy:'same-site'}}));
   app.get('/health',(_req,res)=>{
+    const revision=process.env.RENDER_GIT_COMMIT;
+    if(revision&&/^[a-f0-9]{40}$/.test(revision))res.set('X-DInterns-Revision',revision);
     const ready=mongoose.connection.readyState===1;
     res.status(ready?200:503).json({status:ready?'ok':'unavailable'});
   });
