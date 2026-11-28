@@ -5,11 +5,11 @@ import {users,sessions,domains,domainVersions,enrollments,offerLetters,submissio
 import {audit,candidateName,date,duplicate,ensure,escaped,key,notify,pagination,send,string} from './http.js';
 import {decisions,stages,tracking} from './workflow.js';
 import {adminCommunication} from './communication.js';
-import {adminReconcile} from './payments.js';
+import {adminPayments} from './admin-payments.js';
 import {deleteUserAccount} from './account-deletion.js';
 import {adminPromos} from './promos.js';
 import {fetchTask,removeAsset,storeAsset,uploads,validateAsset} from './storage.js';
-import {certificatePdf,servePdf} from './documents.js';
+import {certificatePdf,examCertificatePdf,servePdf} from './documents.js';
 import {sameDate} from './certificate-edits.js';
 import {queueMail} from './email.js';
 import {adminSendMail} from './admin-send-mail.js';
@@ -20,6 +20,7 @@ export const admin=Router();
 admin.use('/coordinators',adminCoordinators);
 admin.use('/promos',adminPromos);
 admin.use('/send-mail',adminSendMail);
+admin.use('/payments',adminPayments);
 admin.use(decisions,adminCommunication);
 function filters(req:Request, search:string[], statusKey='status', domainKey?:string, dateKey='createdAt'){
   const input=pagination.parse(req.query);
@@ -210,23 +211,70 @@ admin.patch('/reviews/:id/moderation',async(req,res)=>{
   send(res,{moderation});
 });
 admin.get('/support/tickets',(req,res)=>listing(req,res,tickets,filters(req,['studentName','ticketId','subject'])));
-admin.get('/payments',(req,res)=>listing(req,res,payments,filters(req,['candidateName','studentInternshipId','domainName','gatewayOrderId','gatewayPaymentId']),withEnrollment));
-admin.get('/payments/:id',async(req,res)=>{
-  const item=await payments.findById(key(req)).lean();ensure(item,404,'Payment not found');send(res,(await withEnrollment([item]))[0]);
+const certificateKinds=['internship','skill'] as const;
+type CertificateKind=typeof certificateKinds[number];
+const certificateSources={internship:certificates,skill:examCertificates};
+admin.get('/certificates',async(req,res)=>{
+  const kind=z.enum(['',...certificateKinds]).default('').parse(req.query.kind);
+  const {filter,sort,page,limit}=filters(req,['candidateName','certificateId','domainName','examName'],'status',undefined,'issueDate');
+  function source(type:CertificateKind):Array<PipelineStage.Match|PipelineStage.Lookup|PipelineStage.Set|PipelineStage.Project>{
+    const skill=type==='skill';
+    return [
+      {$match:filter},
+      {$lookup:{from:(skill?examPayments:payments).collection.name,localField:'paymentId',foreignField:'_id',
+        pipeline:[{$project:{status:1,testMode:1}}],as:'payment'}},
+      {$set:{payment:{$first:'$payment'}}},
+      {$project:{
+        kind:{$literal:type},candidateName:1,certificateId:1,issueDate:1,status:1,createdAt:1,
+        programName:skill?'$examName':'$domainName',performance:1,documentVersion:1,
+        paymentStatus:'$payment.status',testMode:{$ifNull:['$testMode','$payment.testMode',false]},
+      }},
+    ];
+  }
+  const collection=certificateSources[kind||'internship'];
+  const pipeline:PipelineStage[]=[...source(kind||'internship')];
+  if(!kind)pipeline.push({$unionWith:{coll:examCertificates.collection.name,pipeline:source('skill')}});
+  pipeline.push({$facet:{
+    items:[{$sort:{issueDate:sort,createdAt:sort,_id:sort}},{$skip:(page-1)*limit},{$limit:limit}],
+    count:[{$count:'total'}],
+  }});
+  const [result]=await collection.aggregate<{items:Record<string,unknown>[];count:{total:number}[]}>(pipeline);
+  send(res,{items:result.items,total:result.count[0]?.total??0,page,limit});
 });
-admin.post('/payments/:id/reconcile',adminReconcile);
-admin.get('/certificates',(req,res)=>listing(req,res,certificates,filters(req,['candidateName','certificateId','domainName'],'status',undefined,'issueDate'),withEnrollment));
+
+async function findAdminCertificate(id:string,issuedOnly=false){
+  const filter={_id:id,...(issuedOnly?{status:'issued'}:{})};
+  const internship=await certificates.findOne(filter).lean();
+  if(internship)return {kind:'internship' as const,row:internship};
+  const exam=await examCertificates.findOne(filter).lean();
+  if(exam)return {kind:'skill' as const,row:exam};
+  return null;
+}
+
 admin.get('/certificates/:id',async(req,res)=>{
-  const row=await certificates.findById(key(req)).lean();ensure(row,404,'Certificate not found');
-  const enrollment=await enrollments.findById(row.enrollmentId).select('durationMonths').lean();
-  send(res,{...row,datesFixed:enrollment?.durationMonths===1,history:await certificateVersions.find({enrollmentId:row.enrollmentId}).sort({documentVersion:-1}).lean()});
+  const certificate=await findAdminCertificate(key(req));ensure(certificate,404,'Certificate not found');
+  const {kind,row}=certificate;
+  const [owner,payment]=await Promise.all([
+    users.findById(row.userId).select('fullName email').lean(),
+    (kind==='skill'?examPayments:payments).findById(row.paymentId).select('status testMode').lean(),
+  ]);
+  const details={...row,kind,owner,paymentStatus:payment?.status,testMode:row.testMode??payment?.testMode??false};
+  if(kind==='skill')return send(res,{...details,programName:row.examName});
+  const [enrollment,history]=await Promise.all([
+    enrollments.findById(row.enrollmentId).select('durationMonths studentInternshipId').lean(),
+    certificateVersions.find({enrollmentId:row.enrollmentId}).sort({documentVersion:-1}).lean(),
+  ]);
+  send(res,{...details,programName:row.domainName,studentInternshipId:enrollment?.studentInternshipId,datesFixed:enrollment?.durationMonths===1,history});
 });
 admin.get('/certificates/:id/pdf',async(req,res)=>{
   ensure(req.get('X-DInterns')==='web',403,'Open the preview from the dashboard');
-  const row=await certificates.findOne({_id:key(req),status:'issued'}).lean();ensure(row,404,'Active certificate not found');
-  const pdf=await certificatePdf(row);
+  const certificate=await findAdminCertificate(key(req),true);ensure(certificate,404,'Active certificate not found');
+  const {kind,row}=certificate;
+  const skill=kind==='skill';
+  const pdf=await (skill?examCertificatePdf(row):certificatePdf(row));
+  ensure(await certificateSources[kind].exists({_id:row._id,status:'issued'}),409,'The certificate changed. Refresh and try again');
   await audit(req.account._id,'certificate.preview',row._id);
-  servePdf(req,res,pdf,'DInterns-Certificate');
+  servePdf(req,res,pdf,skill?'DInterns-Examination-Certificate':'DInterns-Certificate');
 });
 admin.post('/certificates/:id/revoke',async(req,res)=>{
   const {reason}=z.object({reason:string(3,2000)}).strict().parse(req.body);

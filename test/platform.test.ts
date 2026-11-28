@@ -484,6 +484,21 @@ test('examinations enforce published access, timers, grading and certificate pay
     await student.get(examPath+'/certificate').set('X-DInterns','web').expect('Content-Type',/application\/pdf/).expect(200);
     await other.get(examPath+'/certificate').set('X-DInterns','web').expect(404);
     const {certificateId}=(await student.get('/api/student/examinations/progress?ids='+examId).expect(200)).body.data[examId];
+    const adminList='/api/admin/certificates';
+    const listed=(await admin.get(adminList+'?kind=skill&q='+encodeURIComponent(certificateId)).expect(200)).body.data;
+    assert.equal(listed.total,1);
+    const examCertificate=listed.items[0];
+    assert.equal(examCertificate.kind,'skill');
+    assert.equal(examCertificate.certificateId,certificateId);
+    assert.equal(examCertificate.paymentStatus,'paid');
+    assert.equal((await admin.get(adminList+'?kind=internship&q='+encodeURIComponent(certificateId)).expect(200)).body.data.total,0);
+    const details=(await admin.get(adminList+'/'+examCertificate._id).expect(200)).body.data;
+    assert.equal(details.owner.email,account(2).email);
+    assert.equal(details.programName,examCertificate.programName);
+    const preview=adminList+'/'+examCertificate._id+'/pdf?view=1';
+    await student.get(preview).set('X-DInterns','web').expect(403);
+    await admin.get(preview).set('X-DInterns','web').expect('Content-Type',/application\/pdf/)
+      .expect('Content-Disposition','inline; filename="DInterns-Examination-Certificate.pdf"').expect(200);
     assert.match(certificateId,/^DI\/EXAM\/[A-F0-9]{16}$/);
     const verified=(await write(api.post('/api/certificates/verify')).send({id:certificateId}).expect(200)).body.data;
     assert.equal(verified.candidateName,'Maya Kumar');
@@ -496,6 +511,7 @@ test('examinations enforce published access, timers, grading and certificate pay
     await api.post('/api/payments/webhook').set('Content-Type','application/json').set('X-Razorpay-Signature',sign(secret,refund)).send(refund).expect(200);
     await student.get(examPath+'/certificate').set('X-DInterns','web').expect(404);
     await write(api.post('/api/certificates/verify')).send({id:certificateId}).expect(200).expect({data:{status:'revoked'}});
+    await admin.get(preview).set('X-DInterns','web').expect(404);
   }finally{globalThis.fetch=originalFetch;}
 });
 
@@ -662,22 +678,25 @@ test('retention removes expired storage while preserving exam results and suppor
   assert.ok(await models.notifications.exists({_id:unread._id}));
 });
 
-test('admin dashboard combines verified payment products and issued certificates within their payment mode',async()=>{
+test('admin dashboard and Payments list combine verified transactions and related certificates',async()=>{
   const fetchOverview=async(mode:'live'|'test')=>(await admin.get('/api/admin/dashboard?paymentMode='+mode).expect(200)).body.data;
   const beforeLive=await fetchOverview('live'),beforeTest=await fetchOverview('test');
   const liveEnrollment=new mongoose.Types.ObjectId(),testEnrollment=new mongoose.Types.ObjectId();
   // The capture and issuance dates fall in April in India, even though UTC is still in March.
   const recordedAt=new Date('2024-03-31T21:00:00.000Z'),printedDate=new Date('2024-02-01T00:00:00.000Z');
   const paid={status:'paid',verifiedAt:recordedAt,currency:'INR'};
-  const internship=await models.payments.create({...paid,enrollmentId:liveEnrollment,testMode:false,amountInPaise:9900,refundAmount:500});
+  const internship=await models.payments.create({...paid,enrollmentId:liveEnrollment,testMode:false,amountInPaise:9900,refundAmount:500,domainName:'Frontend Development'});
   const testInternship=await models.payments.create({...paid,enrollmentId:testEnrollment,testMode:true,amountInPaise:9900});
-  const exam=await models.examPayments.create({...paid,testMode:false,amountInPaise:2900,refundAmount:400});
+  const exam=await models.examPayments.create({...paid,examId:new mongoose.Types.ObjectId(),examName:'JavaScript',testMode:false,amountInPaise:2900,refundAmount:400});
   const sandboxExam=await models.examPayments.create({...paid,testMode:true,amountInPaise:2900});
   await models.examPayments.create({...paid,testMode:false,amountInPaise:2900,status:'refunded'});
-  await models.certificateDatePayments.create({...paid,testMode:false,amountInPaise:1900,status:'needs_review'});
+  const certificateRecordId=new mongoose.Types.ObjectId();
+  const dateEdit=await models.certificateDatePayments.create({...paid,enrollmentId:liveEnrollment,certificateRecordId,testMode:false,
+    amountInPaise:1900,status:'needs_review',startDate:new Date('2024-03-01'),endDate:new Date('2024-04-01')});
   await models.certificateDatePayments.create({...paid,testMode:false,amountInPaise:1900,status:'pending'});
   await models.certificates.create([
-    {enrollmentId:liveEnrollment,certificateId:'report-internship-live',status:'issued',paymentId:internship._id,createdAt:recordedAt,issueDate:printedDate},
+    {_id:certificateRecordId,enrollmentId:liveEnrollment,certificateId:'report-internship-live',status:'issued',paymentId:internship._id,
+      domainName:'Frontend Development',createdAt:recordedAt,issueDate:printedDate},
     {enrollmentId:testEnrollment,certificateId:'report-internship-test',status:'issued',paymentId:testInternship._id,createdAt:recordedAt,issueDate:printedDate},
   ]);
   await models.examCertificates.create([
@@ -697,6 +716,25 @@ test('admin dashboard combines verified payment products and issued certificates
     assert.ok(result.charts['Certificates issued'].some((row:{_id:string;value:number})=>row._id==='2024-04'&&row.value===2));
     assert.ok(result.charts['Monthly revenue (₹)'].some((row:{_id:string;value:number})=>row._id==='2024-04'&&row.value===expectedAmount));
   }
+  const path='/api/admin/payments',day='from=2024-04-01&to=2024-04-01';
+  await student.get(path).expect(403);
+  const list=await admin.get(path+'?'+day).expect('Cache-Control',/no-store/).expect(200);
+  assert.equal(list.body.data.total,5);
+  assert.deepEqual(new Set(list.body.data.items.map((row:{kind:string})=>row.kind)),new Set(['internship','skill','date-edit']));
+  const filtered=await admin.get(path+'?'+day+'&kind=skill&paymentMode=live&q=report-skill-live').expect(200);
+  assert.equal(filtered.body.data.total,1);
+  assert.equal(filtered.body.data.items[0]._id,String(exam._id));
+  assert.equal(filtered.body.data.items[0].programName,'JavaScript');
+  const correction=(await admin.get(path+'/'+dateEdit._id).expect(200)).body.data;
+  assert.equal(correction.certificateId,'report-internship-live');
+  assert.equal(correction.status,'needs_review');
+  assert.equal(correction.kind,'date-edit');
+  assert.equal(correction.startDate,'2024-03-01T00:00:00.000Z');
+  await write(admin.post(path+'/'+exam._id+'/reconcile')).send({}).expect(200);
+  await write(admin.post(path+'/'+dateEdit._id+'/reconcile')).send({}).expect(200);
+  const issued=(await admin.get('/api/admin/certificates?q=report-&status=issued').expect(200)).body.data;
+  assert.equal(issued.total,4);
+  assert.deepEqual(new Set(issued.items.map((row:{kind:string})=>row.kind)),new Set(['internship','skill']));
 });
 
 async function featureStudent(name:string,number:string){

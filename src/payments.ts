@@ -433,14 +433,20 @@ paymentRoutes.post('/:id/reconcile',async(req,res)=>{
   send(res,paymentView((await payments.findById(row._id))!));
 });
 export async function adminReconcile(req:Request,res:Response){
-  const row=await payments.findById(key(req));
-  ensure(row,404,'Payment record not found');
-  await reconcile(row,req.account._id);
-  if(isPayuOrder(row.gatewayOrderId)&&row.status==='paid'&&typeof row.gatewayPaymentId==='string'){
-    await reconcilePayuRefund(row,row.gatewayOrderId,row.gatewayPaymentId,req.account._id);
+  const id=key(req);
+  for(const collection of [payments,examPayments,certificateDatePayments]){
+    const row=await collection.findById(id);
+    if(!row)continue;
+    await reconcile(row,req.account._id);
+    const current=await collection.findById(id);
+    ensure(current,404,'Payment record not found');
+    if(isPayuOrder(current.gatewayOrderId)&&['paid','needs_review'].includes(current.status)&&typeof current.gatewayPaymentId==='string'){
+      await reconcilePayuRefund(current,current.gatewayOrderId,current.gatewayPaymentId,req.account._id);
+    }
+    await audit(req.account._id,'payment.manual_reconcile',row._id);
+    return send(res,await collection.findById(id));
   }
-  await audit(req.account._id,'payment.manual_reconcile',row._id);
-  send(res,await payments.findById(row._id));
+  ensure(false,404,'Payment record not found');
 }
 
 async function findPayuOrder(transactionId:string){
