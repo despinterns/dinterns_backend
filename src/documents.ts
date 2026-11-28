@@ -44,28 +44,36 @@ function pdfBuffer(pdf:PDFKit.PDFDocument){
   });
 }
 
-async function renderLetter(asset:string,write:(pdf:PDFKit.PDFDocument)=>void,certificateId?:string){
+type DocumentLink={url:string;x:number;y:number;width:number;height:number};
+
+async function renderLetter(asset:string,write:(pdf:PDFKit.PDFDocument)=>DocumentLink[]|void,certificateId?:string){
   const template=await TemplatePdf.load(await readFile(new URL('../assets/'+asset,import.meta.url)));
   const page=template.getPage(0);
   const pdf=new PDFDocument({size:[page.getWidth(),page.getHeight()],margin:0});
   const output=pdfBuffer(pdf);
-  write(pdf);
+  const links=write(pdf);
   pdf.end();
   const [overlay]=await template.embedPdf(await output);
   page.drawPage(overlay);
+  for(const link of links??[])addDocumentLink(template,link);
   if(certificateId)addVerificationLink(template,certificateId);
   return Buffer.from(await template.save());
 }
 
-function addVerificationLink(template:TemplatePdf,certificateId:string){
-  const page=template.getPage(0),{width,height}=page.getSize();
-  const verificationUrl=new URL('/verify-certificate',config.PUBLIC_SITE_URL);
-  verificationUrl.searchParams.set('id',certificateId);
+function addDocumentLink(template:TemplatePdf,{url,x,y,width,height}:DocumentLink){
+  const page=template.getPage(0),pageHeight=page.getHeight();
   const link=template.context.obj({
-    Type:PDFName.of('Annot'),Subtype:PDFName.of('Link'),Rect:[width/2-125,height-537,width/2+125,height-523],
-    Border:[0,0,0],A:{S:PDFName.of('URI'),URI:PDFString.of(verificationUrl.href)},
+    Type:PDFName.of('Annot'),Subtype:PDFName.of('Link'),Rect:[x,pageHeight-y-height,x+width,pageHeight-y],
+    Border:[0,0,0],A:{S:PDFName.of('URI'),URI:PDFString.of(url)},
   });
   page.node.addAnnot(template.context.register(link));
+}
+
+function addVerificationLink(template:TemplatePdf,certificateId:string){
+  const width=template.getPage(0).getWidth();
+  const verificationUrl=new URL('/verify-certificate',config.PUBLIC_SITE_URL);
+  verificationUrl.searchParams.set('id',certificateId);
+  addDocumentLink(template,{url:verificationUrl.href,x:width/2-125,y:523,width:250,height:14});
 }
 
 const letterRole=(domain:string)=>domain.replace(/\s+(internship|intern)$/i,'')+' Intern';
@@ -102,6 +110,26 @@ export function offerPdf(data:DocumentInfo){
     pdf.font('Helvetica-Bold').fontSize(10.6).fillColor(letterNavy)
       .text('Internship dates: '+dateText(data.startDate)+' – '+dateText(data.endDate),54,494,{width:487});
     pdf.font('Helvetica').fontSize(9).fillColor('#526785').text('Issued '+dateText(data.issueDate),54,512,{width:487});
+    const footer=[
+      {label:'https://dinterns.online',url:'https://dinterns.online'},
+      {label:'Contact: contact@dinterns.online',url:'mailto:contact@dinterns.online'},
+      {label:'Support: support@dinterns.online',url:'mailto:support@dinterns.online'},
+    ];
+    pdf.font('Helvetica').fontSize(9);
+    const separator='  |  ',gap=pdf.widthOfString(separator),y=750;
+    const totalWidth=pdf.widthOfString(footer.map(({label})=>label).join(separator));
+    let x=(pdf.page.width-totalWidth)/2;
+    return footer.map(({label,url},index)=>{
+      const width=pdf.widthOfString(label);
+      pdf.fillColor(letterNavy).text(label,x,y,{lineBreak:false});
+      const link={url,x,y,width,height:12};
+      x+=width;
+      if(index<footer.length-1){
+        pdf.fillColor('#526785').text(separator,x,y,{lineBreak:false});
+        x+=gap;
+      }
+      return link;
+    });
   });
 }
 
