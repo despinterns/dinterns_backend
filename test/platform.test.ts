@@ -1096,6 +1096,29 @@ test('admins can delete a submitted internship, invalidate its certificate, and 
   assert.ok(await models.retiredInternshipIds.exists({_id:internshipLifecycle.internshipIdFingerprint(studentInternshipId)}));
 });
 
+test('admin application deletion is restricted to rejected applications with matching confirmation',async()=>{
+  const student=await featureStudent('delete-rejected','9812345754');
+  const userId=student.row._id;
+  const rejected=await models.enrollments.create({userId,studentInternshipId:'DI/DEL/000081',applicationStatus:'rejected'});
+  const approved=await models.enrollments.create({userId,studentInternshipId:'DI/DEL/000082',applicationStatus:'approved'});
+  const pending=await models.enrollments.create({userId,studentInternshipId:'DI/DEL/000083',applicationStatus:'pending'});
+  const path='/api/admin/applications/';
+  const notification=await models.notifications.create({userId,href:workflow.tracking(rejected._id)});
+  const removedAudit=await models.audits.create({action:'application.reject',targetId:String(rejected._id)});
+  const payload={confirmInternshipId:rejected.studentInternshipId};
+  await write(student.agent.delete(path+rejected._id)).send(payload).expect(403);
+  await write(admin.delete(path+rejected._id)).send({confirmInternshipId:approved.studentInternshipId}).expect(400);
+  for(const row of [approved,pending]){
+    await write(admin.delete(path+row._id)).send({confirmInternshipId:row.studentInternshipId}).expect(409);
+    assert.ok(await models.enrollments.exists({_id:row._id}));
+  }
+  await write(admin.delete(path+rejected._id)).send(payload).expect(200).expect({data:{deleted:true}});
+  await admin.get(path+rejected._id).expect(404);
+  assert.equal(await models.notifications.exists({_id:notification._id}),null);
+  assert.equal(await models.audits.exists({_id:removedAudit._id}),null);
+  assert.ok(await models.users.exists({_id:userId}));
+});
+
 test('confirmed account deletion removes owned records and releases promo slots while preserving other users',async()=>{
   const target=await featureStudent('delete-target','9812345751'),unrelated=await featureStudent('delete-keep','9812345752');
   const id=target.row._id;

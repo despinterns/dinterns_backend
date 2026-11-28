@@ -10,7 +10,7 @@ import {changeCertificateName,reviseCertificate,shiftCalendarMonth} from './cert
 import {fetchTask} from './storage.js';
 import {queueMail} from './email.js';
 import {hasSiteReview,programReviewForm} from './review-workflow.js';
-import {deleteSubmittedInternship,expiredInternship,indiaDay,internshipDeadline,internshipIdFingerprint,openDeadline,refreshInternship,stages,tracking} from './internship-lifecycle.js';
+import {deleteRejectedApplication,deleteSubmittedInternship,expiredInternship,indiaDay,internshipDeadline,internshipIdFingerprint,openDeadline,refreshInternship,stages,tracking} from './internship-lifecycle.js';
 
 export {stages,tracking};
 const openFilter={status:'active'};
@@ -317,9 +317,15 @@ student.get(['/enrollments/:id/certificate','/enrollments/:id/recommendation-let
 });
 
 export const decisions=Router();
+const deletionConfirmation=z.object({confirmInternshipId:enrollmentCode}).strict();
 decisions.delete('/submissions/:id',async(req,res)=>{
-  const {confirmInternshipId}=z.object({confirmInternshipId:enrollmentCode}).strict().parse(req.body);
+  const {confirmInternshipId}=deletionConfirmation.parse(req.body);
   await deleteSubmittedInternship(key(req),confirmInternshipId,req.account._id);
+  send(res,{deleted:true});
+});
+decisions.delete('/applications/:id',async(req,res)=>{
+  const {confirmInternshipId}=deletionConfirmation.parse(req.body);
+  await deleteRejectedApplication(key(req),confirmInternshipId,req.account._id);
   send(res,{deleted:true});
 });
 decisions.post('/applications/:id/approve',async(req,res)=>{

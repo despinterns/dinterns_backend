@@ -95,14 +95,29 @@ export async function deleteSubmittedInternship(submissionId:string,confirmation
     ensure(submission,404,'Submission not found');
     const row=await enrollments.findOneAndDelete({_id:submission.enrollmentId,studentInternshipId:confirmation});
     ensure(row,400,'Enter the internship ID shown in the submission to confirm deletion');
-    const openPayment={enrollmentId:row._id,amountInPaise:{$gt:0},testMode:{$ne:true},status:{$in:['created','pending']}};
-    ensure(!await payments.exists(openPayment)&&!await certificateDatePayments.exists(openPayment),
-      409,'Resolve the pending live payment before deleting this internship');
-    // Reserve a fingerprint so an old certificate QR can never verify a different student's certificate.
-    await retiredInternshipIds.create({_id:internshipIdFingerprint(row.studentInternshipId)});
-    await purgeEnrollmentRecords(row,true);
-    await audit(actorId,'submission.delete','deleted-internship');
+    await purgeAdminEnrollment(row,actorId,'submission.delete');
   });
+}
+
+export async function deleteRejectedApplication(id:string,confirmation:string,actorId:unknown){
+  await transaction(async()=>{
+    const row=await enrollments.findById(id);
+    ensure(row,404,'Internship application not found');
+    ensure(row.applicationStatus==='rejected',409,'Only rejected internship applications can be deleted here');
+    ensure(row.studentInternshipId===confirmation,400,'Enter the internship ID shown in the application to confirm deletion');
+    await enrollments.deleteOne({_id:row._id});
+    await purgeAdminEnrollment(row,actorId,'application.delete');
+  });
+}
+
+async function purgeAdminEnrollment(row:Record<string,any>,actorId:unknown,action:string){
+  const openPayment={enrollmentId:row._id,amountInPaise:{$gt:0},testMode:{$ne:true},status:{$in:['created','pending']}};
+  ensure(!await payments.exists(openPayment)&&!await certificateDatePayments.exists(openPayment),
+    409,'Resolve the pending live payment before deleting this internship');
+  // Reserve a fingerprint so a deleted internship ID cannot be issued to a different student.
+  await retiredInternshipIds.create({_id:internshipIdFingerprint(row.studentInternshipId)});
+  await purgeEnrollmentRecords(row,true);
+  await audit(actorId,action,'deleted-internship');
 }
 
 async function purgeEnrollmentRecords(row:Record<string,any>,removeTestPayments=false){
