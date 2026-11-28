@@ -3,7 +3,7 @@ import {createApp} from './app.js';
 import {config} from './config.js';
 import {startPayoutEmailWorker} from './payout-email.js';
 import {startEmailWorker} from './email.js';
-import {startRetentionWorker} from './retention.js';
+import {startInternshipWorker,startRetentionWorker} from './retention.js';
 import {models,preparePayoutIndexes} from './models.js';
 
 async function main(){
@@ -13,12 +13,14 @@ async function main(){
   const stopPayoutEmailWorker=startPayoutEmailWorker();
   const stopEmailWorker=startEmailWorker();
   const stopRetentionWorker=startRetentionWorker();
+  const stopInternshipWorker=startInternshipWorker();
   const server=createApp().listen(config.PORT,()=>console.log('DInterns API listening on '+config.PORT));
   server.requestTimeout=60_000;
   const shutdown=()=>{
     stopPayoutEmailWorker();
     stopEmailWorker();
     stopRetentionWorker();
+    stopInternshipWorker();
     const timer=setTimeout(()=>process.exit(1),15_000);timer.unref();
     server.close(()=>{void mongoose.disconnect().then(()=>process.exit(0));});
   };

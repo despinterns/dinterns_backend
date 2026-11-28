@@ -21,6 +21,7 @@ Object.assign(process.env,{
 const {createApp}=await import('../src/app.js');
 const models=await import('../src/models.js');
 const workflow=await import('../src/workflow.js');
+const internshipLifecycle=await import('../src/internship-lifecycle.js');
 const {deliverNextEmail}=await import('../src/email.js');
 const realFetch=globalThis.fetch;
 const delivered:Array<{from:string;to:string[];subject:string;text:string;html:string;headers?:Record<string,string>;tags?:{name:string;value:string}[]}>=[];
@@ -165,9 +166,8 @@ test('student and admin lifecycle, protected documents, verified payments and ce
   const applied=await write(student.post('/api/student/applications')).send(application).expect(201);
   const {_id,studentInternshipId}=applied.body.data;
   const path='/api/student/enrollments/'+_id;
-  const term=workflow.internshipTerm(new Date(applied.body.data.applicationDate));
-  assert.equal(applied.body.data.startDate,term.startDate.toISOString());
-  assert.equal(applied.body.data.endDate,term.endDate.toISOString());
+  assert.equal(applied.body.data.startDate,undefined);
+  assert.equal(applied.body.data.deadlineAt,undefined);
   assert.equal(applied.body.data.durationMonths,1);
   await write(student.post('/api/student/applications')).send(application).expect(409);
   const rejected=await write(other.post('/api/student/applications')).send({...application,fullName:account(3).fullName,email:account(3).email}).expect(201);
@@ -176,6 +176,11 @@ test('student and admin lifecycle, protected documents, verified payments and ce
   await write(student.post(path+'/accept-rules')).send({accepted:true,version:(await api.get('/api/settings/public')).body.data.rulesVersion}).expect(409);
   await student.get(path+'/offer-letter').set('X-DInterns','web').expect(409);
   await write(admin.post('/api/admin/applications/'+_id+'/approve')).send({}).expect(200);
+  const approved=(await student.get(path).expect(200)).body.data;
+  const approvalTime=new Date(approved.approvedAt),term=workflow.internshipTerm(approvalTime);
+  assert.equal(approved.startDate,term.startDate.toISOString());
+  assert.equal(approved.endDate,term.endDate.toISOString());
+  assert.equal(approved.deadlineAt,internshipLifecycle.internshipDeadline(approvalTime).toISOString());
   await write(admin.post('/api/admin/applications/'+_id+'/approve')).send({}).expect(409);
   await write(student.post(path+'/accept-rules')).send({accepted:true,version:(await api.get('/api/settings/public')).body.data.rulesVersion}).expect(200);
   await student.get(path+'/tasks').set('X-DInterns','web').expect(409);
@@ -186,11 +191,15 @@ test('student and admin lifecycle, protected documents, verified payments and ce
   await student.get(path+'/recommendation-letter').set('X-DInterns','web').expect(404);
   await write(admin.patch('/api/admin/applications/'+_id+'/dates')).send({startDate:'2026-12-03'}).expect(404);
   const originalFetch=globalThis.fetch;
+  const fetchedTasks:string[]=[];
   let status='failed',amount=9900;
   const gatewayPayment=()=>({id:'pay_known',order_id:'order_test',amount,currency:'INR',status,amount_refunded:status==='refunded'?9900:0});
   globalThis.fetch=async(input,options)=>{
     const url=String(input);
-    if(url.startsWith('https://api.cloudinary.com/'))return new Response(offer.body,{headers:{'Content-Type':'application/pdf'}});
+    if(url.startsWith('https://api.cloudinary.com/')){
+      fetchedTasks.push(new URL(url).searchParams.get('public_id')??'');
+      return new Response(offer.body,{headers:{'Content-Type':'application/pdf'}});
+    }
     if(url.includes('/orders?'))return Response.json({items:[]});
     if(url.endsWith('/orders')&&options?.method==='POST'){
       const orderAmount=JSON.parse(String(options.body)).amount;
@@ -204,7 +213,15 @@ test('student and admin lifecycle, protected documents, verified payments and ce
     return originalFetch(input,options);
   };
   try{
+    const latestVersion=await models.domainVersions.create({domainId:domain._id,version:2,taskPdfPublicId:'current.pdf'});
+    await models.domains.updateOne({_id:domain._id},{$set:{version:2,currentVersion:latestVersion._id}});
+    const adminTasks='/api/admin/domains/'+domain._id+'/tasks?view=1';
+    await student.get(adminTasks).expect(403);
+    await api.get(adminTasks).expect(401);
+    await admin.get(adminTasks).expect('Content-Type',/application\/pdf/).expect('Cache-Control',/no-store/)
+      .expect('Content-Disposition','inline; filename="DInterns-Tasks-v2.pdf"').expect(200);
     await student.get(path+'/tasks').set('X-DInterns','web').expect(200);
+    assert.deepEqual(fetchedTasks,['current.pdf','test.pdf']);
     const submitted={certificateName:account(2).fullName,confirmed:true,taskLinks:['https://student.github.io/projects/task1','http://example.com/student/task2'],linkedinPostLink:'https://lnkd.in/example'};
     await write(student.post('/api/payments/create-order')).send({enrollmentId:_id}).expect(409);
     await write(student.post(path+'/submissions')).send({...submitted,taskLinks:[submitted.taskLinks[0]]}).expect(400);
@@ -242,6 +259,8 @@ test('student and admin lifecycle, protected documents, verified payments and ce
     await write(admin.post('/api/admin/submissions/'+first._id+'/review')).send({decision:'approved',performance:'Good',...feedback}).expect(400);
     await write(admin.post('/api/admin/submissions/'+first._id+'/review')).send({decision:'revision',...feedback}).expect(200);
     const second=await write(student.post(path+'/submissions')).send(submitted).expect(201);
+    await models.enrollments.updateOne({_id},{$set:{deadlineAt:new Date(Date.now()-60_000)}});
+    assert.equal((await student.get(path).expect(200)).body.data.internshipStatus,workflow.stages.reviewing);
     assert.deepEqual(second.body.data.paymentReceipt,first.paymentReceipt);
     assert.equal(await models.payments.countDocuments({enrollmentId:_id}),1);
     const approvedReview={decision:'approved',feedback:'Both repositories meet the criteria.',tasks:['Accepted','Accepted']};
@@ -249,6 +268,8 @@ test('student and admin lifecycle, protected documents, verified payments and ce
     await write(admin.post(reviewPath)).send(approvedReview).expect(400);
     await write(admin.post(reviewPath)).send({...approvedReview,performance:'Approved'}).expect(400);
     await write(admin.post(reviewPath)).send({...approvedReview,performance:'Excellent'}).expect(200);
+    await internshipLifecycle.runInternshipSweep(new Date(),async()=>false);
+    assert.equal((await models.enrollments.findById(_id))?.internshipStatus,workflow.stages.review);
     assert.equal((await models.evaluations.findOne({submissionId:second.body.data._id}))?.performance,'Excellent');
     assert.equal(await models.submissions.countDocuments({enrollmentId:_id}),2);
     const priorTerm=workflow.internshipTerm(new Date('2000-01-31T00:00:00Z'));
@@ -843,6 +864,70 @@ test('admin direct mail looks up recipient activities, suggests editable text an
     assert.equal(await models.emailOutbox.countDocuments(),outboxCount);
     assert.equal(await models.supportMailMessages.countDocuments(),supportCount);
   }finally{globalThis.fetch=previousFetch;}
+});
+
+test('expired internships can be resumed with their existing draft and progress',async()=>{
+  const person=await featureStudent('internship-resume','9812345745');
+  const draft={certificateName:'Feature Student',taskLinks:['https://example.com/task1','https://example.com/task2'],linkedinPostLink:'https://example.com/offer'};
+  const row=await models.enrollments.create({
+    userId:person.row._id,applicationStatus:'approved',internshipStatus:workflow.stages.active,studentInternshipId:'DI/LIFE/000001',
+    domainName:'Python',totalTasks:4,minimumRequiredTasks:2,deadlineAt:new Date(Date.now()-1000),
+    taskDocumentAccessedAt:new Date(),submissionVersion:0,submissionDraft:draft,
+  });
+  const path='/api/student/enrollments/'+row._id;
+  await other.get(path).expect(404);
+  const expired=(await person.agent.get(path).expect(200)).body.data;
+  assert.equal(expired.internshipStatus,workflow.stages.expired);
+  assert.equal(Date.parse(expired.reapplyUntil)-Date.parse(expired.expiredAt),3*86_400_000);
+  await write(person.agent.post(path+'/submissions')).send({...draft,confirmed:true}).expect(409);
+  await write(person.agent.post('/api/payments/create-order')).send({enrollmentId:String(row._id)}).expect(409);
+  await write(person.agent.post(path+'/reapply')).send({}).expect(200);
+  await write(person.agent.post(path+'/reapply')).send({}).expect(409);
+  const resumed=(await person.agent.get(path).expect(200)).body.data;
+  assert.equal(resumed.internshipStatus,workflow.stages.active);
+  assert.deepEqual(resumed.submissionDraft,draft);
+  assert.ok(resumed.taskDocumentAccessedAt);
+  assert.ok(Date.parse(resumed.deadlineAt)>Date.now()+27*86_400_000);
+  assert.equal(resumed.reapplyUntil,undefined);
+});
+
+test('internship sweep sends four lifecycle emails and cleans expired work after three days',async()=>{
+  const person=await featureStudent('internship-expire','9812345746');
+  const day=86_400_000,deadline=new Date((Math.floor(Date.now()/day)+6)*day+9*3_600_000);
+  const row=await models.enrollments.create({
+    userId:person.row._id,applicationStatus:'approved',internshipStatus:workflow.stages.revision,studentInternshipId:'DI/LIFE/000002',
+    domainName:'Python',deadlineAt:deadline,submissionStatus:'revision',
+  });
+  const retained=await models.enrollments.create({
+    userId:person.row._id,applicationStatus:'approved',internshipStatus:workflow.stages.available,studentInternshipId:'DI/LIFE/000003',
+    domainName:'Web',deadlineAt:deadline,submissionStatus:'approved',
+  });
+  const scope={enrollmentId:row._id};
+  const submission=await models.submissions.create({...scope,userId:person.row._id,status:'revision',submissionVersion:1});
+  await models.evaluations.create({submissionId:submission._id});
+  await models.offerLetters.create(scope);
+  const ticket=await models.tickets.create({...scope,ticketId:'LIFECYCLE-TICKET'});
+  const thread=await models.conversations.create({ticketId:ticket._id});
+  await models.messages.create({conversationId:thread._id,content:'A task support request'});
+  const payment=await models.payments.create({...scope,userId:person.row._id,amountInPaise:9900,status:'paid'});
+  const mailFilter={'mail.href':workflow.tracking(row._id),to:person.row.email};
+  const sweep=(milliseconds:number)=>internshipLifecycle.runInternshipSweep(new Date(milliseconds),async()=>false);
+  for(const offset of [-2*day,-day,-1000,0])await sweep(deadline.getTime()+offset);
+  await sweep(deadline.getTime());
+  const subjects=(await models.emailOutbox.find(mailFilter).sort({_id:1}).lean()).map(item=>item.subject);
+  assert.deepEqual(subjects,['Your internship deadline is in 2 days','Your internship deadline is tomorrow','Your internship deadline is today','Your DInterns internship has expired']);
+  await sweep(deadline.getTime()+3*day-1);
+  assert.ok(await models.submissions.exists({_id:submission._id}));
+  await sweep(deadline.getTime()+3*day);
+  assert.equal(await models.enrollments.findById(row._id),null);
+  assert.equal(await models.submissions.countDocuments(scope),0);
+  assert.equal(await models.evaluations.countDocuments({submissionId:submission._id}),0);
+  assert.equal(await models.offerLetters.countDocuments(scope),0);
+  assert.equal(await models.tickets.countDocuments(scope),0);
+  assert.equal(await models.messages.countDocuments({conversationId:thread._id}),0);
+  assert.equal(await models.emailOutbox.countDocuments(mailFilter),0);
+  assert.ok(await models.payments.exists({_id:payment._id}));
+  assert.ok(await models.enrollments.exists({_id:retained._id}));
 });
 
 test('confirmed account deletion removes owned records and releases promo slots while preserving other users',async()=>{

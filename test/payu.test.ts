@@ -131,7 +131,8 @@ test('internship payment requires a valid callback and matching captured amount,
 test('discounted PayU checkout publishes the saved internship tasks after verified capture',async()=>{
   const row=await models.enrollments.create({
     userId,studentInternshipId:'DI/PY/000004',domainName:'Python',applicationDetails:{fullName:'Maya Kumar'},
-    internshipStatus:stages.active,submissionVersion:0,totalTasks:4,minimumRequiredTasks:2,taskDocumentAccessedAt:new Date(),
+    applicationStatus:'approved',internshipStatus:stages.active,submissionVersion:0,totalTasks:4,minimumRequiredTasks:2,
+    taskDocumentAccessedAt:new Date(),deadlineAt:new Date(Date.now()+60_000),
   });
   const code='HALF099';
   await models.promos.create({code,product:'internship',percent:50,maxUsers:1,used:0,audience:'everyone',expiresAt:new Date(Date.now()+86_400_000)});
@@ -143,12 +144,17 @@ test('discounted PayU checkout publishes the saved internship tasks after verifi
   const fields=verifyFields(data,'49.50');
   assert.equal(fields.productinfo,'DInterns Internship Task Submission');
   assert.equal(await models.submissions.countDocuments({enrollmentId:row._id}),0);
+  await models.enrollments.updateOne({_id:row._id},{$set:{deadlineAt:new Date(Date.now()-1000)}});
+  await write('/api/payments/create-order').send({enrollmentId:String(row._id),promoCode:code}).expect(409);
+  const tracker=await student.get('/api/student/enrollments/'+row._id).expect(200);
+  assert.equal(tracker.body.data.internshipStatus,stages.expired);
   providerResult(fields,'1004');
   await postForm(webhook,callback(fields)).expect(200);
   await postForm(webhook,callback(fields)).expect(200);
   assert.equal(await models.submissions.countDocuments({enrollmentId:row._id}),1);
   const submission=await models.submissions.findOne({enrollmentId:row._id}).lean();
   assert.equal(submission?.status,'pending');
+  assert.equal((await models.enrollments.findById(row._id))?.reapplyUntil,undefined);
   assert.deepEqual(submission?.paymentReceipt,{originalAmountInPaise:9900,amountInPaise:4950,discountInPaise:4950,promoCode:code,testMode:true});
 });
 

@@ -8,7 +8,7 @@ import {adminCommunication} from './communication.js';
 import {adminReconcile} from './payments.js';
 import {deleteUserAccount} from './account-deletion.js';
 import {adminPromos} from './promos.js';
-import {removeAsset,storeAsset,uploads,validateAsset} from './storage.js';
+import {fetchTask,removeAsset,storeAsset,uploads,validateAsset} from './storage.js';
 import {certificatePdf,servePdf} from './documents.js';
 import {sameDate} from './certificate-edits.js';
 import {queueMail} from './email.js';
@@ -82,6 +82,16 @@ admin.get('/domain-options',async(_req,res)=>send(res,await domains.find().selec
 admin.get('/domains/:id',async(req,res)=>{
   const entry=await domains.findById(key(req)).lean();ensure(entry,404,'Domain not found');
   send(res,{...entry,versions:await domainVersions.find({domainId:entry._id}).sort({version:-1}).lean()});
+});
+admin.get('/domains/:id/tasks',async(req,res)=>{
+  const entry=await domains.findById(key(req)).select('version currentVersion +taskPdfPublicId').lean();
+  ensure(entry,404,'Domain not found');
+  const current=await domainVersions.findOne({
+    domainId:entry._id,...(entry.currentVersion?{_id:entry.currentVersion}:{version:entry.version}),
+  }).select('version +taskPdfPublicId').lean();
+  const asset=current?.taskPdfPublicId??entry.taskPdfPublicId;
+  ensure(asset,404,'This domain has no current task PDF');
+  servePdf(req,res,await fetchTask(asset),'DInterns-Tasks-v'+(current?.version??entry.version));
 });
 async function saveDomain(req:Request,res:Response){
   const id=req.params.id?key(req):null;

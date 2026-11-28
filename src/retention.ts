@@ -1,6 +1,8 @@
 import mongoose from 'mongoose';
 import {finishAttempt} from './exams.js';
 import {emailOutbox,examAttempts,supportMailMessages,transaction} from './models.js';
+import {runInternshipSweep} from './internship-lifecycle.js';
+import {checkoutStillAuthorized} from './payments.js';
 
 const day=86_400_000;
 const batchSize=250;
@@ -52,6 +54,21 @@ export function startRetentionWorker(){
     finally{running=false;}
   }
   const timer=setInterval(()=>void run(),60*60*1000);
+  timer.unref();
+  void run();
+  return ()=>clearInterval(timer);
+}
+
+export function startInternshipWorker(){
+  let running=false;
+  async function run(){
+    if(running)return;
+    running=true;
+    try{await runInternshipSweep(new Date(),checkoutStillAuthorized);}
+    catch{console.error('DInterns internship lifecycle sweep failed');}
+    finally{running=false;}
+  }
+  const timer=setInterval(()=>void run(),5*60*1000);
   timer.unref();
   void run();
   return ()=>clearInterval(timer);

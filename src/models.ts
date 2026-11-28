@@ -64,9 +64,12 @@ export const enrollments = collection('internship_enrollments',{
   decisionReason:String, rulesAcceptedAt:Date, rulesVersion:String, offerLetterIssuedAt:Date, offerLetterAccessedAt:Date,
   taskDocumentAccessedAt:Date, latestSubmissionId:Id, submissionVersion:Number, submissionStatus:{type:String,index:true},
   submissionDraft:Mixed, certificatePaymentStatus:String, reviewSubmitted:Boolean, certificateStatus:String, completedAt:Date,
+  deadlineAt:Date,expiredAt:Date,reapplyUntil:Date,resumeStage:String,deadlineNotices:[String],
   linkedinAlternative:String, reviewAssistance:Mixed,
 });
 enrollments.schema.index({userId:1,createdAt:-1});
+enrollments.schema.index({internshipStatus:1,deadlineAt:1});
+enrollments.schema.index({internshipStatus:1,reapplyUntil:1});
 enrollments.schema.index({userId:1,domainId:1},{unique:true,partialFilterExpression:{active:true}});
 export const submissions = collection('internship_submissions',{
   enrollmentId:Id,userId:Id,certificateName:String,taskLinks:[String],linkedinPostLink:String,linkedinAlternative:String,

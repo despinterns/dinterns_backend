@@ -9,22 +9,13 @@ import {certificatePdf,offerPdf,recommendationPdf,servePdf} from './documents.js
 import {changeCertificateName,reviseCertificate,shiftCalendarMonth} from './certificate-edits.js';
 import {fetchTask} from './storage.js';
 import {queueMail} from './email.js';
+import {expiredInternship,indiaDay,internshipDeadline,openDeadline,refreshInternship,stages,tracking} from './internship-lifecycle.js';
 
-export const stages={
-  pending:'Under Review', rejected:'Rejected', rules:'Rules Acceptance Pending', active:'Internship In Progress',
-  reviewing:'Submission Under Review', revision:'Revision Required', denied:'Submission Rejected',
-  payment:'Certificate Unlock Pending', review:'Review Pending', available:'Certificate Available', complete:'Completed',
-} as const;
-export const tracking=(id:unknown)=>'/student/internships/'+id;
+export {stages,tracking};
 const openFilter={status:'active'};
 const domainSelect='_id domainName domainCode category description imageUrl totalTasks minimumRequiredTasks';
-const indiaOffset=330*60_000;
-const indiaDate=(instant:Date)=>{
-  const local=new Date(instant.getTime()+indiaOffset);
-  return new Date(Date.UTC(local.getUTCFullYear(),local.getUTCMonth(),local.getUTCDate()));
-};
-export function internshipTerm(applicationDate:Date){
-  const startDate=indiaDate(applicationDate);
+export function internshipTerm(approvedAt:Date){
+  const startDate=indiaDay(approvedAt);
   const endDate=shiftCalendarMonth(startDate,1);
   return {startDate,endDate,durationMonths:1};
 }
@@ -36,7 +27,10 @@ publicDomains.get('/:id',async(req,res)=>{
 });
 export async function enrollment(req:Request){
   const row=await enrollments.findOne({_id:key(req),userId:req.account._id}).lean();
-  ensure(row,404,'Internship enrollment not found');return row;
+  ensure(row,404,'Internship enrollment not found');
+  const current=await refreshInternship(row);
+  ensure(current,404,'Internship enrollment not found');
+  return current;
 }
 const dateNow=()=>new Date();
 export async function studentStats(userId:string){
@@ -90,7 +84,7 @@ student.post('/applications',async(req,res)=>{
         const id='DI/'+domain.domainCode+'/'+randomInt(1_000_000).toString().padStart(6,'0');
         const applicationDate=dateNow();
         const row=await enrollments.create({
-          ...internshipTerm(applicationDate),
+          durationMonths:1,
           userId:req.account._id,domainId,domainVersionId:domain.currentVersion,domainName:domain.domainName,domainCode:domain.domainCode,
           imageUrl:domain.imageUrl,totalTasks:domain.totalTasks,minimumRequiredTasks:domain.minimumRequiredTasks,
           taskVersion:domain.version,studentInternshipId:id,applicationDetails:{...details,mobileNumber:req.account.mobileNumber},
@@ -121,13 +115,28 @@ student.get('/enrollments/:id',async(req,res)=>{
     certificates.findOne({enrollmentId:row._id}).select('status issueDate certificateId documentVersion candidateName startDate endDate').lean(),
     payments.findOne({enrollmentId:row._id}).select('status amountInPaise').lean(),
   ]);
-  send(res,{...row,history,certificate,payment});
+  send(res,{...row,history,certificate,payment,serverTime:dateNow()});
+});
+student.post('/enrollments/:id/reapply',async(req,res)=>{
+  z.object({}).strict().parse(req.body??{});
+  const row=await enrollment(req);
+  ensure(row.internshipStatus===stages.expired&&row.resumeStage,409,'This internship cannot be reapplied to');
+  await transaction(async()=>{
+    const now=dateNow();
+    const updated=await enrollments.findOneAndUpdate({_id:row._id,userId:req.account._id,
+      internshipStatus:stages.expired,reapplyUntil:{$gt:now},resumeStage:row.resumeStage,
+    },{$set:{internshipStatus:row.resumeStage,deadlineAt:internshipDeadline(now),deadlineNotices:[]},
+      $unset:{expiredAt:1,reapplyUntil:1,resumeStage:1}});
+    ensure(updated,409,'This internship cannot be reapplied to. Refresh your tracker to check its status.');
+    await notify(row.userId,'Internship resumed','Your saved progress is available and you have another month.',tracking(row._id));
+  });
+  send(res,{resumed:true});
 });
 student.post('/enrollments/:id/accept-rules',async(req,res)=>{
   z.object({accepted:z.literal(true),version:z.literal(rulesVersion)}).strict().parse(req.body);
   const row=await enrollment(req);
   await transaction(async()=>{
-    const changed=await enrollments.findOneAndUpdate({_id:row._id,internshipStatus:stages.rules},{$set:{rulesAcceptedAt:dateNow(),rulesVersion,internshipStatus:stages.active}});
+    const changed=await enrollments.findOneAndUpdate({_id:row._id,internshipStatus:stages.rules,...openDeadline()},{$set:{rulesAcceptedAt:dateNow(),rulesVersion,internshipStatus:stages.active}});
     ensure(changed,409,'Rules are unavailable or already accepted');
     await notify(row.userId,'Offer letter available','Download your personalized offer letter.',tracking(row._id));
     await queueMail(row.userId,'internships','Your DInterns offer letter is ready',{
@@ -144,6 +153,7 @@ student.get('/enrollments/:id/offer-letter',async(req,res)=>{
   const data=await transaction(async()=>{
     const current=await enrollments.findById(row._id);
     ensure(current,404,'Internship enrollment not found');
+    ensure(!expiredInternship(current),409,'Reapply to reopen this internship');
     let letter=await offerLetters.findOne({enrollmentId:row._id});
     if(!letter){
       const now=dateNow();
@@ -159,6 +169,8 @@ student.get('/enrollments/:id/offer-letter',async(req,res)=>{
   });
   const pdf=await offerPdf(data);
   await transaction(async()=>{
+    const current=await enrollments.findById(row._id);
+    ensure(current&&!expiredInternship(current),409,'Reapply to reopen this internship');
     const result=await enrollments.updateOne({_id:row._id,offerLetterAccessedAt:{$exists:false}},{$set:{offerLetterAccessedAt:dateNow()}});
     if(result.modifiedCount) await notify(row.userId,'Task document available','Your internship tasks are ready to download.',tracking(row._id));
     await audit(row.userId,'offer.access',row._id);
@@ -168,11 +180,14 @@ student.get('/enrollments/:id/offer-letter',async(req,res)=>{
 student.get('/enrollments/:id/tasks',async(req,res)=>{
   requireDocumentHeader(req);
   const row=await enrollment(req);
+  ensure(!expiredInternship(row),409,'Reapply to reopen this internship');
   ensure(row.offerLetterAccessedAt,409,'Access your offer letter first');
   const version=await domainVersions.findById(row.domainVersionId).select('+taskPdfPublicId');
   ensure(version?.taskPdfPublicId,404,'The task document is unavailable');
   const bytes=await fetchTask(version.taskPdfPublicId);
   await transaction(async()=>{
+    const current=await enrollments.findById(row._id);
+    ensure(current&&!expiredInternship(current),409,'Reapply to reopen this internship');
     await enrollments.updateOne({_id:row._id,taskDocumentAccessedAt:{$exists:false}},{$set:{taskDocumentAccessedAt:dateNow()}});
     await audit(row.userId,'tasks.access',row._id);
   });
@@ -213,9 +228,11 @@ export function submissionReceipt(payment:Record<string,any>){
 }
 
 // The caller's transaction commits the verified payment and submission together.
-export async function publishPaidSubmission(row:Record<string,any>,draft:SubmissionDraft,payment:Record<string,any>){
-  const updated=await enrollments.findOneAndUpdate(submissionTarget(row),{
-    $inc:{submissionVersion:1},$set:{internshipStatus:stages.reviewing,submissionStatus:'pending',certificatePaymentStatus:'paid'},$unset:{submissionDraft:1},
+export async function publishPaidSubmission(row:Record<string,any>,draft:SubmissionDraft,payment:Record<string,any>,verifiedCheckout=false){
+  const filter={...submissionTarget(row),...(verifiedCheckout?{internshipStatus:row.internshipStatus}:openDeadline())};
+  const updated=await enrollments.findOneAndUpdate(filter,{
+    $inc:{submissionVersion:1},$set:{internshipStatus:stages.reviewing,submissionStatus:'pending',certificatePaymentStatus:'paid'},
+    $unset:{submissionDraft:1,expiredAt:1,reapplyUntil:1,resumeStage:1},
   },{new:true});
   ensure(updated,409,'This internship is not ready for submission');
   const submission=await submissions.create({
@@ -232,6 +249,7 @@ export async function publishPaidSubmission(row:Record<string,any>,draft:Submiss
 student.post('/enrollments/:id/submissions',async(req,res)=>{
   const {certificateName,taskLinks,linkedinPostLink}=submissionForm.parse(req.body);
   const row=await enrollment(req);
+  ensure(!expiredInternship(row),409,'Reapply before submitting your tasks');
   ensure(new Set(taskLinks.map(projectLinkKey)).size===taskLinks.length,400,'Submit distinct project links');
   ensure(taskLinks.length>=row.minimumRequiredTasks&&taskLinks.length<=row.totalTasks,400,'Submit between '+row.minimumRequiredTasks+' and '+row.totalTasks+' tasks');
   ensure(linkedinPostLink||row.linkedinAlternative,400,'Provide an offer-letter link or request an alternative through support');
@@ -240,7 +258,7 @@ student.post('/enrollments/:id/submissions',async(req,res)=>{
     const payment=await payments.findOne({enrollmentId:row._id,userId:row.userId});
     ensure(payment?.status!=='refunded',409,'This internship payment was refunded. Contact support for help.');
     if(payment?.status==='paid')return await publishPaidSubmission(row,draft,payment);
-    const updated=await enrollments.findOneAndUpdate({...submissionTarget(row),certificatePaymentStatus:{$nin:['paid','refunded']}},{$set:{submissionDraft:draft}});
+    const updated=await enrollments.findOneAndUpdate({...submissionTarget(row),...openDeadline(),certificatePaymentStatus:{$nin:['paid','refunded']}},{$set:{submissionDraft:draft}});
     ensure(updated,409,'This internship is not ready for submission');
     return null;
   });
@@ -303,9 +321,10 @@ decisions.post('/applications/:id/approve',async(req,res)=>{
   await transaction(async()=>{
     const row=await enrollments.findOne({_id:key(req),applicationStatus:'pending'});
     ensure(row,409,'Application has already been reviewed');
-    const term=internshipTerm(row.applicationDate);
+    const approvedAt=dateNow(),term=internshipTerm(approvedAt);
     const changed=await enrollments.updateOne({_id:row._id,applicationStatus:'pending'},{$set:{
-      ...term,applicationStatus:'approved',internshipStatus:stages.rules,approvedAt:dateNow(),approvedBy:req.account._id,
+      ...term,applicationStatus:'approved',internshipStatus:stages.rules,approvedAt,approvedBy:req.account._id,
+      deadlineAt:internshipDeadline(approvedAt),deadlineNotices:[],
     }});
     ensure(changed.modifiedCount,409,'Application has already been reviewed');
     await notify(row.userId,'Application approved','Review and accept your internship guidelines.',tracking(row._id));
@@ -364,7 +383,9 @@ decisions.post('/submissions/:id/review',async(req,res)=>{
     await evaluations.create({submissionId:work._id,reviewedBy:req.account._id,...input});
     await submissions.updateOne({_id:work._id},{$set:{status:input.decision,feedback:input.feedback,reviewedBy:req.account._id,reviewedAt:dateNow(),performance:input.performance}});
     const outcome={approved:row.certificatePaymentStatus==='paid'?stages.review:stages.payment,rejected:stages.denied,revision:stages.revision}[input.decision];
-    await enrollments.updateOne({_id:row._id},{$set:{internshipStatus:outcome,submissionStatus:input.decision}});
+    const now=dateNow();
+    const resumeWindow=input.decision!=='approved'&&row.deadlineAt&&row.deadlineAt<now?{deadlineAt:now}:{};
+    await enrollments.updateOne({_id:row._id},{$set:{internshipStatus:outcome,submissionStatus:input.decision,...resumeWindow}});
     await notify(row.userId,outcome,input.feedback,tracking(row._id));
     await audit(req.account._id,'submission.'+input.decision,work._id);
   });
