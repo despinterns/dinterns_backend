@@ -28,14 +28,28 @@ function render(email:Mail){
     html:'<!doctype html><html lang="en"><body style="margin:0;background:#f3f6fb;color:#152543;font:16px/1.55 Arial,sans-serif"><table role="presentation" width="100%" cellspacing="0" cellpadding="0"><tr><td align="center" style="padding:28px 12px"><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:600px;background:#fff;border:1px solid #dce5f3;border-radius:14px"><tr><td style="padding:22px 26px;border-bottom:1px solid #e1e9f6"><img src="'+logo+'" width="44" height="44" alt="DInterns logo" style="vertical-align:middle;margin-right:10px"><strong style="font-size:21px;color:#142a54">DInterns</strong></td></tr><tr><td style="padding:26px"><h1 style="font-size:24px;line-height:1.25;margin:0 0 18px">'+html(subject)+'</h1><p style="margin:0 0 12px">'+html(greeting)+'</p>'+content+code+button+'</td></tr><tr><td style="padding:16px 26px;border-top:1px solid #e1e9f6;color:#526380;font-size:13px">DInterns · <a style="color:#1749ae" href="'+html(config.PUBLIC_SITE_URL)+'">dinterns.online</a></td></tr></table></td></tr></table></body></html>',
   };
 }
-export async function sendMail(email:Mail,idempotencyKey:string){
-  const response=await fetch('https://api.resend.com/emails',{
+async function deliverMail(path:string,payload:unknown,idempotencyKey:string){
+  return await fetch('https://api.resend.com/emails'+path,{
     method:'POST',redirect:'error',signal:AbortSignal.timeout(10_000),
     headers:{Authorization:'Bearer '+config.RESEND_API_KEY,'Content-Type':'application/json','Idempotency-Key':idempotencyKey},
-    body:JSON.stringify(render(email)),
+    body:JSON.stringify(payload),
   }).catch(()=>null);
+}
+export async function sendMail(email:Mail,idempotencyKey:string){
+  const response=await deliverMail('',render(email),idempotencyKey);
   if(response)await response.body?.cancel().catch(()=>undefined);
   return {ok:Boolean(response?.ok),status:response?.status};
+}
+export async function sendMailBatch(emails:Mail[],idempotencyKey:string){
+  const response=await deliverMail('/batch',emails.map(render),idempotencyKey);
+  if(!response?.ok){
+    if(response)await response.body?.cancel().catch(()=>undefined);
+    return {ok:false,status:response?.status};
+  }
+  const result=await response.json().catch(()=>null);
+  const ok=Array.isArray(result?.data)&&result.data.length===emails.length&&result.data.every((item:unknown)=>
+    item!==null&&typeof item==='object'&&'id' in item&&typeof item.id==='string'&&Boolean(item.id));
+  return {ok,status:ok?response.status:undefined};
 }
 export async function queueMail(userId:unknown,sender:MailSender,subject:string,mail:MailContent){
   const user=await users.findById(userId).select('email fullName emailVerified').lean();

@@ -12,12 +12,14 @@ import {removeAsset,storeAsset,uploads,validateAsset} from './storage.js';
 import {certificatePdf,servePdf} from './documents.js';
 import {sameDate} from './certificate-edits.js';
 import {queueMail} from './email.js';
+import {adminSendMail} from './admin-send-mail.js';
 
 import {adminCoordinators,rewardPaise} from './coordinators.js';
 
 export const admin=Router();
 admin.use('/coordinators',adminCoordinators);
 admin.use('/promos',adminPromos);
+admin.use('/send-mail',adminSendMail);
 admin.use(decisions,adminCommunication);
 function filters(req:Request, search:string[], statusKey='status', domainKey?:string, dateKey='createdAt'){
   const input=pagination.parse(req.query);

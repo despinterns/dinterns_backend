@@ -13,6 +13,7 @@ Object.assign(process.env,{
   JWT_REFRESH_SECRET:'test-refresh-key-with-at-least-32-characters',FRONTEND_URL:origin,
   CLOUDINARY_CLOUD_NAME:'test-cloud',CLOUDINARY_API_KEY:'test-key',CLOUDINARY_API_SECRET:'test-secret',
   RESEND_API_KEY:'re_test_dinterns_local_fixture',RESEND_INBOUND_API_KEY:'re_test_inbox_fixture',
+  GEMINI_API_KEY:'gemini-test-fixture',GEMINI_MAIL_MODEL:'gemini-3.5-flash-lite',
   RESEND_WEBHOOK_SECRET:'whsec_'+Buffer.from('test-resend-signing-secret').toString('base64'),
   RAZORPAY_KEY_ID:'rzp_test_integration',RAZORPAY_KEY_SECRET:'local-payment-signature-key',RAZORPAY_WEBHOOK_SECRET:secret,
   PAYU_ENV:'test',PAYU_MERCHANT_KEY:'',PAYU_MERCHANT_SALT:'',PAYU_CALLBACK_BASE_URL:'',
@@ -758,6 +759,90 @@ test('promo codes enforce audience, certificate type, expiry and usage cap, and 
   await models.promos.updateOne({code:'HALF029'},{$set:{expiresAt:new Date(0)}});
   await write(primary.agent.post(quote)).send({product:'skill',referenceId:String(examId),code:'HALF029'}).expect(400);
   assert.equal((await models.promos.collection.indexes()).find(index=>index.key.expiresAt===1)?.expireAfterSeconds,0);
+});
+
+test('admin direct mail looks up recipient activities, suggests editable text and sends without storing a copy',async()=>{
+  const target=await featureStudent('direct-mail','9812345743'),unrelated=await featureStudent('direct-mail-other','9812345744');
+  const [completed,ongoing,foreign,exam]=await Promise.all([
+    models.enrollments.create({userId:target.row._id,studentInternshipId:'DI/MAIL/000001',domainName:'Python',internshipStatus:workflow.stages.complete}),
+    models.enrollments.create({userId:target.row._id,studentInternshipId:'DI/MAIL/000002',domainName:'Web Development',internshipStatus:workflow.stages.active}),
+    models.enrollments.create({userId:unrelated.row._id,studentInternshipId:'DI/MAIL/000003',domainName:'Data Science',internshipStatus:workflow.stages.active}),
+    models.examAttempts.create({userId:target.row._id,examId:new mongoose.Types.ObjectId(),examName:'JavaScript',submittedAt:new Date(),passed:true}),
+  ]);
+  const path='/api/admin/send-mail',address=target.row.email;
+  await write(target.agent.post(path+'/recipient')).send({email:address}).expect(403);
+  await write(admin.post(path+'/recipient')).send({email:'missing-email@example.com'}).expect(404);
+  const lookup=await write(admin.post(path+'/recipient')).send({email:' '+address.toUpperCase()+' '}).expect(200);
+  assert.match(lookup.headers['cache-control'],/no-store/);
+  assert.equal(lookup.body.data.name,target.row.fullName);
+  assert.deepEqual(Object.fromEntries(lookup.body.data.internships.map((item:{id:string;completed:boolean})=>[item.id,item.completed])),{
+    [String(completed._id)]:true,[String(ongoing._id)]:false,
+  });
+  assert.equal(lookup.body.data.exams[0].id,String(exam._id));
+
+  const outboxCount=await models.emailOutbox.countDocuments();
+  const supportCount=await models.supportMailMessages.countDocuments();
+  const previousFetch=globalThis.fetch;
+  const sentKeys:string[]=[];
+  const batches:Array<{key:string;emails:Array<{from:string;to:string[];text:string}>}>=[];
+  globalThis.fetch=async(url,options)=>{
+    if(String(url)==='https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent'){
+      const body=JSON.parse(String(options?.body));
+      assert.equal(new Headers(options?.headers).get('x-goog-api-key'),'gemini-test-fixture');
+      assert.equal(body.generationConfig.responseMimeType,'application/json');
+      const prompt=body.contents[0].parts[0].text;
+      const draftContext=JSON.parse(prompt);
+      assert.equal(draftContext.activity?.title??null,draftContext.group?null:'Python');
+      assert.ok(!prompt.includes(address));
+      assert.ok(!prompt.includes(unrelated.row.email));
+      assert.ok(!prompt.includes(target.row.fullName));
+      if(prompt.includes('Check quota'))return Response.json({}, {status:429});
+      return Response.json({candidates:[{finishReason:'STOP',content:{parts:[
+        {thought:true,text:'Internal draft reasoning'},
+        {text:JSON.stringify({subject:'Internship follow-up',message:'Thank you for completing the internship.'})},
+      ]}}]});
+    }
+    if(String(url)==='https://api.resend.com/emails/batch'){
+      const emails=JSON.parse(String(options?.body));
+      batches.push({key:new Headers(options?.headers).get('Idempotency-Key')??'',emails});
+      return Response.json({data:emails.map((_:unknown,index:number)=>({id:'batch-'+index}))});
+    }
+    if(String(url)==='https://api.resend.com/emails')sentKeys.push(new Headers(options?.headers).get('Idempotency-Key')??'');
+    return previousFetch(url,options);
+  };
+  try{
+    const activity={type:'internship',id:String(completed._id)};
+    const draft=(await write(admin.post(path+'/draft')).send({email:address,activity,purpose:'Thank '+target.row.fullName+' for completing the course. Their email is '+address+'.'}).expect(200)).body.data;
+    assert.equal(draft.subject,'Internship follow-up');
+    await write(admin.post(path+'/draft')).send({email:address,activity,purpose:'Check quota'}).expect(429);
+    assert.equal(sentKeys.length,0);
+    const email={email:address,activity,subject:draft.subject,message:'Thanks for completing <Python>.',requestId:'f73b17bc-2797-4af2-a8ea-46509fb8cb93'};
+    await write(admin.post(path)).send({...email,activity:{type:'internship',id:String(foreign._id)}}).expect(404);
+    await write(admin.post(path)).send(email).expect(200).expect(({body})=>assert.equal(body.data.sent,true));
+    await write(admin.post(path)).send(email).expect(200);
+    assert.equal(sentKeys.length,2);
+    assert.equal(sentKeys[0],sentKeys[1]);
+    const mail=delivered.at(-1)!;
+    assert.equal(mail.from,'DInterns <info@dinterns.online>');
+    assert.deepEqual(mail.to,[address]);
+    assert.ok(mail.text.includes('Hi '+target.row.fullName));
+    assert.ok(mail.html.includes('&lt;Python&gt;'));
+    const recipients=[{email:address,activity},{email:unrelated.row.email,activity:{type:'internship',id:String(foreign._id)}}];
+    const {subject,message,requestId}=email;
+    const batch={recipients,subject,message,requestId};
+    await write(admin.post(path+'/batch')).send({...batch,recipients:[recipients[0],{email:address.toUpperCase()}]}).expect(400);
+    await write(admin.post(path+'/batch')).send({...batch,recipients:[recipients[0],{email:unrelated.row.email,activity}]}).expect(404);
+    assert.equal(batches.length,0);
+    await write(admin.post(path+'/draft')).send({recipients,purpose:'Send a reminder to '+address+' and '+unrelated.row.email}).expect(200);
+    assert.equal(batches.length,0);
+    await write(admin.post(path+'/batch')).send(batch).expect(200).expect(({body})=>assert.equal(body.data.count,2));
+    await write(admin.post(path+'/batch')).send(batch).expect(200);
+    assert.deepEqual(batches[0].emails.map(item=>item.to),[[address],[unrelated.row.email]]);
+    assert.ok(batches[0].emails.every(item=>item.from==='DInterns <info@dinterns.online>'));
+    assert.equal(batches[0].key,batches[1].key);
+    assert.equal(await models.emailOutbox.countDocuments(),outboxCount);
+    assert.equal(await models.supportMailMessages.countDocuments(),supportCount);
+  }finally{globalThis.fetch=previousFetch;}
 });
 
 test('confirmed account deletion removes owned records and releases promo slots while preserving other users',async()=>{

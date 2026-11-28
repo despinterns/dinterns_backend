@@ -15,6 +15,8 @@ const schema = z.object({
   CLOUDINARY_API_KEY: z.string().default(''),
   CLOUDINARY_API_SECRET: z.string().default(''),
   RESEND_API_KEY: z.string().default(''),
+  GEMINI_API_KEY: z.string().trim().default(''),
+  GEMINI_MAIL_MODEL: z.string().trim().regex(/^[a-z0-9][a-z0-9.-]*$/).default('gemini-3.5-flash-lite'),
   RESEND_INBOUND_API_KEY: z.string().default(''),
   RESEND_WEBHOOK_SECRET: z.string().regex(/^whsec_[A-Za-z0-9+/_-]+={0,2}$/).or(z.literal('')).default(''),
   RAZORPAY_KEY_ID: z.string().default(''),
