@@ -52,17 +52,22 @@ admin.get('/applications',async(req,res)=>{
   const {filter,sort,page,limit}=filters(req,['applicationDetails.fullName','applicationDetails.email','applicationDetails.mobileNumber','studentInternshipId','domainName','applicationDetails.college'],'applicationStatus','domainId','applicationDate');
   const progress=z.string().refine(value=>Object.hasOwn(progressStages,value),'Invalid internship progress').optional().parse(req.query.progress) as ProgressStage|undefined;
   if(filter.domainId)filter.domainId=new enrollments.base.Types.ObjectId(String(filter.domainId));
-  const [result]=await enrollments.aggregate<{items:Record<string,any>[];counts:{_id:ProgressStage;count:number}[]}>([
+  const [result]=await enrollments.aggregate<{items:Record<string,any>[];counts:{_id:ProgressStage;count:number;students:number}[]}>([
     {$match:filter},{$set:{progress:internshipProgress()}},{$facet:{
       items:[...(progress?[{$match:{progress}}]:[]),{$sort:{createdAt:sort,_id:sort}},{$skip:(page-1)*limit},{$limit:limit}],
-      counts:[{$group:{_id:'$progress',count:{$sum:1}}}],
+      counts:[
+        {$group:{_id:{progress:'$progress',user:{$ifNull:['$userId','$_id']}},count:{$sum:1}}},
+        {$group:{_id:'$_id.progress',count:{$sum:'$count'},students:{$sum:1}}},
+      ],
     }},
   ]);
   const counts=result.counts;
   const total=progress?(counts.find(row=>row._id===progress)?.count??0):counts.reduce((sum,row)=>sum+row.count,0);
-  send(res,{items:result.items.map(row=>({...row,progressLabel:progressStages[row.progress as ProgressStage]})),total,page,limit,progressOptions:Object.entries(progressStages).map(([key,label])=>({
-    key,label,count:counts.find(row=>row._id===key)?.count??0,
-  }))});
+  const progressOptions=Object.entries(progressStages).map(([key,label])=>{
+    const stage=counts.find(row=>row._id===key);
+    return {key,label,count:stage?.count??0,students:stage?.students??0};
+  });
+  send(res,{items:result.items.map(row=>({...row,progressLabel:progressStages[row.progress as ProgressStage]})),total,page,limit,progressOptions});
 });
 admin.get('/applications/:id',async(req,res)=>{
   const [row]=await enrollments.aggregate([{$match:{_id:new enrollments.base.Types.ObjectId(key(req))}},{$set:{progress:internshipProgress()}}]);

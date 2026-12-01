@@ -857,10 +857,11 @@ async function featureStudent(name:string,number:string){
 test('admin overview returns the latest ten permitted records and applications report workflow progress',async()=>{
   const active=workflow.stages.active;
   const domainId=new mongoose.Types.ObjectId(),now=Date.now(),openedAt=new Date(now-60_000);
+  const repeatedStudentId=new mongoose.Types.ObjectId();
   const base={domainId,applicationStatus:'approved',internshipStatus:active,applicationDate:openedAt,
     offerLetterAccessedAt:openedAt,taskDocumentAccessedAt:openedAt,deadlineAt:new Date(now+600_000)};
   const rows=await models.enrollments.create([
-    ...Array.from({length:12},(_,index)=>({...base,studentInternshipId:'DI/PROGRESS/'+index,
+    ...Array.from({length:12},(_,index)=>({...base,userId:index<2?repeatedStudentId:new mongoose.Types.ObjectId(),studentInternshipId:'DI/PROGRESS/'+index,
       applicationDetails:{fullName:'Overview Fixture '+index},approvedAt:new Date(now+index*1000)})),
     {...base,studentInternshipId:'DI/PROGRESS/pay',applicationDetails:{fullName:'Overview Fixture Payment'},
       submissionDraft:{taskLinks:['https://example.com/project']}},
@@ -885,6 +886,7 @@ test('admin overview returns the latest ten permitted records and applications r
     assert.equal(result.total,15);
     const counts=Object.fromEntries(result.progressOptions.map(({key,count}:{key:string;count:number})=>[key,count]));
     assert.equal(counts['tasks-due'],12);
+    assert.equal(result.progressOptions.find((stage:{key:string})=>stage.key==='tasks-due').students,11);
     assert.equal(counts['payment-pending'],1);
     assert.equal(counts.expired,1);
     assert.equal(counts['submission-review'],1);
