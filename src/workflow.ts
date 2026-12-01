@@ -3,7 +3,7 @@ import {Router,type Request} from 'express';
 import {z} from 'zod';
 import {config,rulesVersion} from './config.js';
 import {domains,enrollments,domainVersions,notifications,offerLetters,submissions,evaluations,reviews,certificates,certificateVersions,payments,retiredInternshipIds,transaction,users,certificatePerformance} from './models.js';
-import {audit,candidateName,duplicate,email,enrollmentCode,ensure,key,notify,oid,send,signatory,string} from './http.js';
+import {audit,candidateName,duplicate,email,enrollmentCode,ensure,key,noStore,notify,oid,send,signatory,string} from './http.js';
 import {accountView} from './auth.js';
 import {certificatePdf,offerPdf,recommendationPdf,servePdf} from './documents.js';
 import {changeCertificateName,reviseCertificate,shiftCalendarMonth} from './certificate-edits.js';
@@ -73,11 +73,34 @@ const application=z.object({
   domainId:oid,fullName:candidateName,email,gender:z.enum(['Woman','Man','Non-binary','Other','Prefer not to say']),
   college:string(2,150),course:string(2,100),courseYear:string(1,40),
 }).strict();
+const internshipLimit=2;
+const internshipLimitMessage='You can have up to two internships at a time. Complete one to make room for another.';
+const occupiedStages=[
+  stages.pending,stages.rules,stages.active,stages.reviewing,stages.revision,stages.denied,stages.expired,
+];
+function countInternshipSlots(userId:unknown,excludeId?:unknown){
+  return enrollments.countDocuments({
+    userId,internshipStatus:{$in:occupiedStages},submissionStatus:{$ne:'approved'},
+    ...(excludeId?{_id:{$ne:excludeId}}:{}),
+  });
+}
+async function requireInternshipSlot(userId:unknown,excludeId?:unknown){
+  // Write to the same account in both transactions so concurrent requests cannot claim the same slot.
+  const result=await users.updateOne({_id:userId,accountStatus:'active'},{$inc:{internshipApplicationRevision:1}},{timestamps:false});
+  ensure(result.matchedCount,403,'Account unavailable');
+  ensure(await countInternshipSlots(userId,excludeId)<internshipLimit,409,internshipLimitMessage);
+}
+student.get('/applications/availability',async(req,res)=>{
+  const used=await countInternshipSlots(req.account._id);
+  noStore(res);
+  send(res,{used,limit:internshipLimit,message:used>=internshipLimit?internshipLimitMessage:null});
+});
 student.post('/applications',async(req,res)=>{
   const input=application.parse(req.body);
   for(let attempt=0;attempt<8;attempt++){
     try{
       const row=await transaction(async()=>{
+        await requireInternshipSlot(req.account._id);
         const domain=await domains.findOne({_id:input.domainId,...openFilter});
         ensure(domain,409,'This domain is closed to applications');
         const {domainId,...details}=input;
@@ -125,6 +148,7 @@ student.post('/enrollments/:id/reapply',async(req,res)=>{
   const row=await enrollment(req);
   ensure(row.internshipStatus===stages.expired&&row.resumeStage,409,'This internship cannot be reapplied to');
   await transaction(async()=>{
+    await requireInternshipSlot(req.account._id,row._id);
     const now=dateNow();
     const updated=await enrollments.findOneAndUpdate({_id:row._id,userId:req.account._id,
       internshipStatus:stages.expired,reapplyUntil:{$gt:now},resumeStage:row.resumeStage,

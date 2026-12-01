@@ -20,6 +20,7 @@ export const users = collection('users', {
   employeePages:{type:[String],default:undefined},employeeUpiId:String,
   emailVerified: {type:Boolean,default:false}, mobileVerified: {type:Boolean,default:false},
   accountStatus: {type:String,default:'active',enum:['active','suspended']}, sessionVersion: {type:Number,default:0},
+  internshipApplicationRevision:Number,
 });
 export const sessions = collection('sessions', {
   userId: {type:Id,index:true}, version:Number, expiresAt:{type:Date,expires:0},

@@ -97,6 +97,49 @@ after(async()=>{
   await mongo?.stop();
   globalThis.fetch=realFetch;
 });
+test('internship applications enforce two slots across concurrent requests and release a slot on task approval',async()=>{
+  const applicant=supertest.agent(createApp());
+  const user=await models.users.create({
+    fullName:'Internship Applicant',email:'internship-limit@example.com',mobileNumber:'+919812345712',
+    passwordHash:await bcrypt.hash(initialPassword,4),
+  });
+  await write(applicant.post('/api/auth/login')).send({identifier:user.email,password:initialPassword}).expect(200);
+  const domainRows=await models.domains.create(['A','B','C','D'].map(suffix=>({
+    domainCode:'LIMIT'+suffix,domainName:'Slot Test '+suffix,status:'active',version:1,
+  })));
+  try{
+    const apply=(index:number)=>write(applicant.post('/api/student/applications')).send({
+      domainId:String(domainRows[index]._id),fullName:user.fullName,email:user.email,
+      gender:'Prefer not to say',college:'Sample College',course:'Computer Science',courseYear:'2',
+    });
+    const availability=async()=>(await applicant.get('/api/student/applications/availability').expect(200)).body.data;
+    assert.deepEqual(await availability(),{used:0,limit:2,message:null});
+    const results=await Promise.all([apply(0),apply(1),apply(2)]);
+    assert.deepEqual(results.map(result=>result.status).sort(),[201,201,409]);
+    const first=results.find(result=>result.status===201)!.body.data;
+    const next=results.findLast(result=>result.status===201)!.body.data;
+    const limitMessage=(await availability()).message;
+    assert.match(limitMessage,/up to two internships/);
+    assert.equal(results.find(result=>result.status===409)!.body.error.message,limitMessage);
+    await models.enrollments.updateOne({_id:first._id},{$set:{applicationStatus:'approved',internshipStatus:workflow.stages.reviewing,submissionStatus:'pending'}});
+    await apply(3).expect(409);
+    await models.enrollments.updateOne({_id:first._id},{$set:{internshipStatus:workflow.stages.review,submissionStatus:'approved'}});
+    assert.deepEqual(await availability(),{used:1,limit:2,message:null});
+    await models.enrollments.updateOne({_id:next._id},{$set:{
+      applicationStatus:'approved',internshipStatus:workflow.stages.expired,
+      resumeStage:workflow.stages.active,reapplyUntil:new Date(Date.now()+86_400_000),
+    }});
+    await apply(3).expect(201);
+    await write(applicant.post('/api/student/enrollments/'+next._id+'/reapply')).send({}).expect(200);
+    assert.equal((await availability()).used,2);
+  }finally{
+    await models.enrollments.deleteMany({userId:user._id});
+    await models.domains.deleteMany({_id:{$in:domainRows.map(domain=>domain._id)}});
+    await models.notifications.deleteMany({userId:user._id});
+    await models.sessions.deleteMany({userId:user._id});
+    await models.users.deleteOne({_id:user._id});
+  }
+});
 test('login limits failures per account and shares the limit across its email and mobile aliases',async()=>{
   const passwordHash=await bcrypt.hash(initialPassword,4);
   const target=await models.users.create({fullName:'Login Target',email:'login-target@example.com',mobileNumber:'+919812345710',passwordHash});
