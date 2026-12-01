@@ -20,7 +20,7 @@ export const users = collection('users', {
   employeePages:{type:[String],default:undefined},employeeUpiId:String,
   emailVerified: {type:Boolean,default:false}, mobileVerified: {type:Boolean,default:false},
   accountStatus: {type:String,default:'active',enum:['active','suspended']}, sessionVersion: {type:Number,default:0},
-  internshipApplicationRevision:Number,
+  internshipApplicationRevision:Number,officialTelegramClickedAt:Date,
 });
 export const sessions = collection('sessions', {
   userId: {type:Id,index:true}, version:Number, expiresAt:{type:Date,expires:0},
@@ -174,7 +174,7 @@ export const settings = collection('platform_settings',{key:{type:String,unique:
 export const coordinatorApplications=collection('coordinator_applications',{
   userId:{type:Id,unique:true},fullName:String,email:String,mobileNumber:String,college:String,collegeKey:String,city:String,
   branch:String,year:String,motivation:String,status:{type:String,index:true},feedback:String,reviewedBy:Id,reviewedAt:Date,
-  inviteCode:{type:String,unique:true,sparse:true},revision:Number,upiId:String,policyAcceptedAt:Date,
+  inviteCode:{type:String,unique:true,sparse:true},revision:Number,upiId:String,policyAcceptedAt:Date,telegramClickedAt:Date,
 });
 coordinatorApplications.schema.index({collegeKey:1},{unique:true,partialFilterExpression:{status:'approved'}});
 

@@ -12,7 +12,7 @@ import {attributeReferral,inviteCode} from './coordinators.js';
 import {checkEmailOtp,consumeEmailOtp,issueEmailOtp} from './email-otp.js';
 import {mailConfigured} from './email.js';
 
-export type Account = {_id: string; role:'student'|'coordinator'|'admin'|'employee'; employeePages?:string[]; fullName:string; email:string; mobileNumber:string; emailVerified:boolean; mobileVerified:boolean; sessionVersion:number; createdAt:Date};
+export type Account = {_id: string; role:'student'|'coordinator'|'admin'|'employee'; employeePages?:string[]; fullName:string; email:string; mobileNumber:string; emailVerified:boolean; mobileVerified:boolean; sessionVersion:number; createdAt:Date; officialTelegramClickedAt?:Date};
 declare global {namespace Express {interface Request {account:Account; sessionId:string;}}}
 const costs = config.NODE_ENV==='test'?4:12;
 const fakeHash = bcrypt.hashSync('internal-timing-placeholder',costs);

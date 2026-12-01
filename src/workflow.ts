@@ -4,7 +4,7 @@ import {z} from 'zod';
 import {config,rulesVersion} from './config.js';
 import {domains,enrollments,domainVersions,notifications,offerLetters,submissions,evaluations,reviews,certificates,certificateVersions,payments,retiredInternshipIds,transaction,users,certificatePerformance} from './models.js';
 import {audit,candidateName,duplicate,email,enrollmentCode,ensure,key,noStore,notify,oid,send,signatory,string} from './http.js';
-import {accountView} from './auth.js';
+import {accountView,type Account} from './auth.js';
 import {certificatePdf,offerPdf,recommendationPdf,servePdf} from './documents.js';
 import {changeCertificateName,reviseCertificate,shiftCalendarMonth} from './certificate-edits.js';
 import {fetchTask} from './storage.js';
@@ -34,6 +34,7 @@ export async function enrollment(req:Request){
   return current;
 }
 const dateNow=()=>new Date();
+const offerLetterUnlocked=(account:Account,row:Record<string,any>)=>Boolean(account.officialTelegramClickedAt||row.offerLetterAccessedAt);
 export async function studentStats(userId:string){
   const counts=await enrollments.aggregate([
     {$match:{userId: new (enrollments.base.Types.ObjectId)(String(userId))}},
@@ -131,7 +132,7 @@ student.get('/enrollments',async(req,res)=>{
   const page=z.coerce.number().int().min(1).max(10000).default(1).parse(req.query.page);
   const filter={userId:req.account._id};
   const [items,total]=await Promise.all([enrollments.find(filter).sort({createdAt:-1}).skip((page-1)*20).limit(20).lean(),enrollments.countDocuments(filter)]);
-  send(res,{items,total,page,limit:20});
+  send(res,{items:items.map(row=>({...row,offerLetterUnlocked:offerLetterUnlocked(req.account,row)})),total,page,limit:20});
 });
 student.get('/enrollments/:id',async(req,res)=>{
   const row=await enrollment(req);
@@ -141,7 +142,14 @@ student.get('/enrollments/:id',async(req,res)=>{
     payments.findOne({enrollmentId:row._id}).select('status amountInPaise').lean(),
     hasSiteReview(row.userId),
   ]);
-  send(res,{...row,history,certificate,payment,siteReviewSubmitted,serverTime:dateNow()});
+  send(res,{...row,history,certificate,payment,siteReviewSubmitted,
+    offerLetterUnlocked:offerLetterUnlocked(req.account,row),serverTime:dateNow()});
+});
+student.post('/telegram-click',async(req,res)=>{
+  z.object({}).strict().parse(req.body??{});
+  await users.updateOne({_id:req.account._id,officialTelegramClickedAt:{$exists:false}},
+    {$set:{officialTelegramClickedAt:dateNow()}},{timestamps:false});
+  send(res,{recorded:true});
 });
 student.post('/enrollments/:id/reapply',async(req,res)=>{
   z.object({}).strict().parse(req.body??{});
@@ -165,9 +173,10 @@ student.post('/enrollments/:id/accept-rules',async(req,res)=>{
   await transaction(async()=>{
     const changed=await enrollments.findOneAndUpdate({_id:row._id,internshipStatus:stages.rules,...openDeadline()},{$set:{rulesAcceptedAt:dateNow(),rulesVersion,internshipStatus:stages.active}});
     ensure(changed,409,'Rules are unavailable or already accepted');
-    await notify(row.userId,'Offer letter available','Download your personalized offer letter.',tracking(row._id));
+    const instructions=req.account.officialTelegramClickedAt?'Download your personalized offer letter.':'Open your internship tracker and click Join Telegram to unlock your personalized offer letter.';
+    await notify(row.userId,'Offer letter ready',instructions,tracking(row._id));
     await queueMail(row.userId,'internships','Your DInterns offer letter is ready',{
-      lines:['Your personalized offer letter for '+row.domainName+' is ready to download.','Student Internship ID: '+row.studentInternshipId],href:tracking(row._id),action:'Download Offer Letter',
+      lines:[instructions,'Student Internship ID: '+row.studentInternshipId],href:tracking(row._id),action:'Open Internship Tracker',
     });
   });
   send(res,{accepted:true});
@@ -177,6 +186,7 @@ student.get('/enrollments/:id/offer-letter',async(req,res)=>{
   requireDocumentHeader(req);
   const row=await enrollment(req);
   ensure(row.rulesAcceptedAt&&row.startDate&&row.endDate,409,'Accept the internship rules first');
+  ensure(offerLetterUnlocked(req.account,row),409,'Click Join Telegram in your internship tracker to unlock your offer letter');
   const data=await transaction(async()=>{
     const current=await enrollments.findById(row._id);
     ensure(current,404,'Internship enrollment not found');

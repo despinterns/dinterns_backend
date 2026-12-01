@@ -10,6 +10,8 @@ import {commissionAmounts,readCommissionSettings,type CommissionProduct} from '.
 export const inviteCode=z.string().regex(/^[a-f\d]{32}$/,'This coordinator invitation link is invalid');
 export const rewardPaise=z.number().int().min(0).max(100_000_000);
 const upiId=z.string().trim().max(100).toLowerCase().regex(/^[a-z0-9][a-z0-9._-]{1,79}@[a-z][a-z0-9]{1,39}$/,'Enter a valid UPI ID, such as name@bank');
+const coordinatorTelegramUrl='https://t.me/+CmOpl9E6wpFmYmI1';
+const telegramRequired='The coordinator must open their Telegram channel link to unlock payouts';
 const testMode=()=>payuConfigured ? config.PAYU_ENV==='test' : !config.RAZORPAY_KEY_ID.startsWith('rzp_live_');
 export const paymentTestMode=testMode;
 const indiaOffset=330*60_000;
@@ -90,10 +92,19 @@ async function summary(id:any,month:string,isTest:boolean):Promise<FinancialRow>
     payablePaise:Math.max(0,(reward?.net??0)-(paid?.total??0)),qualified:reward?.qualified??0};
 }
 export const coordinatorDashboard=Router();
+coordinatorDashboard.post('/telegram-click',async(req,res)=>{
+  z.object({}).strict().parse(req.body??{});
+  const result=await coordinatorApplications.updateOne({userId:req.account._id,status:'approved'},
+    [{$set:{telegramClickedAt:{$ifNull:['$telegramClickedAt',new Date()]}}}],{timestamps:false});
+  ensure(result.matchedCount,404,'Coordinator profile is unavailable');
+  send(res,{recorded:true});
+});
 coordinatorDashboard.patch('/upi',async(req,res)=>{
   const input=z.object({upiId}).strict().parse(req.body);
-  const profile=await coordinatorApplications.findOneAndUpdate({userId:req.account._id,status:'approved'},{$set:input});
-  ensure(profile,404,'Coordinator profile is unavailable');
+  const profile=await coordinatorApplications.findOneAndUpdate({
+    userId:req.account._id,status:'approved',telegramClickedAt:{$type:'date'},
+  },{$set:input});
+  ensure(profile,409,'Click Join Coordinator Telegram to unlock UPI setup');
   send(res,input);
 });
 coordinatorDashboard.get('/',async(req,res)=>{
@@ -110,7 +121,8 @@ coordinatorDashboard.get('/',async(req,res)=>{
   ]);
   const currentMonth=indianMonth();
   const balance=month===currentMonth?financials.payablePaise:(await summary(coordinatorId,currentMonth,isTest)).payablePaise;
-  send(res,{college:profile.college,inviteCode:profile.inviteCode,upiId:profile.upiId,signups,rewards,financials,balancePaise:balance,history,commission,testMode:isTest,currentMonth});
+  send(res,{college:profile.college,inviteCode:profile.inviteCode,upiId:profile.upiId,signups,rewards,financials,balancePaise:balance,history,commission,testMode:isTest,currentMonth,
+    telegramUrl:coordinatorTelegramUrl,payoutUnlocked:Boolean(profile.telegramClickedAt)});
 });
 export const adminCoordinators=Router();
 adminCoordinators.get('/',async(req,res)=>{
@@ -183,8 +195,9 @@ adminCoordinators.post('/:id/review',async(req,res)=>{
   send(res,{status:input.decision});
 });
 adminCoordinators.get('/:id/payout-qr',async(req,res)=>{
-  const row=await coordinatorApplications.findOne({_id:key(req),status:{$in:['approved','removed']}}).select('userId fullName upiId').lean();
+  const row=await coordinatorApplications.findOne({_id:key(req),status:{$in:['approved','removed']}}).select('userId fullName upiId status telegramClickedAt').lean();
   ensure(row?.upiId,409,'The approved coordinator must save a UPI ID first');
+  ensure(row.status==='removed'||row.telegramClickedAt,409,telegramRequired);
   const isTest=testMode();
   const {payablePaise:amountPaise}=await summary(row.userId,indianMonth(),isTest);
   ensure(amountPaise>0,409,'The coordinator has no balance to pay');
@@ -210,6 +223,7 @@ adminCoordinators.post('/:id/payout',async(req,res)=>{
     await transaction(async()=>{
       const row=await coordinatorApplications.findOneAndUpdate({_id:key(req),status:{$in:['approved','removed']}},{$inc:{revision:1}},{timestamps:false});
       ensure(row,404,'Approved coordinator not found');
+      ensure(row.status==='removed'||row.telegramClickedAt,409,telegramRequired);
       ensure(row.upiId&&row.upiId===input.upiId,409,'The coordinator must save a UPI ID. Refresh to confirm the current UPI ID.');
       const financials=await summary(row.userId,month,isTest);
       ensure(input.amountPaise<=financials.payablePaise,409,'The balance is below this transfer amount. Refresh the payout report.');
