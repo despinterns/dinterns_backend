@@ -12,7 +12,7 @@ import {attributeReferral,inviteCode} from './coordinators.js';
 import {checkEmailOtp,consumeEmailOtp,issueEmailOtp} from './email-otp.js';
 import {mailConfigured} from './email.js';
 
-export type Account = {_id: string; role:'student'|'coordinator'|'admin'; fullName:string; email:string; mobileNumber:string; emailVerified:boolean; mobileVerified:boolean; sessionVersion:number; createdAt:Date};
+export type Account = {_id: string; role:'student'|'coordinator'|'admin'|'employee'; employeePages?:string[]; fullName:string; email:string; mobileNumber:string; emailVerified:boolean; mobileVerified:boolean; sessionVersion:number; createdAt:Date};
 declare global {namespace Express {interface Request {account:Account; sessionId:string;}}}
 const costs = config.NODE_ENV==='test'?4:12;
 const fakeHash = bcrypt.hashSync('internal-timing-placeholder',costs);
@@ -53,8 +53,8 @@ export function role(...accepted:Account['role'][]){
   };
 }
 export function accountView(account:Account){
-  const {_id,role,fullName,email,mobileNumber,emailVerified,mobileVerified,createdAt}=account;
-  return {_id,role,fullName,email,mobileNumber,emailVerified,mobileVerified,createdAt};
+  const {_id,role,fullName,email,mobileNumber,emailVerified,mobileVerified,createdAt,employeePages}=account;
+  return {_id,role,fullName,email,mobileNumber,emailVerified,mobileVerified,createdAt,...(role==='employee'?{employeePages}: {})};
 }
 const challengePrefix = config.NODE_ENV==='test'?'00':'0000';
 export const authentication = Router();

@@ -2,14 +2,14 @@ import {randomBytes,randomUUID} from 'node:crypto';
 import {Router,type Request,type Response} from 'express';
 import {z} from 'zod';
 import {config,paymentsConfigured,payuConfigured,razorpayConfigured} from './config.js';
-import {payments,paymentEvents,certificateDatePayments,enrollments,certificates,certificateVersions,examAttempts,examCertificates,examPayments,transaction} from './models.js';
+import {payments,paymentEvents,certificateDatePayments,enrollments,certificates,certificateVersions,examAttempts,examCertificates,examPayments,notifications,supersededPayuPayments,transaction,users} from './models.js';
 import {audit,date,duplicate,ensure,equal,hmac,HttpError,key,noStore,notify,oid,send} from './http.js';
 import {internshipPaymentStage,publishPaidSubmission,stages,tracking} from './workflow.js';
 import {openDeadline} from './internship-lifecycle.js';
 import {hasSiteReview} from './review-workflow.js';
 import {creditReferral,paymentTestMode,reverseReferral} from './coordinators.js';
 import {certificateDateFeePaise,editableCertificate,reviseCertificate,sameDate,validateCertificateDates} from './certificate-edits.js';
-import {certificateOrder,certificateProduct,promoCodeInput,promoQuote} from './promos.js';
+import {certificateOrder,certificateProduct,promoCodeInput,promoQuote,type PromoReplacement} from './promos.js';
 import {paymentAmount,queueMail} from './email.js';
 import {authenticatePayuCallback,payuCheckout,payuRefundWebhook,payuTransactionId,requirePayu,verifiedPayuRefunds,verifyPayuPayment} from './payu.js';
 
@@ -34,7 +34,31 @@ async function gateway<T>(path:string,data?:object):Promise<T>{
 }
 function compatible(row:LocalPayment,gatewayPayment:GatewayPayment){
   const matchingOrder=gatewayPayment.order_id===row.gatewayOrderId||row.payuOrderIds?.includes(gatewayPayment.order_id);
-  ensure(matchingOrder&&gatewayPayment.amount===row.amountInPaise&&gatewayPayment.currency===row.currency,409,'Payment details do not match the order');
+  const amount=supersededAmount(row,gatewayPayment.order_id)??row.amountInPaise;
+  ensure(matchingOrder&&gatewayPayment.amount===amount&&gatewayPayment.currency===row.currency,409,'Payment details do not match the order');
+}
+function supersededAmount(row:LocalPayment,orderId:string):number|undefined{
+  return row.supersededPayuOrders?.ids.includes(orderId)?row.supersededPayuOrders.amountInPaise:undefined;
+}
+
+async function recordSupersededPayment(row:LocalPayment,payment:GatewayPayment){
+  if(supersededAmount(row,payment.order_id)===undefined)return false;
+  // An older checkout can still report a late capture. Record it for reconciliation without issuing twice.
+  if(payment.status==='captured'){
+    const saved=await supersededPayuPayments.updateOne({_id:payment.order_id},{$setOnInsert:{
+      paymentId:row._id,gatewayPaymentId:payment.id,amountInPaise:payment.amount,testMode:row.testMode,
+    }},{upsert:true});
+    if(saved.upsertedCount){
+      await audit(row.userId,'payment.superseded_capture',row._id,{orderId:payment.order_id,gatewayPaymentId:payment.id,amountInPaise:payment.amount});
+      const admins=await users.find({role:'admin',accountStatus:'active'}).select('_id');
+      if(admins.length)await notifications.insertMany(admins.map(admin=>({
+        userId:admin._id,title:'Earlier PayU checkout needs review',
+        body:paymentAmount(payment.amount)+' was captured on '+payment.order_id+' after a promo checkout replaced it.',
+        href:'/admin/payments?record='+row._id,
+      })));
+    }
+  }
+  return true;
 }
 function isPayuOrder(id:unknown){
   return payuTransactionId.safeParse(id).success;
@@ -51,6 +75,7 @@ async function settle(row:LocalPayment,result:GatewayPayment,eventId:string,acto
       const current=await payments.findById(row._id);
       ensure(current,404,'Payment record not found');
       compatible(current,result);
+      if(await recordSupersededPayment(current,result))return;
       if(await paymentEvents.exists({eventId}))return;
       await paymentEvents.create({eventId,paymentId:row._id,type:result.status});
       if(current.status==='refunded'||!appliesToCurrentOrder(current,result))return;
@@ -117,11 +142,23 @@ async function reconcilePayu(row:LocalPayment,transactionId:string,actorId?:stri
   if(payment)await paymentSettlement(row)(row,payment,`payu:${transactionId}:${payment.status}`,actorId);
   return payment?.status;
 }
+async function checkedPromoReplacement(row:LocalPayment|null,code?:string):Promise<PromoReplacement|undefined>{
+  if(!code||!row||row.promoId||!isPayuOrder(row.gatewayOrderId)||row.gatewayPaymentId||
+    !['created','failed','pending'].includes(row.status)||row.testMode!==paymentTestMode())return;
+  const orderIds=[...new Set<string>([row.gatewayOrderId,...(row.payuOrderIds??[])])];
+  for(const orderId of orderIds){
+    const status=await reconcilePayu(row,orderId);
+    const wasPending=row.status==='pending'&&orderId===row.gatewayOrderId;
+    ensure(status==='failed'||(!status&&!wasPending),409,'The previous PayU payment is processing or already paid. Check its status before applying a promo code.');
+  }
+  return {orderId:row.gatewayOrderId,orderIds,amountInPaise:row.amountInPaise,paymentId:String(row._id)};
+}
 export async function checkoutStillAuthorized(row:LocalPayment){
   if(!isPayuOrder(row.gatewayOrderId))return await reconcile(row)==='authorized';
   let authorized=false;
   for(const orderId of new Set<string>([row.gatewayOrderId,...(row.payuOrderIds??[])])){
     const status=await reconcilePayu(row,orderId);
+    if(supersededAmount(row,orderId)!==undefined)continue;
     if(status==='captured')return false;
     if(status==='authorized')authorized=true;
   }
@@ -194,13 +231,17 @@ paymentRoutes.post('/promo/quote',async(req,res)=>{
   if(product==='internship'){
     const eligible=await enrollments.exists({_id:referenceId,userId,...internshipPaymentStage,...checkoutDeadline()});
     ensure(eligible,409,'This internship is not ready for payment');
-    const order=await payments.findOne({userId,enrollmentId:referenceId}).lean();
-    return send(res,await promoQuote(code,product,userId,order));
+    const filter={userId,enrollmentId:referenceId};
+    const order=await payments.findOne(filter).lean();
+    const replacement=await checkedPromoReplacement(order,code);
+    return send(res,await promoQuote(code,product,userId,replacement?await payments.findOne(filter).lean():order,replacement));
   }
   const eligible=await examAttempts.exists({examId:referenceId,userId,passed:true,active:false});
   ensure(eligible,409,'Pass this exam to unlock a certificate');
-  const order=await examPayments.findOne({userId,examId:referenceId,testMode:paymentTestMode(),active:true}).lean();
-  return send(res,await promoQuote(code,product,userId,order));
+  const filter={userId,examId:referenceId,testMode:paymentTestMode(),active:true};
+  const order=await examPayments.findOne(filter).lean();
+  const replacement=await checkedPromoReplacement(order,code);
+  return send(res,await promoQuote(code,product,userId,replacement?await examPayments.findOne(filter).lean():order,replacement));
 });
 paymentRoutes.post('/create-order',async(req,res)=>{
   const {enrollmentId,promoCode}=z.object({enrollmentId:oid,promoCode:promoCodeInput.optional()}).strict().parse(req.body);
@@ -209,10 +250,12 @@ paymentRoutes.post('/create-order',async(req,res)=>{
   const checkoutFilter=()=>({...eligibility,...checkoutDeadline()});
   const enrollment=await enrollments.findOne(checkoutFilter());
   ensure(enrollment,409,'This internship is not ready for payment. Save your tasks or refresh your tracker.');
-  let row:LocalPayment|null=await certificateOrder(payments,{enrollmentId},{
+  const filter={enrollmentId};
+  const replacement=promoCode?await checkedPromoReplacement(await payments.findOne(filter),promoCode):undefined;
+  let row:LocalPayment|null=await certificateOrder(payments,filter,{
     userId:req.account._id,studentInternshipId:enrollment.studentInternshipId,candidateName:enrollment.applicationDetails.fullName,
     domainName:enrollment.domainName,currency:'INR',status:'created',testMode:paymentTestMode(),
-  },'internship',promoCode);
+  },'internship',promoCode,replacement);
   if(row.promoId&&row.amountInPaise===0)return send(res,paymentView(await completeFreeOrder(row,payments,req.account._id)));
   ensure(paymentsConfigured,503,'Certificate payments are currently unavailable');
   if(row.gatewayOrderId){await reconcile(row,req.account._id);row=await payments.findById(row._id);}
@@ -335,6 +378,8 @@ async function settleExamPayment(row:LocalPayment,result:GatewayPayment,eventId:
     await transaction(async()=>{
       const current=await examPayments.findById(row._id);
       ensure(current,404,'Exam payment not found');
+      compatible(current,result);
+      if(await recordSupersededPayment(current,result))return;
       if(current.status==='refunded'||await paymentEvents.exists({eventId}))return;
       await paymentEvents.create({eventId,paymentId:row._id,type:result.status});
       if((current.gatewayPaymentId&&result.id!==current.gatewayPaymentId)||!appliesToCurrentOrder(current,result))return;
@@ -383,9 +428,10 @@ paymentRoutes.post('/exam/order',async(req,res)=>{
   const attempt=await examAttempts.findOne({examId,userId,passed:true,active:false}).sort({_id:-1});
   ensure(attempt,409,'Pass this exam to unlock a certificate');
   const filter={examId,userId,testMode,active:true};
+  const replacement=promoCode?await checkedPromoReplacement(await examPayments.findOne(filter),promoCode):undefined;
   let row:LocalPayment|null=await certificateOrder(examPayments,filter,{
     attemptId:attempt._id,examName:attempt.examName,candidateName:req.account.fullName,currency:'INR',status:'created',
-  },'skill',promoCode);
+  },'skill',promoCode,replacement);
   if(row.promoId&&row.amountInPaise===0)return send(res,paymentView(await completeFreeOrder(row,examPayments,userId)));
   ensure(paymentsConfigured||row.status==='paid',503,'Certificate payments are currently unavailable');
   if(row.gatewayOrderId&&row.status!=='paid'){
@@ -460,6 +506,16 @@ async function findPayuOrder(transactionId:string){
 
 async function reconcilePayuRefund(row:LocalPayment,transactionId:string,paymentId:string,actorId?:string){
   ensure(row.testMode===(config.PAYU_ENV==='test'),409,'This order belongs to a different PayU environment');
+  const olderAmount=supersededAmount(row,transactionId);
+  if(olderAmount!==undefined){
+    await reconcilePayu(row,transactionId,actorId);
+    const older=await supersededPayuPayments.findOne({_id:transactionId,gatewayPaymentId:paymentId});
+    ensure(older,503,'Waiting for payment verification');
+    const amount=await verifiedPayuRefunds(paymentId.slice('payu:'.length));
+    ensure(amount<=olderAmount,409,'PayU refund amount needs review');
+    await supersededPayuPayments.updateOne({_id:older._id},{$max:{refundAmount:amount}});
+    return;
+  }
   ensure(row.gatewayOrderId===transactionId&&row.gatewayPaymentId===paymentId,503,'Waiting for payment verification');
   const amount=await verifiedPayuRefunds(paymentId.slice('payu:'.length));
   ensure(amount<=row.amountInPaise,409,'PayU refund amount needs review');

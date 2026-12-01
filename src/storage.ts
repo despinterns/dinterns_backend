@@ -1,5 +1,5 @@
 import {randomUUID} from 'node:crypto';
-import {v2 as cloud} from 'cloudinary';
+import {v2 as cloud,type UploadApiResponse} from 'cloudinary';
 import multer from 'multer';
 import {config} from './config.js';
 import {ensure,HttpError} from './http.js';
@@ -50,9 +50,8 @@ export function validateAsset(file:Express.Multer.File,pdf:boolean){
   const webp=file.mimetype==='image/webp'&&bytes.subarray(0,4).toString()==='RIFF'&&bytes.subarray(8,12).toString()==='WEBP';
   ensure(png||jpeg||webp,415,'Upload a valid PNG, JPEG or WebP image.');
 }
-function configured(){
-  ensure(config.CLOUDINARY_CLOUD_NAME&&config.CLOUDINARY_API_KEY&&config.CLOUDINARY_API_SECRET,503,'Cloudinary is not configured on the backend.');
-}
+export const cloudStorageConfigured=Boolean(config.CLOUDINARY_CLOUD_NAME&&config.CLOUDINARY_API_KEY&&config.CLOUDINARY_API_SECRET);
+function configured(){ensure(cloudStorageConfigured,503,'Cloudinary is not configured on the backend.');}
 function uploadError(error:unknown,pdf:boolean){
   const status=(error as {http_code?:number})?.http_code;
   if(status===401||status===403)return new HttpError(502,'Cloudinary rejected the upload. Check the backend API credentials and permissions.');
@@ -60,29 +59,44 @@ function uploadError(error:unknown,pdf:boolean){
   if(status===413)return new HttpError(413,pdf?'Cloudinary rejected the size of this PDF. Try a smaller file.':'Cloudinary rejected the size of this image. Try a smaller file.');
   return new HttpError(502,pdf?'The PDF could not be uploaded to Cloudinary. Please try again.':'The image could not be uploaded to Cloudinary. Please try again.');
 }
-export async function storeAsset(file:Express.Multer.File,pdf:boolean){
-  validateAsset(file,pdf);
+async function uploadAsset(bytes:Buffer,id:string,pdf:boolean){
   configured();
-  return await new Promise<{id:string;url:string}>((resolve,reject)=>{
+  return await new Promise<UploadApiResponse>((resolve,reject)=>{
     const upload=cloud.uploader.upload_stream({
-      public_id:'dinterns/'+(pdf?'tasks/':'domains/')+randomUUID()+(pdf?'.pdf':''),
+      public_id:id,
       resource_type:pdf?'raw':'image',type:pdf?'authenticated':'upload',
       overwrite:false,timeout:12000,
     },(error,result)=>{
       if(error||!result){reject(uploadError(error,pdf));return;}
-      resolve({id:result.public_id,url:pdf?'':cloud.url(result.public_id,{
-        version:result.version,transformation:[{width:768,crop:'limit',quality:'auto',fetch_format:'auto'}],
-      })});
+      resolve(result);
     });
     upload.once('error',error=>reject(uploadError(error,pdf)));
-    upload.end(file.buffer);
+    upload.end(bytes);
   });
+}
+export async function storeAsset(file:Express.Multer.File,pdf:boolean){
+  validateAsset(file,pdf);
+  const result=await uploadAsset(file.buffer,'dinterns/'+(pdf?'tasks/':'domains/')+randomUUID()+(pdf?'.pdf':''),pdf);
+  return {id:result.public_id,url:pdf?'':cloud.url(result.public_id,{
+    version:result.version,transformation:[{width:768,crop:'limit',quality:'auto',fetch_format:'auto'}],
+  })};
+}
+export async function uploadPayoutPdf(id:string,bytes:Buffer){
+  ensure(bytes.length<=pdfLimit&&hasPdfSignature(bytes),500,'The payout PDF could not be generated');
+  const result=await uploadAsset(bytes,id,true);
+  ensure(result.public_id===id&&result.resource_type==='raw'&&result.type==='authenticated',502,'Cloudinary did not confirm private payout storage');
+}
+export async function removePayoutPdf(id:string){
+  configured();
+  const options={resource_type:'raw',type:'authenticated',invalidate:true,timeout:12000} as const;
+  const result=await cloud.uploader.destroy(id,options).catch(()=>null);
+  ensure(result?.result==='ok'||result?.result==='not found',502,'Cloudinary could not confirm deletion. Retry from Payment History.');
 }
 export async function removeAsset(id:string,pdf:boolean){
   const options={resource_type:pdf?'raw':'image',type:pdf?'authenticated':'upload',timeout:5000} as const;
   await cloud.uploader.destroy(id,options);
 }
-export async function fetchTask(id:string){
+async function fetchPrivatePdf(id:string,label:string){
   configured();
   const url=cloud.utils.private_download_url(id,'',{resource_type:'raw',type:'authenticated',expires_at:Math.floor(Date.now()/1000)+90});
   const bytes=await (async()=>{
@@ -90,7 +104,7 @@ export async function fetchTask(id:string){
       const response=await fetch(url,{redirect:'error',signal:AbortSignal.timeout(12000)});
       if(!response.ok||Number(response.headers.get('content-length')??0)>pdfLimit){
         await response.body?.cancel();
-        throw new HttpError(502,'The task PDF is unavailable. Contact support if the problem continues.');
+        throw new HttpError(502,label+' is unavailable. Contact support if the problem continues.');
       }
       return Buffer.from(await response.arrayBuffer());
     }catch(error){
@@ -98,6 +112,8 @@ export async function fetchTask(id:string){
       throw new HttpError(503,'Cloudinary did not respond. Please try downloading the PDF again.');
     }
   })();
-  ensure(bytes.length<=pdfLimit&&hasPdfSignature(bytes),502,'The stored task document is not a valid PDF. Contact support.');
+  ensure(bytes.length<=pdfLimit&&hasPdfSignature(bytes),502,label+' is invalid. Contact support.');
   return bytes;
 }
+export const fetchTask=(id:string)=>fetchPrivatePdf(id,'The task PDF');
+export const fetchPayoutPdf=(id:string)=>fetchPrivatePdf(id,'The payout PDF');

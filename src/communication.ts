@@ -4,21 +4,22 @@ import {rateLimit} from 'express-rate-limit';
 import {config} from './config.js';
 import {z} from 'zod';
 import {users,notifications,conversations,messages,tickets,enrollments,announcements,domains,transaction} from './models.js';
-import {audit,candidateName,email,ensure,key,notify,oid,send,string} from './http.js';
+import {audit,candidateName,email,ensure,escaped,key,notify,oid,send,string} from './http.js';
 import {tracking} from './workflow.js';
 import {queueAddressMail,queueMail} from './email.js';
+import {canSupport} from './employees.js';
 export const ticketStatuses=['Open','In Progress','Awaiting Student Reply','Resolved','Closed'] as const;
 export const categories=['Account & Login','Internship Application','Offer Letter','Task Download','Task Submission','Submission Review','Certificate','Payment','Profile Correction','Technical Issue','Other'] as const;
 const body=z.object({content:string(1,5000),sender:z.enum(['support','info']).optional()}).strict();
-const messageRole=(role:Request['account']['role'])=>role==='admin'?'admin':'student';
+const messageRole=(account:Request['account']|null)=>account&&canSupport(account)?'admin':'student';
 const pageNo=(req:Request)=>z.coerce.number().int().min(1).max(10000).default(1).parse(req.query.page);
 async function addMessage(conversation:Record<string,any>,actor:Request['account']|null,content:string){
-  const now=new Date(),senderRole=messageRole(actor?.role??'student');
+  const now=new Date(),senderRole=messageRole(actor);
   const entry=await messages.create({conversationId:conversation._id,senderId:actor?._id,senderRole,content});
   await conversations.updateOne({_id:conversation._id},{$set:{lastAuthorRole:senderRole,[senderRole+'ReadAt']:now}});
   return entry;
 }
-function conversationAccess(req:Request){return req.account.role==='admin'?{}:{userId:req.account._id};}
+function conversationAccess(req:Request){return canSupport(req.account)?{}:{userId:req.account._id};}
 export const notificationRoutes=Router();
 notificationRoutes.get('/',async(req,res)=>{
   const page=pageNo(req),filter={userId:req.account._id};
@@ -51,7 +52,7 @@ conversationRoutes.get('/:id/messages',async(req,res)=>{
   send(res,{conversation:row,items:items.reverse(),total,page,limit:30});
 });
 conversationRoutes.patch('/:id/read',async(req,res)=>{
-  const row=await conversations.findOneAndUpdate({_id:key(req),...conversationAccess(req),ticketId:{$exists:true}},{$set:{[messageRole(req.account.role)+'ReadAt']:new Date()}},{timestamps:false});
+  const row=await conversations.findOneAndUpdate({_id:key(req),...conversationAccess(req),ticketId:{$exists:true}},{$set:{[messageRole(req.account)+'ReadAt']:new Date()}},{timestamps:false});
   ensure(row,404,'Conversation not found');send(res,{updated:true});
 });
 const ticketFields=z.object({category:z.enum(categories),subject:string(4,150),description:string(10,5000)});
@@ -87,13 +88,14 @@ export async function ticketDetail(req:Request){
   const row=await tickets.findOne({_id:key(req),...conversationAccess(req),ticketId:{$exists:true}}).lean();
   ensure(row,404,'Ticket not found');
   const conversation=await conversations.findOne({ticketId:row._id}).select('_id');
-  const related=req.account.role==='admin'&&row.enrollmentId?await enrollments.findById(row.enrollmentId).select('studentInternshipId internshipStatus certificatePaymentStatus').lean():null;
+  const related=canSupport(req.account)&&row.enrollmentId?await enrollments.findById(row.enrollmentId).select('studentInternshipId internshipStatus certificatePaymentStatus').lean():null;
   return {...row,conversationId:conversation?._id,related};
 }
 supportRoutes.get('/tickets/:id',async(req,res)=>send(res,await ticketDetail(req)));
 export async function replyTicket(req:Request){
   const {content,sender}=body.parse(req.body);
-  ensure(!sender||req.account.role==='admin',403,'Only administrators can choose an email sender');
+  const staff=canSupport(req.account);
+  ensure(!sender||staff,403,'Only support staff can choose an email sender');
   return await transaction(async()=>{
     const row=await tickets.findOne({_id:key(req),...conversationAccess(req),ticketId:{$exists:true}});
     ensure(row,404,'Ticket not found');
@@ -101,9 +103,9 @@ export async function replyTicket(req:Request){
     const conversation=await conversations.findOne({ticketId:row._id});
     ensure(conversation,404,'Ticket conversation not found');
     const result=await addMessage(conversation,req.account,content);
-    row.status=req.account.role==='admin'?'Awaiting Student Reply':'In Progress';
+    row.status=staff?'Awaiting Student Reply':'In Progress';
     await row.save();
-    if(req.account.role==='admin'){
+    if(staff){
       const subject='Reply to DInterns ticket '+row.ticketId;
       if(row.userId){
         const href='/student/support?record='+row._id;
@@ -120,6 +122,12 @@ export async function replyTicket(req:Request){
 }
 supportRoutes.post('/tickets/:id/reply',async(req,res)=>send(res,await replyTicket(req),201));
 export const adminCommunication=Router();
+adminCommunication.get('/notification-recipients',async(req,res)=>{
+  const query=string(2,100).parse(req.query.q);
+  const match=new RegExp(escaped(query),'i');
+  const items=await users.find({accountStatus:'active',$or:[{fullName:match},{email:match}]}).select('fullName email').limit(20).lean();
+  send(res,{items});
+});
 adminCommunication.get('/support/tickets/:id',async(req,res)=>send(res,await ticketDetail(req)));
 adminCommunication.post('/support/tickets/:id/reply',async(req,res)=>send(res,await replyTicket(req),201));
 adminCommunication.patch('/support/tickets/:id/status',async(req,res)=>{

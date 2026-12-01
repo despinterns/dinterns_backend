@@ -198,8 +198,8 @@ admin.get('/users/:id',async(req,res)=>{
 admin.patch('/users/:id/status',async(req,res)=>{
   const {accountStatus}=z.object({accountStatus:z.enum(['active','suspended'])}).strict().parse(req.body);
   await transaction(async()=>{
-    const target=await users.findOneAndUpdate({_id:key(req),role:{$in:['student','coordinator']}},{$set:{accountStatus},$inc:{sessionVersion:1}});
-    ensure(target,404,'Student not found');
+    const target=await users.findOneAndUpdate({_id:key(req),role:{$in:['student','coordinator','employee']}},{$set:{accountStatus},$inc:{sessionVersion:1}});
+    ensure(target,404,'Account not found');
     await sessions.deleteMany({userId:target._id});
     await audit(req.account._id,'user.'+accountStatus,target._id);
   });

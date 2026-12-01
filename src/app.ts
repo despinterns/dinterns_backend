@@ -19,6 +19,8 @@ import {publicCommission} from './coordinator-commission.js';
 import {enrollmentCode,HttpError,noStore,send} from './http.js';
 import {adminExams,examCatalogue,examCertificateFee,studentExams} from './exams.js';
 import {adminSupportMails,resendWebhook} from './support-mails.js';
+import {adminPageAccess,manageEmployees} from './employees.js';
+import {companyPayouts,employeePayout,payoutAccess} from './company-payouts.js';
 
 export function createApp(){
   const app=express();
@@ -80,9 +82,14 @@ export function createApp(){
   app.use('/api/student',auth,role('student','coordinator'),student);
   app.use('/api/coordinator-application',auth,role('student','coordinator'),coordinatorApply);
   app.use('/api/coordinator',auth,role('coordinator'),coordinatorDashboard);
-  app.use('/api/admin/examinations',auth,role('admin'),adminExams);
-  app.use('/api/admin/support-mails',auth,role('admin'),adminSupportMails);
-  app.use('/api/admin',auth,role('admin'),admin);
+  app.use('/api/employee/payout',auth,role('employee'),employeePayout);
+  app.use('/api/admin',auth,adminPageAccess);
+  app.use('/api/admin/examinations',adminExams);
+  app.use('/api/admin/support-mails',adminSupportMails);
+  app.use('/api/admin/employees',manageEmployees);
+  app.use('/api/admin/payout-access',payoutAccess);
+  app.use('/api/admin/company-payouts',companyPayouts);
+  app.use('/api/admin',admin);
   app.use('/api/payments',auth,role('student','coordinator'),paymentRoutes);
   app.use('/api/notifications',auth,notificationRoutes);
   app.use('/api/conversations',auth,conversationRoutes);

@@ -14,6 +14,13 @@ const baseAmount=(product:Product)=>product==='internship'?config.CERTIFICATE_FE
 const price=(original:number,percent:number)=>Math.round(original*(100-percent)/100);
 const endOfDayIndia=(day:string)=>new Date(Date.parse(day+'T00:00:00+05:30')+86_400_000);
 const canAddPromo=(row:Record<string,any>)=>row.status==='created'&&!row.promoId&&!row.gatewayOrderId&&!row.lease&&!row.orderAttemptAt;
+export type PromoReplacement={orderId:string;orderIds:string[];amountInPaise:number;paymentId:string};
+
+function canReplaceOrder(row:Record<string,any>,replacement?:PromoReplacement){
+  return replacement&&String(row._id)===replacement.paymentId&&row.gatewayOrderId===replacement.orderId&&
+    row.amountInPaise===replacement.amountInPaise&&!row.gatewayPaymentId&&!row.promoId&&!row.lease&&
+    ['created','failed'].includes(row.status);
+}
 
 async function eligiblePromo(code:string,product:Product,userId:string){
   const promo=await promos.findOne({
@@ -52,10 +59,10 @@ adminPromos.post('/',async(req,res)=>{
   }catch(error){if(duplicate(error,'code'))ensure(false,409,'This promo code already exists');throw error;}
 });
 
-export async function promoQuote(code:string,product:Product,userId:string,order:Record<string,any>|null){
+export async function promoQuote(code:string,product:Product,userId:string,order:Record<string,any>|null,replacement?:PromoReplacement){
   const promo=await eligiblePromo(code,product,userId);
   const existing=await promoRedemptions.findOne({promoId:promo._id,userId}).select('paymentId').lean();
-  if(order&&!canAddPromo(order)){
+  if(order&&!canAddPromo(order)&&!canReplaceOrder(order,replacement)){
     ensure(order.promoCode===promo.code&&String(order.promoId)===String(promo._id),409,'A checkout with a fixed price already exists for this certificate');
   }
   ensure(!existing||String(existing.paymentId)===String(order?._id),409,'You already used this promo code');
@@ -64,7 +71,7 @@ export async function promoQuote(code:string,product:Product,userId:string,order
   return {code:promo.code,percent:promo.percent,originalAmountInPaise,amountInPaise:price(originalAmountInPaise,promo.percent)};
 }
 
-export async function certificateOrder(collection:PaymentModel,filter:Record<string,any>,fields:Record<string,any>,product:Product,code?:string){
+export async function certificateOrder(collection:PaymentModel,filter:Record<string,any>,fields:Record<string,any>,product:Product,code?:string,replacement?:PromoReplacement){
   const originalAmountInPaise=baseAmount(product);
   try{
     return await transaction(async()=>{
@@ -74,14 +81,22 @@ export async function certificateOrder(collection:PaymentModel,filter:Record<str
         ensure(paymentsConfigured,503,'Certificate payments are currently unavailable');
         return collection.create({...filter,...fields,amountInPaise:originalAmountInPaise});
       }
-      ensure(!current||canAddPromo(current),409,'A checkout with a fixed price already exists for this certificate');
+      const replace=current&&canReplaceOrder(current,replacement)?replacement:undefined;
+      ensure(!current||canAddPromo(current)||replace,409,'This checkout cannot be repriced while payment is pending or already processed');
       const promo=await eligiblePromo(code,product,fields.userId??filter.userId);
       const amountInPaise=price(originalAmountInPaise,promo.percent);
       ensure(amountInPaise===0||paymentsConfigured,503,'Certificate payments are currently unavailable');
       const updated=await promos.updateOne({_id:promo._id,expiresAt:{$gt:new Date()},used:{$lt:promo.maxUsers}},{$inc:{used:1}});
       ensure(updated.modifiedCount,409,'This promo code has expired or reached its user limit');
       const pricing={amountInPaise,originalAmountInPaise,promoId:promo._id,promoCode:promo.code};
-      const order=current
+      const order=replace&&current
+        ?await collection.findOneAndUpdate({_id:current._id,status:current.status,gatewayOrderId:replace.orderId,
+          amountInPaise:replace.amountInPaise,promoId:{$exists:false}},{
+          $set:{...pricing,status:'created',supersededPayuOrders:{ids:replace.orderIds,amountInPaise:replace.amountInPaise}},
+          $unset:{gatewayOrderId:1,orderAttemptAt:1},
+          $addToSet:{payuOrderIds:{$each:replace.orderIds}},
+        },{new:true})
+        :current
         ?await collection.findOneAndUpdate({_id:current._id,status:'created',gatewayOrderId:{$exists:false},
           lease:{$exists:false},orderAttemptAt:{$exists:false},promoId:{$exists:false}},{$set:pricing},{new:true})
         :await collection.create({...filter,...fields,...pricing});

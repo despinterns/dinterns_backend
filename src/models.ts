@@ -6,7 +6,7 @@ const Mixed = Schema.Types.Mixed;
 export const certificatePerformance=['Good','Excellent'] as const;
 export type CertificatePerformance=typeof certificatePerformance[number];
 const performanceField={type:String,enum:[...certificatePerformance]};
-const promoFields={promoId:Id,promoCode:String,originalAmountInPaise:Number};
+const promoFields={promoId:Id,promoCode:String,originalAmountInPaise:Number,supersededPayuOrders:Mixed};
 
 function collection(name: string, fields: ConstructorParameters<typeof Schema<Record<string, any>>>[0]) {
   return mongoose.model<Record<string, any>>(name, new Schema(fields, {
@@ -16,7 +16,8 @@ function collection(name: string, fields: ConstructorParameters<typeof Schema<Re
 
 export const users = collection('users', {
   fullName: String, email: {type:String,unique:true}, mobileNumber: {type:String,unique:true},
-  passwordHash: {type:String,select:false}, role: {type:String,default:'student',enum:['student','coordinator','admin']},
+  passwordHash: {type:String,select:false}, role: {type:String,default:'student',enum:['student','coordinator','admin','employee']},
+  employeePages:{type:[String],default:undefined},employeeUpiId:String,
   emailVerified: {type:Boolean,default:false}, mobileVerified: {type:Boolean,default:false},
   accountStatus: {type:String,default:'active',enum:['active','suspended']}, sessionVersion: {type:Number,default:0},
 });
@@ -107,6 +108,9 @@ export const certificateDatePayments=collection('certificate_date_payments',{
 });
 certificateDatePayments.schema.index({enrollmentId:1,active:1},{unique:true,partialFilterExpression:{active:true}});
 export const paymentEvents = collection('payment_events',{eventId:{type:String,unique:true},paymentId:Id,type:String});
+export const supersededPayuPayments=collection('superseded_payu_payments',{
+  _id:String,paymentId:Id,gatewayPaymentId:String,amountInPaise:Number,refundAmount:Number,testMode:Boolean,
+});
 export const examinations=collection('examinations',{
   name:String,durationMinutes:Number,totalQuestions:Number,passingPercentage:Number,questions:{type:[Mixed],select:false},
   status:{type:String,index:true},bannerUrl:String,bannerId:String,revision:Number,createdBy:Id,
@@ -161,6 +165,7 @@ notifications.schema.index({userId:1,popup:1,readAt:1,createdAt:1,_id:1});
 notifications.schema.index({readAt:1},{expireAfterSeconds:30*86400});
 export const announcements = collection('announcements',{actorId:Id,domainId:Id,title:String,body:String});
 export const audits = collection('audit_logs',{actorId:Id,action:String,targetId:String,metadata:Mixed});
+audits.schema.index({action:1,targetId:1,createdAt:1});
 export const adminSectionReads=collection('admin_section_reads',{adminId:Id,section:String,seenThrough:Date});
 adminSectionReads.schema.index({adminId:1,section:1},{unique:true});
 export const settings = collection('platform_settings',{key:{type:String,unique:true},signatory:String,reviewTime:String,referralRewardPaise:Number,showPublicReviews:Boolean,
@@ -200,5 +205,10 @@ export const promoRedemptions=collection('certificate_promo_redemptions',{
   promoId:Id,userId:{type:Id,index:true},paymentId:Id,expiresAt:{type:Date,expires:0},
 });
 promoRedemptions.schema.index({promoId:1,userId:1},{unique:true});
+export const companyPayoutSettings=collection('company_payout_settings',{_id:String,managerId:Id,taxBps:Number,gstBps:Number,allocations:[Mixed],revision:Number});
+export const companyPayoutMonths=collection('company_payout_months',{_id:String,report:Mixed,transfers:[Mixed],pdfUploadId:String,revision:Number});
+export const companyPayoutArchives=collection('company_payout_archives',{
+  _id:String,report:Mixed,pdfUploadId:String,pdfAssetId:String,pdfDeletePending:Boolean,pdfDeletedAt:Date,closedAt:Date,
+});
 export const models = Object.values(mongoose.models);
 export const transaction = <T>(work:()=>Promise<T>) => mongoose.connection.transaction(work);

@@ -36,7 +36,7 @@ function writeName(pdf:PDFKit.PDFDocument,name:string,x:number,y:number,width:nu
     cursor+=pdf.widthOfString(text);
   }
 }
-function pdfBuffer(pdf:PDFKit.PDFDocument){
+export function pdfBuffer(pdf:PDFKit.PDFDocument){
   const buffers:Buffer[]=[];
   return new Promise<Buffer>((resolve,reject)=>{
     pdf.on('data',(part:Buffer)=>buffers.push(part));

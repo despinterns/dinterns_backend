@@ -140,8 +140,16 @@ test('discounted PayU checkout publishes the saved internship tasks after verifi
     certificateName:'Maya Kumar',taskLinks:['https://example.com/task1','https://example.com/task2'],
     linkedinPostLink:'https://example.com/offer',confirmed:true,
   }).expect(200);
+  const initial=(await write('/api/payments/create-order').send({enrollmentId:String(row._id)}).expect(200)).body.data;
+  const initialFields=verifyFields(initial,'99.00');
+  providerResult(initialFields,'1005','usercancelled');
+  await postForm(webhook,callback(initialFields,'failure')).expect(200);
+  await write('/api/payments/promo/quote').send({referenceId:String(row._id),product:'internship',code}).expect(200)
+    .expect(({body})=>assert.equal(body.data.amountInPaise,4950));
   const {body:{data}}=await write('/api/payments/create-order').send({enrollmentId:String(row._id),promoCode:code}).expect(200);
   const fields=verifyFields(data,'49.50');
+  assert.notEqual(fields.txnid,initialFields.txnid);
+  assert.equal(data._id,initial._id);
   assert.equal(fields.productinfo,'DInterns Internship Task Submission');
   assert.equal(await models.submissions.countDocuments({enrollmentId:row._id}),0);
   await models.enrollments.updateOne({_id:row._id},{$set:{deadlineAt:new Date(Date.now()-1000)}});
@@ -156,6 +164,32 @@ test('discounted PayU checkout publishes the saved internship tasks after verifi
   assert.equal(submission?.status,'pending');
   assert.equal((await models.enrollments.findById(row._id))?.reapplyUntil,undefined);
   assert.deepEqual(submission?.paymentReceipt,{originalAmountInPaise:9900,amountInPaise:4950,discountInPaise:4950,promoCode:code,testMode:true});
+  providerResult(initialFields,'1005');
+  await postForm(webhook,callback(initialFields)).expect(200);
+  await postForm(webhook,callback(initialFields)).expect(200);
+  assert.equal(await models.supersededPayuPayments.countDocuments({_id:initialFields.txnid,amountInPaise:9900}),1);
+  assert.equal(await models.submissions.countDocuments({enrollmentId:row._id}),1);
+  assert.equal((await models.payments.findById(data._id))?.amountInPaise,4950);
+});
+
+test('an abandoned PayU exam checkout can use a full promo, while a processing payment cannot be repriced',async()=>{
+  const examId=new mongoose.Types.ObjectId();
+  await models.examAttempts.create({examId,userId,examName:'Python',passed:true,active:false,submittedAt:new Date()});
+  const code='FREE017';
+  await models.promos.create({code,product:'skill',percent:100,maxUsers:1,used:0,audience:'everyone',expiresAt:new Date(Date.now()+86_400_000)});
+  const body={examId:String(examId)};
+  const initial=(await write('/api/payments/exam/order').send(body).expect(200)).body.data;
+  const fields=verifyFields(initial,'29.00');
+  const quote={product:'skill',referenceId:body.examId,code};
+  await write('/api/payments/promo/quote').send(quote).expect(200).expect(({body})=>assert.equal(body.data.amountInPaise,0));
+  providerResult(fields,'2020','pending');
+  await write('/api/payments/exam/order').send({...body,promoCode:code}).expect(409);
+  assert.equal((await models.promos.findOne({code}))?.used,0);
+  providerResult(fields,'2020','usercancelled');
+  const settled=(await write('/api/payments/exam/order').send({...body,promoCode:code}).expect(200)).body.data;
+  assert.equal(settled.status,'paid');
+  assert.equal(settled.amountInPaise,0);
+  assert.equal(await models.examCertificates.countDocuments({examId}),1);
 });
 
 test('exam payment retries receive a new PayU transaction and a verified capture creates one certificate',async()=>{
