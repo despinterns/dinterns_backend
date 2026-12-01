@@ -15,7 +15,7 @@ export const stages={
 } as const;
 export const tracking=(id:unknown)=>'/student/internships/'+id;
 export const internshipIdFingerprint=(id:string)=>createHash('sha256').update(id).digest('hex');
-const expiringStages=[stages.rules,stages.active,stages.revision,stages.denied];
+export const expiringStages=[stages.rules,stages.active,stages.revision,stages.denied];
 const day=86_400_000,indiaOffset=330*60_000;
 const statusScope={applicationStatus:'approved',internshipStatus:{$in:expiringStages},
   submissionStatus:{$ne:'approved'},certificateStatus:{$nin:['issued','revoked']}};

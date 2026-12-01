@@ -65,10 +65,16 @@ test('payout access, staff permissions, allocations and private PDF history work
   await otherAdmin.get(path).expect(403);
   const workers='/api/admin/employees';
   const worker=(await write(otherAdmin.post(workers)).send({fullName:'Payout Employee',email:'employee@example.com',
-    mobileNumber:'9810000003',password,pages:['applications','payments']}).expect(201)).body.data;
+    mobileNumber:'9810000003',password,pages:['overview','applications','payments']}).expect(201)).body.data;
   await write(employee.post('/api/auth/login')).send({identifier:'employee@example.com',password}).expect(200)
     .expect(({body})=>assert.equal(body.data.role,'employee'));
   await employee.get('/api/admin/applications').expect(200);
+  await employee.get('/api/admin/dashboard').expect(200).expect(({body})=>{
+    assert.equal(body.data.stats.find((card:{id:string})=>card.id==='active-interns').canView,true);
+    assert.equal(body.data.stats.find((card:{id:string})=>card.id==='users').canView,false);
+  });
+  await employee.get('/api/admin/dashboard/active-interns').expect(200);
+  await employee.get('/api/admin/dashboard/users').expect(403);
   await employee.get('/api/admin/domain-options').expect(200);
   await employee.get('/api/admin/submissions').expect(403);
   await employee.get('/api/admin/payments').expect(200);

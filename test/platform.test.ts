@@ -854,6 +854,54 @@ async function featureStudent(name:string,number:string){
   return {row,agent};
 }
 
+test('admin overview returns the latest ten permitted records and applications report workflow progress',async()=>{
+  const active=workflow.stages.active;
+  const domainId=new mongoose.Types.ObjectId(),now=Date.now(),openedAt=new Date(now-60_000);
+  const base={domainId,applicationStatus:'approved',internshipStatus:active,applicationDate:openedAt,
+    offerLetterAccessedAt:openedAt,taskDocumentAccessedAt:openedAt,deadlineAt:new Date(now+600_000)};
+  const rows=await models.enrollments.create([
+    ...Array.from({length:12},(_,index)=>({...base,studentInternshipId:'DI/PROGRESS/'+index,
+      applicationDetails:{fullName:'Overview Fixture '+index},approvedAt:new Date(now+index*1000)})),
+    {...base,studentInternshipId:'DI/PROGRESS/pay',applicationDetails:{fullName:'Overview Fixture Payment'},
+      submissionDraft:{taskLinks:['https://example.com/project']}},
+    {...base,studentInternshipId:'DI/PROGRESS/expired',applicationDetails:{fullName:'Overview Fixture Expired'},deadlineAt:openedAt},
+    {...base,studentInternshipId:'DI/PROGRESS/review',applicationDetails:{fullName:'Overview Fixture Review'},
+      internshipStatus:workflow.stages.reviewing,deadlineAt:openedAt,submissionStatus:'pending'},
+  ]);
+  try{
+    const overview=(await admin.get('/api/admin/dashboard').expect(200)).body.data;
+    assert.equal(overview.stats.length,16);
+    for(const card of overview.stats){
+      assert.equal(card.canView,true);
+      const response=await admin.get('/api/admin/dashboard/'+card.id).expect(200);
+      assert.ok(response.body.data.length<=10,card.id);
+    }
+    const activeRows=(await admin.get('/api/admin/dashboard/active-interns').expect(200)).body.data;
+    assert.deepEqual(activeRows.map((row:{title:string})=>row.title),
+      Array.from({length:10},(_,index)=>'Overview Fixture '+(11-index)));
+    await student.get('/api/admin/dashboard/active-interns').expect(403);
+    const path='/api/admin/applications?domain='+domainId+'&q=Overview%20Fixture';
+    const result=(await admin.get(path).expect(200)).body.data;
+    assert.equal(result.total,15);
+    const counts=Object.fromEntries(result.progressOptions.map(({key,count}:{key:string;count:number})=>[key,count]));
+    assert.equal(counts['tasks-due'],12);
+    assert.equal(counts['payment-pending'],1);
+    assert.equal(counts.expired,1);
+    assert.equal(counts['submission-review'],1);
+    const pending=(await admin.get(path+'&progress=payment-pending&status=approved').expect(200)).body.data;
+    assert.equal(pending.total,1);
+    assert.equal(pending.items[0].studentInternshipId,'DI/PROGRESS/pay');
+    assert.equal((await admin.get('/api/admin/applications/'+rows[12]._id).expect(200)).body.data.progress,'payment-pending');
+    await admin.get(path+'&progress=invalid').expect(400);
+    const testPayments=(await admin.get('/api/admin/dashboard/successful-payments?paymentMode=test').expect(200)).body.data;
+    const livePayments=(await admin.get('/api/admin/dashboard/successful-payments?paymentMode=live').expect(200)).body.data;
+    assert.ok(testPayments.length&&livePayments.length);
+    assert.ok(testPayments.every((row:{id:string})=>!livePayments.some((live:{id:string})=>live.id===row.id)));
+  }finally{
+    await models.enrollments.deleteMany({domainId});
+  }
+});
+
 test('promo codes enforce audience, certificate type, expiry and usage cap, and waive 100% orders without a gateway',async()=>{
   const primary=await featureStudent('promo-primary','9812345741'),secondary=await featureStudent('promo-secondary','9812345742');
   const enrolled=async(userId:unknown,number:string)=>models.enrollments.create({
