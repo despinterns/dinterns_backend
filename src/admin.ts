@@ -1,7 +1,7 @@
 import {Router,type Request,type Response} from 'express';
 import type {Model,PipelineStage} from 'mongoose';
 import {z} from 'zod';
-import {users,sessions,domains,domainVersions,enrollments,offerLetters,submissions,evaluations,reviews,siteReviews,tickets,payments,certificateDatePayments,examPayments,certificates,examCertificates,certificateVersions,settings,transaction} from './models.js';
+import {users,sessions,domains,domainVersions,enrollments,offerLetters,submissions,evaluations,reviews,siteReviews,tickets,payments,certificateDatePayments,examPayments,examinations,certificates,examCertificates,certificateVersions,settings,transaction} from './models.js';
 import {legacySiteReview} from './review-workflow.js';
 import {adminCommission} from './coordinator-commission.js';
 import {adminActivity} from './admin-activity.js';
@@ -480,7 +480,7 @@ admin.get('/dashboard',async(req,res)=>{
     series(users,'$createdAt','%Y-%m-%d'),series(enrollments,'$createdAt','%Y-%m'),
     domains.aggregate([...applicantCounts(),{$match:{applicantCount:{$gt:0}}},{$sort:{applicantCount:-1,domainName:1,_id:1}},{$limit:12},
       {$project:{_id:'$domainCode',value:'$applicantCount'}}]),
-    examinations.aggregate([...examTakerCounts(),{$match:{examTakerCount:{$gt:0}}},{$sort:{examTakerCount:-1,name:1,_id:1}},{$limit:12},
+    examinations.aggregate([{$match:{status:'published'}},...examTakerCounts(),{$match:{examTakerCount:{$gt:0}}},{$sort:{examTakerCount:-1,name:1,_id:1}},{$limit:12},
       {$project:{_id:1,label:'$name',value:'$examTakerCount'}}]),
     enrollments.aggregate([{$group:{_id:'$applicationStatus',value:{$sum:1}}}]),
     dashboardPayments(mode),dashboardCertificates(mode),
