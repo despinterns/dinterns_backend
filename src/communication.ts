@@ -39,7 +39,9 @@ notificationRoutes.patch('/read-all',async(req,res)=>{
   send(res,{updated:true});
 });
 notificationRoutes.patch('/:id/read',async(req,res)=>{
-  const row=await notifications.findOneAndUpdate({_id:key(req),userId:req.account._id},{$set:{readAt:new Date()}});
+  const row=await notifications.findOneAndUpdate({_id:key(req),userId:req.account._id},[
+    {$set:{readAt:{$ifNull:['$readAt',new Date()]}}},
+  ]);
   ensure(row,404,'Notification not found');send(res,{updated:true});
 });
 export const conversationRoutes=Router();

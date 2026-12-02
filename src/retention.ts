@@ -1,6 +1,6 @@
 import mongoose from 'mongoose';
 import {finishAttempt} from './exams.js';
-import {emailOutbox,examAttempts,supportMailMessages,transaction} from './models.js';
+import {emailOutbox,examAttempts,notifications,supportMailMessages,transaction} from './models.js';
 import {runInternshipSweep} from './internship-lifecycle.js';
 import {checkoutStillAuthorized} from './payments.js';
 
@@ -40,6 +40,9 @@ async function cleanObsoleteRecoveryCodes(cutoff:Date){
 export async function runRetentionSweep(now=new Date()){
   const results=await Promise.allSettled([
     cleanEmailBatch(before(now,30)),cleanExamBatch(before(now,90)),cleanObsoleteRecoveryCodes(before(now,30)),
+    // Apply the shorter read retention alongside the existing MongoDB TTL index.
+    notifications.deleteMany({readAt:{$lte:before(now,15)}}),
+    notifications.deleteMany({readAt:null,createdAt:{$lte:before(now,30)}}),
   ]);
   const errors=results.flatMap(result=>result.status==='rejected'?[result.reason]:[]);
   if(errors.length)throw new AggregateError(errors,'Data retention sweep failed');

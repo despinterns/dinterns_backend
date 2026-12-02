@@ -749,7 +749,14 @@ test('retention removes expired storage while preserving exam results and suppor
   const codes=mongoose.connection.db!.collection('recovery_codes');
   const staleCode=(await codes.insertOne({createdAt:daysAgo(31)})).insertedId;
   const recentCode=(await codes.insertOne({createdAt:daysAgo(29)})).insertedId;
-  const unread=await models.notifications.create({userId:user._id,title:'Unread retention example',createdAt:daysAgo(91)});
+  const notices=await models.notifications.create([
+    {userId:user._id,title:'Expired read notification',createdAt:daysAgo(16),readAt:daysAgo(15)},
+    {userId:user._id,title:'Recently read old notification',createdAt:daysAgo(31),readAt:daysAgo(14)},
+    {userId:user._id,title:'Expired unread notification',createdAt:daysAgo(30)},
+    {userId:user._id,title:'Recent unread notification',createdAt:daysAgo(29)},
+  ]);
+  await write(student.patch('/api/notifications/'+notices[0]._id+'/read')).expect(200);
+  assert.equal((await models.notifications.findById(notices[0]._id))?.readAt.getTime(),daysAgo(15).getTime());
   const indexes=await models.notifications.collection.indexes();
   assert.equal(indexes.find(index=>index.key.readAt===1&&Object.keys(index.key).length===1)?.expireAfterSeconds,30*86400);
 
@@ -782,7 +789,8 @@ test('retention removes expired storage while preserving exam results and suppor
   assert.ok(await models.emailOutbox.exists({_id:outbox[3]._id}));
   assert.equal(await codes.findOne({_id:staleCode}),null);
   assert.ok(await codes.findOne({_id:recentCode}));
-  assert.ok(await models.notifications.exists({_id:unread._id}));
+  for(const index of [0,2])assert.equal(await models.notifications.exists({_id:notices[index]._id}),null);
+  for(const index of [1,3])assert.ok(await models.notifications.exists({_id:notices[index]._id}));
 });
 
 test('admin dashboard and Payments list combine verified transactions and related certificates',async()=>{

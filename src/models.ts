@@ -165,6 +165,7 @@ messages.schema.index({conversationId:1,_id:-1});
 export const notifications = collection('notifications',{userId:Id,title:String,body:String,href:String,readAt:Date,popup:Boolean});
 notifications.schema.index({userId:1,readAt:1,createdAt:-1});
 notifications.schema.index({userId:1,popup:1,readAt:1,createdAt:1,_id:1});
+notifications.schema.index({readAt:1,createdAt:1});
 notifications.schema.index({readAt:1},{expireAfterSeconds:30*86400});
 export const announcements = collection('announcements',{actorId:Id,domainId:Id,title:String,body:String});
 export const audits = collection('audit_logs',{actorId:Id,action:String,targetId:String,metadata:Mixed});
