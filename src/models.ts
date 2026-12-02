@@ -70,6 +70,7 @@ export const enrollments = collection('internship_enrollments',{
   linkedinAlternative:String, reviewAssistance:Mixed,
 });
 enrollments.schema.index({userId:1,createdAt:-1});
+enrollments.schema.index({domainId:1,userId:1});
 enrollments.schema.index({internshipStatus:1,deadlineAt:1});
 enrollments.schema.index({internshipStatus:1,reapplyUntil:1});
 enrollments.schema.index({userId:1,domainId:1},{unique:true,partialFilterExpression:{active:true}});
@@ -122,6 +123,7 @@ export const examAttempts=collection('exam_attempts',{
   correctCount:Number,passed:Boolean,
 });
 examAttempts.schema.index({userId:1,examId:1,createdAt:-1});
+examAttempts.schema.index({examId:1,active:1,userId:1});
 examAttempts.schema.index({userId:1,examId:1,active:1},{unique:true,partialFilterExpression:{active:true}});
 examAttempts.schema.index({active:1,submittedAt:1});
 examAttempts.schema.index({active:1,deadline:1});

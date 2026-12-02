@@ -5,6 +5,7 @@ import {config,rulesVersion} from './config.js';
 import {domains,enrollments,domainVersions,notifications,offerLetters,submissions,evaluations,reviews,certificates,certificateVersions,payments,retiredInternshipIds,transaction,users,certificatePerformance} from './models.js';
 import {audit,candidateName,duplicate,email,enrollmentCode,ensure,key,noStore,notify,oid,send,signatory,string} from './http.js';
 import {accountView,type Account} from './auth.js';
+import {applicantCounts} from './participation.js';
 import {certificatePdf,offerPdf,recommendationPdf,servePdf} from './documents.js';
 import {changeCertificateName,reviseCertificate,shiftCalendarMonth} from './certificate-edits.js';
 import {fetchTask} from './storage.js';
@@ -21,7 +22,13 @@ export function internshipTerm(approvedAt:Date){
   return {startDate,endDate,durationMonths:1};
 }
 export const publicDomains=Router();
-publicDomains.get('/',async(_req,res)=>send(res,await domains.find(openFilter).select(domainSelect).sort({domainName:1}).lean()));
+publicDomains.get('/',async(_req,res)=>{
+  const items=await domains.aggregate([
+    {$match:openFilter},...applicantCounts(),{$sort:{applicantCount:-1,domainName:1,_id:1}},
+    {$project:Object.fromEntries([...domainSelect.split(' '),'applicantCount'].map(field=>[field,1]))},
+  ]);
+  send(res,items);
+});
 publicDomains.get('/:id',async(req,res)=>{
   const domain=await domains.findOne({_id:key(req),...openFilter}).select(domainSelect).lean();
   ensure(domain,404,'This internship is unavailable');send(res,domain);

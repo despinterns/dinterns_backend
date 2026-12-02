@@ -7,6 +7,7 @@ import {removeAsset,storeAsset} from './storage.js';
 import {paymentTestMode} from './coordinators.js';
 import {examCertificatePdf,servePdf} from './documents.js';
 import {hasSiteReview} from './review-workflow.js';
+import {examTakerCounts} from './participation.js';
 
 export const examCertificateFee=2900;
 const maxQuestions=100;
@@ -25,8 +26,12 @@ const examUpload=multer({storage:multer.memoryStorage(),limits:{files:1,fileSize
 const listFields='_id name totalQuestions durationMinutes passingPercentage bannerUrl';
 const examListing=async(status:Record<string,unknown>,page:number,admin=false)=>{
   const limit=12;
+  const fields=[...listFields.split(' '),'examTakerCount',...(admin?['status']:[])];
   const [items,total]=await Promise.all([
-    examinations.find(status).select(listFields+(admin?' status':'')).sort({_id:-1}).skip((page-1)*limit).limit(limit).lean(),
+    examinations.aggregate([
+      {$match:status},...examTakerCounts(),{$sort:{examTakerCount:-1,name:1,_id:1}},
+      {$skip:(page-1)*limit},{$limit:limit},{$project:Object.fromEntries(fields.map(field=>[field,1]))},
+    ]),
     examinations.countDocuments(status),
   ]);
   return {items,total,page,limit};

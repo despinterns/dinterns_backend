@@ -19,6 +19,7 @@ import {adminSendMail} from './admin-send-mail.js';
 
 import {adminCoordinators,rewardPaise} from './coordinators.js';
 import {internshipProgress,progressStages,type ProgressStage} from './admin-internship-progress.js';
+import {applicantCounts,examTakerCounts} from './participation.js';
 
 export const admin=Router();
 admin.use('/coordinators',adminCoordinators);
@@ -105,7 +106,18 @@ const domainInput=z.object({
 }).strict().superRefine((value,ctx)=>{
   if(value.minimumRequiredTasks>value.totalTasks) ctx.addIssue({code:'custom',path:['minimumRequiredTasks'],message:'Minimum tasks cannot exceed the total'});
 });
-admin.get('/domains',(req,res)=>listing(req,res,domains,filters(req,['domainName','domainCode','category'])));
+admin.get('/domains',async(req,res)=>{
+  const {filter,sort,page,limit}=filters(req,['domainName','domainCode','category']);
+  const [items,total]=await Promise.all([
+    domains.aggregate([
+      {$match:filter},...applicantCounts(),
+      {$sort:req.query.sort?{createdAt:sort,_id:sort}:{applicantCount:-1,domainName:1,_id:1}},
+      {$skip:(page-1)*limit},{$limit:limit},{$unset:'taskPdfPublicId'},
+    ]),
+    domains.countDocuments(filter),
+  ]);
+  send(res,{items,total,page,limit});
+});
 admin.get('/domain-options',async(_req,res)=>send(res,await domains.find().select('domainName domainCode').sort({domainName:1}).lean()));
 admin.get('/domains/:id',async(req,res)=>{
   const entry=await domains.findById(key(req)).lean();ensure(entry,404,'Domain not found');
@@ -459,14 +471,17 @@ function dashboardCertificates(mode:DashboardMode){
 admin.get('/dashboard',async(req,res)=>{
   const mode=dashboardMode.parse(req.query.paymentMode);
   const [registered,allDomains,activeDomains,allApplications,pendingApplications,approvedApplications,rejectedApplications,activeInterns,pendingSubmissions,completedInternships,pendingSupport,ratings,
-    registrations,applications,popularity,approval,paymentSummary,certificateSummary]=await Promise.all([
+    registrations,applications,popularity,examPopularity,approval,paymentSummary,certificateSummary]=await Promise.all([
     users.countDocuments(),domains.countDocuments(),domains.countDocuments({status:'active'}),enrollments.countDocuments(),
     enrollments.countDocuments({applicationStatus:'pending'}),enrollments.countDocuments({applicationStatus:'approved'}),enrollments.countDocuments({applicationStatus:'rejected'}),
     enrollments.countDocuments(activeInternshipFilter()),
     submissions.countDocuments({status:'pending'}),enrollments.countDocuments({submissionStatus:'approved'}),
     tickets.countDocuments(pendingSupportFilter),reviews.aggregate([{$group:{_id:null,value:{$avg:'$rating'}}}]),
     series(users,'$createdAt','%Y-%m-%d'),series(enrollments,'$createdAt','%Y-%m'),
-    enrollments.aggregate([{$group:{_id:'$domainCode',value:{$sum:1}}},{$sort:{value:-1}},{$limit:12}]),
+    domains.aggregate([...applicantCounts(),{$match:{applicantCount:{$gt:0}}},{$sort:{applicantCount:-1,domainName:1,_id:1}},{$limit:12},
+      {$project:{_id:'$domainCode',value:'$applicantCount'}}]),
+    examinations.aggregate([...examTakerCounts(),{$match:{examTakerCount:{$gt:0}}},{$sort:{examTakerCount:-1,name:1,_id:1}},{$limit:12},
+      {$project:{_id:1,label:'$name',value:'$examTakerCount'}}]),
     enrollments.aggregate([{$group:{_id:'$applicationStatus',value:{$sum:1}}}]),
     dashboardPayments(mode),dashboardCertificates(mode),
   ]);
@@ -481,7 +496,7 @@ admin.get('/dashboard',async(req,res)=>{
     ['support',pendingSupport],['rating',ratings[0]?.value??0],
   ] as const;
   send(res,{paymentMode:mode,stats:stats.map(([id,value])=>({id,label:dashboardCards[id][0],value,canView:canViewDashboardDetails(req,id)})),charts:{
-    'Daily registrations':registrations,'Monthly applications':applications,'Domain popularity':popularity,'Application decisions':approval,
+    'Daily registrations':registrations,'Monthly applications':applications,'Domain popularity':popularity,'Exam popularity':examPopularity,'Application decisions':approval,
     'Certificates issued':certificate?.monthly??[],'Monthly revenue (₹)':(payment?.monthly??[]).map(row=>({...row,value:row.value/100})),
   }});
 });

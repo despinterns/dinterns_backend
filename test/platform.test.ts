@@ -844,6 +844,55 @@ test('admin dashboard and Payments list combine verified transactions and relate
   assert.deepEqual(new Set(issued.items.map((row:{kind:string})=>row.kind)),new Set(['internship','skill']));
 });
 
+test('catalogues rank distinct applicants and completed exam takers before pagination',async()=>{
+  const people=Array.from({length:4},()=>new mongoose.Types.ObjectId());
+  const [popularDomain,otherDomain,hiddenDomain]=await models.domains.create([
+    {domainName:'Z Ranked Domain',domainCode:'RANKZ',status:'active',taskPdfPublicId:'internal-task'},
+    {domainName:'A Ranked Domain',domainCode:'RANKA',status:'active'},
+    {domainName:'Hidden Ranked Domain',domainCode:'RANKH',status:'archived'},
+  ]);
+  const [popularExam,otherExam,privateExam,...extraExams]=await models.examinations.create([
+    {name:'Z Ranked Exam',status:'published',questions:[]},
+    {name:'A Ranked Exam',status:'published'},
+    {name:'Private Ranked Exam',status:'draft'},
+    ...Array.from({length:12},(_,index)=>({name:'Extra Ranked Exam '+index,status:'published'})),
+  ]);
+  const domainIds=[popularDomain._id,otherDomain._id,hiddenDomain._id];
+  const examIds=[popularExam._id,otherExam._id,privateExam._id,...extraExams.map(exam=>exam._id)];
+  try{
+    const applications=[[popularDomain,0],[popularDomain,0],[popularDomain,1],[otherDomain,0],[hiddenDomain,0]] as const;
+    await models.enrollments.create(applications.map(([domain,index],number)=>({
+      domainId:domain._id,userId:people[index],studentInternshipId:'DI/RANK/'+number,active:false,
+    })));
+    await models.examAttempts.create([
+      ...[0,0,1,2].map(index=>({examId:popularExam._id,userId:people[index],active:false,submittedAt:new Date()})),
+      {examId:otherExam._id,userId:people[0],active:false,submittedAt:new Date()},
+      {examId:otherExam._id,userId:people[3],active:true},
+      {examId:privateExam._id,userId:people[0],active:false,submittedAt:new Date()},
+    ]);
+    const publicDomains=(await api.get('/api/internships').expect(200)).body.data;
+    const rank=publicDomains.filter((row:{domainCode:string})=>row.domainCode.startsWith('RANK'));
+    assert.deepEqual(rank.map((row:{domainCode:string;applicantCount:number})=>[row.domainCode,row.applicantCount]),[['RANKZ',2],['RANKA',1]]);
+    assert.equal(rank[0].taskPdfPublicId,undefined);
+    const staffDomains=(await admin.get('/api/admin/domains?q=Ranked%20Domain').expect(200)).body.data.items;
+    assert.equal(staffDomains[0].applicantCount,2);
+    assert.equal(staffDomains[0].taskPdfPublicId,undefined);
+    const publicExams=(await api.get('/api/examinations?page=1').expect(200)).body.data;
+    assert.equal(publicExams.items[0]._id,String(popularExam._id));
+    assert.equal(publicExams.items[0].examTakerCount,3);
+    assert.equal(publicExams.items[0].questions,undefined);
+    assert.ok(!publicExams.items.some((row:{_id:string})=>row._id===String(privateExam._id)));
+    assert.equal(publicExams.items.find((row:{_id:string})=>row._id===String(otherExam._id)).examTakerCount,1);
+    const staffExams=(await admin.get('/api/admin/examinations').expect(200)).body.data;
+    assert.equal(staffExams.items[0].examTakerCount,3);
+  }finally{
+    await models.enrollments.deleteMany({domainId:{$in:domainIds}});
+    await models.examAttempts.deleteMany({examId:{$in:examIds}});
+    await models.examinations.deleteMany({_id:{$in:examIds}});
+    await models.domains.deleteMany({_id:{$in:domainIds}});
+  }
+});
+
 async function featureStudent(name:string,number:string){
   const row=await models.users.create({
     fullName:'Feature Student',email:name+'@example.com',mobileNumber:'+91'+number,
