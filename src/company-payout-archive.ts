@@ -6,14 +6,6 @@ import {pdfBuffer} from './documents.js';
 export const excelType='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 export const workbookName=(month:string)=>'DInterns-Payout-'+month+'.xlsx';
 export const payoutPdfName=(month:string)=>'DInterns-Payout-'+month;
-function settlementTotals(report:PayoutReport):[string,number][]{
-  const settlement=report.settlement;
-  return settlement?[
-    ['Bank settlements for sales month',settlement.received],['Settlement carry-forward',settlement.carryForward],
-    ['Gross awaiting settlement at close',settlement.pendingGross],['Previous funding shortfall',settlement.priorShortfall],
-    ['Funding shortfall',settlement.fundingShortfall],
-  ]:[];
-}
 
 export async function payoutWorkbook(snapshot:PayoutReport){
   const report=distributionReport(snapshot);
@@ -21,12 +13,10 @@ export async function payoutWorkbook(snapshot:PayoutReport){
   workbook.created=workbook.modified=new Date(report.month+'-01T00:00:00.000Z');
   const money='#,##0.00';
   const summary=workbook.addWorksheet('Monthly summary');
-  const settlement=report.settlement;
   summary.addRows([
     ['Month (IST)',report.month],['Gross receipts',report.gross/100],['Refunds',report.refunds/100],
-    ...(!settlement?[['Tax ('+(report.taxBps/100)+'%)',report.tax/100],['GST ('+(report.gstBps/100)+'%)',report.gst/100]]:[]),
-    ...settlementTotals(report).map(([label,total])=>[label,total/100]),
-    ['Company expenses',(report.expenseTotal??0)/100],['Net after deductions',report.net/100],['Coordinator commission reserved',report.coordinatorAllocation/100],
+    ['Tax ('+(report.taxBps/100)+'%)',report.tax/100],['GST ('+(report.gstBps/100)+'%)',report.gst/100],
+    ['Net after tax and GST',report.net/100],['Coordinator commission reserved',report.coordinatorAllocation/100],
     ['Available for distribution',report.distributable/100],['Refund shortfall',report.refundShortfall/100],['Coordinator commission earned',report.coordinatorEarned/100],
     ['Coordinator reversals',report.coordinatorReversed/100],['Coordinator transfers recorded',report.coordinatorPaid/100],
     ['Coordinator funding shortfall',report.coordinatorShortfall/100],['Reserve',report.reserve/100],
@@ -38,16 +28,6 @@ export async function payoutWorkbook(snapshot:PayoutReport){
   revenue.addRow(['Source','Payments','Gross INR','Refunds INR','Net receipts INR','Tax INR','GST INR']);
   for(const row of report.revenue)revenue.addRow([row.kind,row.count,row.gross/100,row.refunds/100,row.total/100,row.tax/100,row.gst/100]);
   const allocations=workbook.addWorksheet('Payout allocations');
-  const expenses=workbook.addWorksheet('Company expenses');
-  expenses.addRow(['Expense date','Category','Note','Amount INR']);
-  for(const row of report.expenses??[])expenses.addRow([row.date,row.category,row.note,row.amount/100]);
-  expenses.getColumn(4).numFmt=money;
-  const settlements=settlement?workbook.addWorksheet('Bank settlements'):null;
-  if(settlements&&settlement){
-    settlements.addRow(['Settlement ID','Bank UTR','Settled on (IST)','Sales month','Net allocated INR']);
-    for(const row of settlement.entries)settlements.addRow([row.settlementId,row.utr,row.settledOn,row.salesMonth,row.amount/100]);
-    settlements.getColumn(5).numFmt=money;
-  }
   allocations.addRow(['Role','Recipient','UPI ID','Configured %','Effective %','Amount INR','Redirected INR','Transfer reference','Recorded at (UTC)','Status']);
   const paid=new Map(report.transfers.map(row=>[row.allocationId,row]));
   for(const row of report.rows){
@@ -56,13 +36,12 @@ export async function payoutWorkbook(snapshot:PayoutReport){
       row.redirected/100,transfer?.reference,transfer?.recordedAt,
       transfer?'Paid':row.upiId&&row.amount?'Outstanding':row.id==='coordinators'?'Coordinator ledger':row.redirected?'Redirected':'Allocated']);
   }
-  for(const sheet of [revenue,allocations,expenses,...(settlements?[settlements]:[])]){
+  for(const sheet of [revenue,allocations]){
     sheet.views=[{state:'frozen',ySplit:1}];
     sheet.getRow(1).font={bold:true,color:{argb:'FFFFFFFF'}};
     sheet.getRow(1).fill={type:'pattern',pattern:'solid',fgColor:{argb:'FF173558'}};
     sheet.columns.forEach((column,index)=>{column.width=index===0?31:23;});
   }
-  expenses.getColumn(3).width=50;
   for(const index of [3,4,5,6,7])revenue.getColumn(index).numFmt=money;
   for(const index of [6,7])allocations.getColumn(index).numFmt=money;
   return Buffer.from(await workbook.xlsx.writeBuffer());
@@ -118,9 +97,7 @@ export async function payoutPdf(snapshot:PayoutReport){
   heading();
   table('Monthly summary',[{label:'Total',width:300},{label:'Amount (INR)',width:130}],[
     ['Gross receipts',amount(report.gross)],['Refunds',amount(report.refunds)],
-    ...(!report.settlement?[['Tax ('+percent(report.taxBps)+')',amount(report.tax)],['GST ('+percent(report.gstBps)+')',amount(report.gst)]]:[]),
-    ...settlementTotals(report).map(([label,total])=>[label,amount(total)]),
-    ['Company expenses',amount(report.expenseTotal??0)],
+    ['Tax ('+percent(report.taxBps)+')',amount(report.tax)],['GST ('+percent(report.gstBps)+')',amount(report.gst)],
     ['Net after deductions',amount(report.net)],['Coordinator commission reserved',amount(report.coordinatorAllocation)],
     ['Coordinator commission paid',amount(report.coordinatorPaid)],['Coordinator funding shortfall',amount(report.coordinatorShortfall)],
     ['Available for distribution',amount(report.distributable)],['Reserve',amount(report.reserve)],
@@ -129,13 +106,6 @@ export async function payoutPdf(snapshot:PayoutReport){
     {label:'Source',width:205},{label:'Payments',width:70},{label:'Gross',width:100},{label:'Refunds',width:100},
     {label:'Tax',width:85},{label:'GST',width:85},{label:'Net receipts',width:105},
   ],report.revenue.map(row=>[row.kind,String(row.count),amount(row.gross),amount(row.refunds),amount(row.tax),amount(row.gst),amount(row.total)]));
-  if(report.expenses?.length)table('Company expenses',[
-    {label:'Expense date',width:105},{label:'Category',width:175},{label:'Note',width:360},{label:'Amount (INR)',width:110},
-  ],report.expenses.map(row=>[row.date,row.category,row.note,amount(row.amount)]));
-  if(report.settlement?.entries.length)table('Bank settlements',[
-    {label:'Settlement ID',width:175},{label:'Bank UTR',width:165},{label:'Settlement date (IST)',width:145},
-    {label:'Sales month',width:120},{label:'Net allocated (INR)',width:145},
-  ],report.settlement.entries.map(row=>[row.settlementId,row.utr,row.settledOn,row.salesMonth,amount(row.amount)]));
   const transfers=new Map(report.transfers.map(transfer=>[transfer.allocationId,transfer]));
   table('Distribution and recorded transfers',[
     {label:'Role / recipient',width:178},{label:'UPI ID',width:133},{label:'Effective share',width:80},

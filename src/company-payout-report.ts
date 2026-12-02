@@ -1,8 +1,7 @@
 import {z} from 'zod';
 import {string,oid} from './http.js';
-import {audits,certificateDatePayments,companyPayoutArchives,companyPayoutExpenses,coordinatorPayouts,examPayments,payments,payuSettlements,referralRewards,users} from './models.js';
+import {audits,certificateDatePayments,coordinatorPayouts,examPayments,payments,referralRewards,users} from './models.js';
 import {upiAddress} from './employees.js';
-import {settlementSyncConfigured,type SettlementEntry} from './payu-settlements.js';
 
 export const payoutMonth=z.string().regex(/^20\d\d-(0[1-9]|1[0-2])$/,'Choose a valid month');
 const offset=330*60_000;
@@ -50,13 +49,11 @@ export const payoutDefaults:PayoutSettings={taxBps:200,gstBps:1800,allocations:i
 }))};
 type Revenue={kind:string;count:number;gross:number;refunds:number;total:number;tax:number;gst:number};
 export type Transfer={allocationId:string;reference:string;amount:number;recordedAt:string};
-export type PayoutExpense={id:string;date:string;category:string;note:string;amount:number;revision:number};
-type SettlementSummary={received:number;carryForward:number;pendingGross:number;priorShortfall:number;fundingShortfall:number;entries:SettlementEntry[]};
 type PayoutRow=Omit<Allocation,'kind'>&{kind:Allocation['kind']|'coordinator';recipient?:string;amount:number;redirected:number;effectiveBps:number};
 export type PayoutReport={month:string;revenue:Revenue[];gross:number;refunds:number;tax:number;gst:number;net:number;refundShortfall:number;
   coordinatorAllocation:number;distributable:number;
   taxBps:number;gstBps:number;coordinatorEarned:number;coordinatorReversed:number;coordinatorPaid:number;coordinatorShortfall:number;
-  rows:PayoutRow[];reserve:number;transfers:Transfer[];expenses?:PayoutExpense[];expenseTotal?:number;settlement?:SettlementSummary};
+  rows:PayoutRow[];reserve:number;transfers:Transfer[]};
 
 // Older locked reports stored the coordinator amount as a row. Keep their actual amounts and transfers.
 export function distributionReport(report:PayoutReport):PayoutReport{
@@ -80,8 +77,7 @@ async function revenueFor(month:string,taxBps:number,gstBps:number){
   const inMonth=(field:string)=>({$and:[{$gte:[field,start]},{$lt:[field,end]}]});
   const deduction=(field:string,bps:number)=>({$floor:{$add:[{$multiply:[field,bps/10000]},0.5]}});
   const gst=(field:string)=>({$min:[{$subtract:[field,deduction(field,taxBps)]},deduction(field,gstBps)]});
-  const revenue:Revenue[]=[];
-  for(const [kind,model,refundAction] of sources){
+  return Promise.all(sources.map(async ([kind,model,refundAction]):Promise<Revenue>=>{
     const [row]=await model.aggregate([
       {$match:{testMode:{$ne:true},amountInPaise:{$gt:0},status:{$in:['paid','needs_review','refunded']}}},
       {$set:{capturedAt:{$ifNull:['$verifiedAt','$createdAt']}}},
@@ -104,69 +100,36 @@ async function revenueFor(month:string,taxBps:number,gstBps:number){
         gst:{$sum:{$subtract:[gst('$collected'),gst('$returned')]}},
       }},
     ]);
-    revenue.push({kind,count:row?.count??0,gross:row?.gross??0,refunds:row?.refunds??0,
-      total:(row?.gross??0)-(row?.refunds??0),tax:row?.tax??0,gst:row?.gst??0});
-  }
-  return revenue;
+    return {kind,count:row?.count??0,gross:row?.gross??0,refunds:row?.refunds??0,
+      total:(row?.gross??0)-(row?.refunds??0),tax:row?.tax??0,gst:row?.gst??0};
+  }));
 }
 
 async function coordinatorFor(month:string){
   const {start,end}=monthBounds(month),range={$gte:start,$lt:end};
-  const earned=await referralRewards.aggregate([{$match:{testMode:{$ne:true},earnedAt:range}},{$group:{_id:null,amount:{$sum:'$amountPaise'}}}]);
-  const reversed=await referralRewards.aggregate([{$match:{testMode:{$ne:true},reversedAt:range}},{$group:{_id:null,amount:{$sum:'$amountPaise'}}}]);
-  const paid=await coordinatorPayouts.aggregate([{$match:{testMode:{$ne:true},month}},{$group:{_id:null,amount:{$sum:'$amountPaise'}}}]);
+  const [earned,reversed,paid]=await Promise.all([
+    referralRewards.aggregate([{$match:{testMode:{$ne:true},earnedAt:range}},{$group:{_id:null,amount:{$sum:'$amountPaise'}}}]),
+    referralRewards.aggregate([{$match:{testMode:{$ne:true},reversedAt:range}},{$group:{_id:null,amount:{$sum:'$amountPaise'}}}]),
+    coordinatorPayouts.aggregate([{$match:{testMode:{$ne:true},month}},{$group:{_id:null,amount:{$sum:'$amountPaise'}}}]),
+  ]);
   return {coordinatorEarned:earned[0]?.amount??0,coordinatorReversed:reversed[0]?.amount??0,coordinatorPaid:paid[0]?.amount??0};
 }
 
-export const unallocatedSettlements=(month:string,today=indiaDate())=>({
-  salesMonth:{$lte:month},settledOn:{$lte:today},payoutMonth:{$exists:false},
-});
-async function settlementSummary(month:string){
-  const {start,end}=monthBounds(month);
-  const entries=await payuSettlements.find(unallocatedSettlements(month)).sort({settledOn:1,_id:1}).lean() as unknown as SettlementEntry[];
-  let capturedGross=0;
-  for(const [,model] of sources){
-    const [row]=await model.aggregate([
-      {$match:{testMode:{$ne:true},gatewayPaymentId:/^payu:/,status:{$in:['paid','needs_review','refunded']}}},
-      {$match:{$expr:{$and:[
-        {$gte:[{$ifNull:['$verifiedAt','$createdAt']},start]},{$lt:[{$ifNull:['$verifiedAt','$createdAt']},end]},
-      ]}}},
-      {$group:{_id:null,gross:{$sum:'$amountInPaise'}}},
-    ]);
-    capturedGross+=row?.gross??0;
-  }
-  const credited=await payuSettlements.aggregate([{$match:{salesMonth:month}},{$group:{_id:null,gross:{$sum:'$gross'}}}]);
-  const previous=await companyPayoutArchives.findOne({_id:{$lt:month}}).sort({_id:-1}).select('report.settlement.fundingShortfall').lean();
-  return {
-    received:entries.filter(row=>row.salesMonth===month).reduce((total,row)=>total+row.amount,0),
-    carryForward:entries.filter(row=>row.salesMonth<month).reduce((total,row)=>total+row.amount,0),
-    pendingGross:Math.max(0,capturedGross-(credited[0]?.gross??0)),
-    priorShortfall:previous?.report?.settlement?.fundingShortfall??0,entries,
-  };
-}
-
-export async function buildPayoutReport(month:string,settings:PayoutSettings,useSettlements=settlementSyncConfigured):Promise<PayoutReport>{
-  const allocations=settings.allocations;
-  const taxBps=useSettlements?0:settings.taxBps;
-  const gstBps=useSettlements?0:settings.gstBps;
-  // Keep transaction reads sequential when taking the locked payout snapshot.
-  const revenue=await revenueFor(month,taxBps,gstBps);
-  const coordinator=await coordinatorFor(month);
-  const employees=await users.find({_id:{$in:allocations.flatMap(row=>row.userId?[row.userId]:[])},role:'employee',accountStatus:'active'})
-    .select('fullName employeeUpiId').lean();
-  const expenses:PayoutExpense[]=(await companyPayoutExpenses.find({month}).sort({date:1,_id:1}).lean()).map(row=>({
-    id:String(row._id),date:row.date,category:row.category,note:row.note,amount:row.amount,revision:row.revision,
-  }));
-  const expenseTotal=expenses.reduce((total,row)=>total+row.amount,0);
-  const settlement=useSettlements?await settlementSummary(month):undefined;
+export async function buildPayoutReport(month:string,settings:PayoutSettings):Promise<PayoutReport>{
+  const {taxBps,gstBps,allocations}=settings;
+  const [revenue,coordinator,employees]=await Promise.all([
+    revenueFor(month,taxBps,gstBps),coordinatorFor(month),
+    users.find({_id:{$in:allocations.flatMap(row=>row.userId?[row.userId]:[])},role:'employee',accountStatus:'active'})
+      .select('fullName employeeUpiId').lean(),
+  ]);
   const employeesById=new Map(employees.map(employee=>[String(employee._id),employee]));
   const gross=revenue.reduce((total,row)=>total+row.gross,0);
   const refunds=revenue.reduce((total,row)=>total+row.refunds,0);
   const tax=revenue.reduce((total,row)=>total+row.tax,0);
   const gst=revenue.reduce((total,row)=>total+row.gst,0);
+  const balance=gross-refunds-tax-gst;
+  const net=Math.max(0,balance);
   const commission=Math.max(0,coordinator.coordinatorEarned-coordinator.coordinatorReversed);
-  const balance=settlement?settlement.received+settlement.carryForward-settlement.priorShortfall:gross-refunds-tax-gst;
-  const net=Math.max(0,balance-expenseTotal);
   const coordinatorAmount=Math.min(net,commission);
   const pool=net-coordinatorAmount;
   const weight=Math.max(10000,allocations.reduce((total,row)=>total+row.percentBps,0));
@@ -188,6 +151,5 @@ export async function buildPayoutReport(month:string,settings:PayoutSettings,use
   maintenance.amount+=maintenanceExtra;
   reserve.amount+=vacant-maintenanceExtra;
   return distributionReport({month,revenue,gross,refunds,tax,gst,net,refundShortfall:Math.max(0,-balance),taxBps,gstBps,...coordinator,
-    coordinatorAllocation:coordinatorAmount,distributable:pool,coordinatorShortfall:commission-coordinatorAmount,rows,reserve:reserve.amount,transfers:[],
-    expenses,expenseTotal,settlement:settlement?{...settlement,fundingShortfall:Math.max(0,expenseTotal+commission-balance)}:undefined});
+    coordinatorAllocation:coordinatorAmount,distributable:pool,coordinatorShortfall:commission-coordinatorAmount,rows,reserve:reserve.amount,transfers:[]});
 }

@@ -5,9 +5,8 @@ import bcrypt from 'bcryptjs';
 import QRCode from 'qrcode';
 import {z} from 'zod';
 import {audit,duplicate,ensure,oid,send,string} from './http.js';
-import {companyPayoutArchives,companyPayoutExpenses,companyPayoutMonths,companyPayoutSettings,payuSettlements,transaction,users} from './models.js';
-import {adjacentPayoutMonth,buildPayoutReport,distributionReport,indiaDate,payoutDate,payoutDefaults,payoutMonth,payoutSettingsInput,payoutWindow,unallocatedSettlements,type PayoutReport,type Transfer} from './company-payout-report.js';
-import {readPayuSettlements,settlementSyncConfigured} from './payu-settlements.js';
+import {companyPayoutArchives,companyPayoutMonths,companyPayoutSettings,transaction,users} from './models.js';
+import {adjacentPayoutMonth,buildPayoutReport,distributionReport,indiaDate,payoutDate,payoutDefaults,payoutMonth,payoutSettingsInput,payoutWindow,type PayoutReport,type Transfer} from './company-payout-report.js';
 import {excelType,payoutPdf,payoutPdfName,payoutWorkbook,workbookName} from './company-payout-archive.js';
 import {cloudStorageConfigured,fetchPayoutPdf,removePayoutPdf,uploadPayoutPdf} from './storage.js';
 import {servePdf} from './documents.js';
@@ -87,13 +86,15 @@ async function readPayout(month:string){
   const settings=await companyPayoutSettings.findById(settingsId).lean();
   return {status:'open',report:await buildPayoutReport(month,settings?{
     taxBps:settings.taxBps,gstBps:settings.gstBps,allocations:settings.allocations,
-  }:payoutDefaults,settlementSyncConfigured||Boolean(settings?.settlementStartMonth))};
+  }:payoutDefaults)};
 }
 
 async function payoutSchedule(){
   const currentMonth=thisMonth();
-  const setup=await companyPayoutSettings.findById(settingsId).select('createdAt').lean();
-  const oldestDraft=await companyPayoutMonths.findOne().sort({_id:1}).select('_id').lean();
+  const [setup,oldestDraft]=await Promise.all([
+    companyPayoutSettings.findById(settingsId).select('createdAt').lean(),
+    companyPayoutMonths.findOne().sort({_id:1}).select('_id').lean(),
+  ]);
   const firstMonth=adjacentPayoutMonth(setup?.createdAt?indiaDate(setup.createdAt).slice(0,7):currentMonth,-1);
   const draftMonth=oldestDraft?String(oldestDraft._id):firstMonth;
   let activeMonth=draftMonth<firstMonth?draftMonth:firstMonth;
@@ -115,97 +116,23 @@ function outstanding(report:PayoutReport,transfers=report.transfers){
 
 companyPayouts.get('/schedule',async(_req,res)=>send(res,await payoutSchedule()));
 
-async function serializeLedger(req:Request){
-  const settings=await companyPayoutSettings.findOneAndUpdate(managerFilter(req),{$inc:{ledgerRevision:1}},{timestamps:false,new:true});
-  ensure(settings,403,'The payout manager has changed');
-  return settings;
-}
-async function requireOpenLedger(month:string){
-  ensure(!await companyPayoutMonths.exists({_id:month})&&!await companyPayoutArchives.exists({_id:month}),
-    409,'This payout month is locked');
-}
-const syncIsCurrent=(month:string,syncedMonth?:string,syncedOn?:string)=>
-  syncedMonth===month&&syncedOn===indiaDate();
-
-companyPayouts.post('/months/:month/sync-settlements',async(req,res)=>{
-  const month=requestedMonth(req.params.month),today=indiaDate();
-  ensure(settlementSyncConfigured,503,'Configure live PayU credentials to sync bank settlements');
-  ensure(month===(await payoutSchedule()).activeMonth,409,'Sync settlements from the active payout month');
-  await requireOpenLedger(month);
-  const settings=await companyPayoutSettings.findOne(managerFilter(req)).select('settlementStartMonth unmatchedSettlementDays').lean();
-  ensure(settings,403,'The payout manager has changed');
-  const firstMonth=settings.settlementStartMonth??month;
-  const {entries,unmatched,unmatchedDays}=await readPayuSettlements(month,today,firstMonth,settings.unmatchedSettlementDays);
-  await transaction(async()=>{
-    await serializeLedger(req);
-    await requireOpenLedger(month);
-    ensure(month===(await payoutSchedule()).activeMonth,409,'The active payout month changed. Reload and retry');
-    if(entries.length)await payuSettlements.bulkWrite(entries.map(entry=>({
-      updateOne:{filter:{_id:entry._id},update:{$setOnInsert:entry},upsert:true,timestamps:false},
-    })));
-    await companyPayoutSettings.updateOne(managerFilter(req),{$set:{
-      settlementStartMonth:firstMonth,syncedMonth:month,syncedOn:today,unmatchedSettlements:unmatched,unmatchedSettlementDays:unmatchedDays,
-    }},{timestamps:false});
-    await audit(req.account._id,'payout.settlement_sync',month,{entries:entries.length,unmatched});
-  });
-  send(res,{syncedOn:today,unmatched});
-});
-
-const expenseInput=z.object({
-  date:z.iso.date(),category:string(2,80),note:string(0,280).default(''),
-  amount:z.number().int().min(-100_000_000_000).max(100_000_000_000).refine(amount=>amount!==0,'Enter an amount greater than zero'),
-}).strict();
-companyPayouts.post('/months/:month/expenses',async(req,res)=>{
-  const month=requestedMonth(req.params.month),input=expenseInput.parse(req.body);
-  ensure(input.date.startsWith(month+'-')&&input.date<=indiaDate(),400,'Choose a past or current date in the reporting month');
-  await transaction(async()=>{
-    await serializeLedger(req);
-    await requireOpenLedger(month);
-    const expense=await companyPayoutExpenses.create({month,...input,revision:0});
-    await audit(req.account._id,'payout.expense_add',expense._id,{month,amount:input.amount});
-  });
-  send(res,{saved:true},201);
-});
-companyPayouts.patch('/months/:month/expenses/:id',async(req,res)=>{
-  const month=requestedMonth(req.params.month),_id=oid.parse(req.params.id);
-  const {revision,...input}=expenseInput.extend({revision:z.number().int().nonnegative()}).parse(req.body);
-  ensure(input.date.startsWith(month+'-')&&input.date<=indiaDate(),400,'Choose a past or current date in the reporting month');
-  await transaction(async()=>{
-    await serializeLedger(req);
-    await requireOpenLedger(month);
-    const updated=await companyPayoutExpenses.findOneAndUpdate({_id,month,revision},{$set:input,$inc:{revision:1}});
-    ensure(updated,409,'The expense changed. Refresh the report and retry');
-    await audit(req.account._id,'payout.expense_edit',_id,{month,previousAmount:updated.amount,amount:input.amount});
-  });
-  send(res,{saved:true});
-});
 // Call within a transaction. Historic amounts stop changing once a payout or archive starts.
-async function lockMonth(req:Request,month:string){
-  const settings=await serializeLedger(req);
+async function lockMonth(month:string){
   ensure(!await companyPayoutArchives.exists({_id:month}),409,'This month has already been archived');
   const existing=await companyPayoutMonths.findById(month);
   if(existing)return existing;
-  ensure(!(settlementSyncConfigured||settings.settlementStartMonth)||syncIsCurrent(month,settings.syncedMonth,settings.syncedOn),
-    409,'Sync PayU settlements today before locking this payout');
   const {report}=await readPayout(month);
-  if(report.settlement?.entries.length)await payuSettlements.updateMany({_id:{$in:report.settlement.entries.map(entry=>entry._id)},...unallocatedSettlements(month)},
-    {$set:{payoutMonth:month}},{timestamps:false});
   return companyPayoutMonths.findOneAndUpdate({_id:month},{$setOnInsert:{report,transfers:[],revision:0}},{upsert:true,new:true});
 }
 
 companyPayouts.get('/months/:month',async(req,res)=>{
   const month=requestedMonth(req.params.month);
-  const [view,totals,schedule,settings]=await Promise.all([
+  const [view,totals,schedule]=await Promise.all([
     readPayout(month),companyPayoutArchives.aggregate([{$group:{_id:null,reserve:{$sum:'$report.reserve'}}}]),payoutSchedule(),
-    companyPayoutSettings.findOne(managerFilter(req)).select('syncedOn syncedMonth unmatchedSettlements').lean(),
   ]);
-  const settlementSynced=!view.report.settlement||view.status!=='open'||syncIsCurrent(month,settings?.syncedMonth,settings?.syncedOn);
-  const ready=payoutWindow(month)&&month===schedule.activeMonth&&view.status!=='archived'&&settlementSynced;
+  const ready=payoutWindow(month)&&month===schedule.activeMonth&&view.status!=='archived';
   send(res,{...view,...schedule,payOn:payoutDate(month),archivedReserve:totals[0]?.reserve??0,
-    canPay:ready&&view.status!=='archiving',canClose:ready&&!outstanding(view.report).length,archiveConfigured:cloudStorageConfigured,
-    settlementConfigured:settlementSyncConfigured,settlementSynced,
-    settlementSyncDate:settings?.syncedMonth===month?settings.syncedOn:undefined,
-    unmatchedSettlements:settings?.syncedMonth===month?settings.unmatchedSettlements:undefined});
+    canPay:ready&&view.status!=='archiving',canClose:ready&&!outstanding(view.report).length,archiveConfigured:cloudStorageConfigured});
 });
 
 function payableRow(report:PayoutReport,rowId:string){
@@ -219,7 +146,7 @@ companyPayouts.post('/months/:month/pay/:allocation/prepare',async(req,res)=>{
   const allocation=z.string().uuid().parse(req.params.allocation);
   await requirePayoutMonth(month);
   const row=await transaction(async()=>{
-    const locked=await lockMonth(req,month);
+    const locked=await lockMonth(month);
     ensure(locked&&!locked.pdfUploadId,409,'This month is being archived');
     ensure(!locked.transfers.some((item:Transfer)=>item.allocationId===allocation),409,'This payout has already been recorded');
     return payableRow(locked.report,allocation);
@@ -325,7 +252,7 @@ companyPayouts.post('/months/:month/close',async(req,res)=>{
   ensure(!outstanding((await readPayout(month)).report).length,409,'Record all payable transfers before archiving this month');
   ensure(cloudStorageConfigured,503,'Configure Cloudinary on the backend to archive payout PDFs');
   const row=await transaction(async()=>{
-    const locked=await lockMonth(req,month);
+    const locked=await lockMonth(month);
     ensure(locked&&!outstanding(locked.report,locked.transfers).length,409,'Record all payable transfers before archiving this month');
     if(!locked.pdfUploadId){
       locked.pdfUploadId=payoutAssetId(month);

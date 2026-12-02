@@ -206,15 +206,7 @@ export const promoRedemptions=collection('certificate_promo_redemptions',{
   promoId:Id,userId:{type:Id,index:true},paymentId:Id,expiresAt:{type:Date,expires:0},
 });
 promoRedemptions.schema.index({promoId:1,userId:1},{unique:true});
-export const companyPayoutSettings=collection('company_payout_settings',{_id:String,managerId:Id,taxBps:Number,gstBps:Number,allocations:[Mixed],revision:Number,
-  ledgerRevision:Number,settlementStartMonth:String,syncedOn:String,syncedMonth:String,unmatchedSettlements:Number,unmatchedSettlementDays:[String]});
-export const companyPayoutExpenses=collection('company_payout_expenses',{
-  month:{type:String,index:true},date:String,category:String,note:String,amount:Number,revision:Number,
-});
-export const payuSettlements=collection('payu_settlement_entries',{
-  _id:String,settlementId:String,utr:String,settledOn:String,salesMonth:String,amount:Number,gross:Number,payoutMonth:String,
-});
-payuSettlements.schema.index({payoutMonth:1,salesMonth:1,settledOn:1});
+export const companyPayoutSettings=collection('company_payout_settings',{_id:String,managerId:Id,taxBps:Number,gstBps:Number,allocations:[Mixed],revision:Number});
 export const companyPayoutMonths=collection('company_payout_months',{_id:String,report:Mixed,transfers:[Mixed],pdfUploadId:String,revision:Number});
 export const companyPayoutArchives=collection('company_payout_archives',{
   _id:String,report:Mixed,pdfUploadId:String,pdfAssetId:String,pdfDeletePending:Boolean,pdfDeletedAt:Date,closedAt:Date,
