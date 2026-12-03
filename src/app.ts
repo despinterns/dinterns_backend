@@ -21,6 +21,7 @@ import {adminExams,examCatalogue,examCertificateFee,studentExams} from './exams.
 import {adminSupportMails,resendWebhook} from './support-mails.js';
 import {adminPageAccess,manageEmployees} from './employees.js';
 import {companyPayouts,employeePayout,payoutAccess} from './company-payouts.js';
+import {adminBroadcasts,emailPreferences} from './broadcasts.js';
 
 export function createApp(){
   const app=express();
@@ -83,7 +84,9 @@ export function createApp(){
   app.use('/api/coordinator-application',auth,role('student','coordinator'),coordinatorApply);
   app.use('/api/coordinator',auth,role('coordinator'),coordinatorDashboard);
   app.use('/api/employee/payout',auth,role('employee'),employeePayout);
+  app.use('/api/email-preferences',auth,emailPreferences);
   app.use('/api/admin',auth,adminPageAccess);
+  app.use('/api/admin/broadcast',adminBroadcasts);
   app.use('/api/admin/examinations',adminExams);
   app.use('/api/admin/support-mails',adminSupportMails);
   app.use('/api/admin/employees',manageEmployees);

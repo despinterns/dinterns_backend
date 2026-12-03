@@ -33,6 +33,9 @@ export const emailOutbox=collection('email_outbox',{
   sender:String,to:String,subject:String,mail:Mixed,status:String,nextAt:Date,attempts:Number,firstAt:Date,provider:String,category:String,
 });
 export const mailRoutingSettings=collection('mail_routing_settings',{_id:String,routes:Mixed,revision:Number});
+export const broadcastRequests=collection('broadcast_requests',{
+  _id:String,broadcastId:String,expiresAt:{type:Date,expires:0},
+});
 emailOutbox.schema.index({status:1,nextAt:1});
 emailOutbox.schema.index({status:1,updatedAt:1});
 export const supportMailThreads=collection('support_mail_threads',{

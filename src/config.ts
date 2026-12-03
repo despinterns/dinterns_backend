@@ -15,6 +15,8 @@ const schema = z.object({
   CLOUDINARY_API_KEY: z.string().default(''),
   CLOUDINARY_API_SECRET: z.string().default(''),
   RESEND_API_KEY: z.string().default(''),
+  RESEND_BROADCAST_API_KEY: z.string().trim().default(''),
+  RESEND_BROADCAST_SEGMENT_ID: z.string().trim().pipe(z.uuid().or(z.literal(''))).default(''),
   BREVO_API_KEY: z.string().trim().default(''),
   MAIL_PROVIDERS_JSON: z.string().trim().default(''),
   GEMINI_API_KEY: z.string().trim().default(''),

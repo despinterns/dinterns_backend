@@ -9,11 +9,13 @@ import supertest from 'supertest';
 
 const origin='http://localhost:5173';
 const secret='webhook-test-key';
+const broadcastSegment='8f1fe813-1ada-4ccd-abdc-7293a2cbf951';
 Object.assign(process.env,{
   NODE_ENV:'test',MONGODB_URI:'mongodb://127.0.0.1:27017/dinterns',JWT_SECRET:'test-access-key-with-at-least-32-characters',
   JWT_REFRESH_SECRET:'test-refresh-key-with-at-least-32-characters',FRONTEND_URL:origin,PUBLIC_SITE_URL:'https://dinterns.online',
   CLOUDINARY_CLOUD_NAME:'test-cloud',CLOUDINARY_API_KEY:'test-key',CLOUDINARY_API_SECRET:'test-secret',
   RESEND_API_KEY:'re_test_dinterns_local_fixture',RESEND_INBOUND_API_KEY:'re_test_inbox_fixture',BREVO_API_KEY:'brevo-test-fixture',
+  RESEND_BROADCAST_API_KEY:'re_test_broadcast_fixture',RESEND_BROADCAST_SEGMENT_ID:broadcastSegment,
   MAIL_PROVIDERS_JSON:JSON.stringify([{id:'relay',name:'Test relay',adapter:'resend',url:'https://mail.example.com/emails',keyEnv:'MAIL_PROVIDER_RELAY_KEY'}]),
   MAIL_PROVIDER_RELAY_KEY:'relay-test-fixture',
   GEMINI_API_KEY:'gemini-test-fixture',GEMINI_MAIL_MODEL:'gemini-3.5-flash-lite',
@@ -1051,6 +1053,80 @@ test('promo codes enforce audience, certificate type, expiry and usage cap, and 
   await models.promos.updateOne({code:'HALF029'},{$set:{expiresAt:new Date(0)}});
   await write(primary.agent.post(quote)).send({product:'skill',referenceId:String(examId),code:'HALF029'}).expect(400);
   assert.equal((await models.promos.collection.indexes()).find(index=>index.key.expiresAt===1)?.expireAfterSeconds,0);
+});
+
+test('broadcasts require opted-in accounts, admin review and one provider send per request',async()=>{
+  const target=await featureStudent('broadcast','9829991137');
+  const path='/api/admin/broadcast',preferences='/api/email-preferences';
+  const member={id:'member-1',email:target.row.email,unsubscribed:false};
+  const id='790e65ba-4fde-4a98-a1d0-4193b170db41';
+  let subscribed=false;
+  let sends=0;
+  let failSend=false;
+  const originalFetch=globalThis.fetch;
+  globalThis.fetch=async(input,options)=>{
+    const url=new URL(String(input));
+    if(url.origin!=='https://api.resend.com')return originalFetch(input,options);
+    assert.equal(new Headers(options?.headers).get('authorization'),'Bearer re_test_broadcast_fixture');
+    if(url.pathname==='/segments/'+broadcastSegment+'/contacts'){
+      assert.equal(url.searchParams.get('limit'),'100');
+      return Response.json({data:subscribed?[member]:[],has_more:false});
+    }
+    if(url.pathname==='/contacts/'+encodeURIComponent(member.email)&&options?.method==='GET'){
+      return subscribed?Response.json(member):Response.json({},{status:404});
+    }
+    if(url.pathname==='/contacts'&&options?.method==='POST'){
+      assert.deepEqual(JSON.parse(String(options.body)),{email:member.email,segments:[{id:broadcastSegment}]});
+      subscribed=true;
+      return Response.json({id:member.id},{status:201});
+    }
+    if(url.pathname==='/contacts/member-1/segments'){
+      return Response.json({data:subscribed?[{id:broadcastSegment}]:[],has_more:false});
+    }
+    if(url.pathname==='/contacts/'+encodeURIComponent(member.email)+'/segments/'+broadcastSegment&&options?.method==='DELETE'){
+      subscribed=false;
+      return Response.json({id:broadcastSegment});
+    }
+    assert.equal(url.pathname,'/broadcasts');
+    assert.equal(options?.method,'POST');
+    sends++;
+    if(failSend)throw new Error('Simulated timeout');
+    const payload=JSON.parse(String(options?.body));
+    assert.equal(payload.segment_id,broadcastSegment);
+    assert.equal(payload.from,'DInterns <info@dinterns.online>');
+    assert.equal(payload.send,true);
+    assert.match(payload.html,/<h1>New internships<\/h1>/);
+    assert.match(payload.html,/href="\{\{\{RESEND_UNSUBSCRIBE_URL\}\}\}"/);
+    return Response.json({id},{status:201});
+  };
+  try{
+    await target.agent.get(path).expect(403);
+    assert.equal((await target.agent.get(preferences).expect(200)).body.data.subscribed,false);
+    assert.equal((await admin.get(path).expect(200)).body.data.count,0);
+    const draft={subject:'DInterns updates',mode:'html',body:'<html><body><h1>New internships</h1></body></html>'};
+    const request={...draft,expectedCount:1,requestId:'2c9f7679-6a92-4d53-94df-8735dfcf96fb'};
+    await write(admin.post(path)).send(request).expect(409);
+    await write(target.agent.patch(preferences)).send({subscribe:true}).expect(200);
+    assert.equal((await target.agent.get(preferences).expect(200)).body.data.subscribed,true);
+    assert.equal((await admin.get(path).expect(200)).body.data.count,1);
+    const plain=await write(admin.post(path+'/preview')).send({subject:'DInterns updates',mode:'text',body:'Literal <b>text</b>'}).expect(200);
+    assert.match(plain.body.data.html,/Literal &lt;b&gt;text&lt;\/b&gt;/);
+    const preview=await write(admin.post(path+'/preview')).send(draft).expect(200);
+    assert.match(preview.body.data.html,/Unsubscribe<\/a><\/p><\/body>/);
+    const queued=await write(admin.post(path)).send(request).expect(201);
+    assert.equal(queued.body.data.broadcastId,id);
+    await write(admin.post(path)).send(request).expect(200);
+    assert.equal(sends,1);
+    failSend=true;
+    const uncertain={...request,requestId:'ee56339f-8e50-499d-aa26-fc66c17c684a'};
+    await write(admin.post(path)).send(uncertain).expect(502);
+    await write(admin.post(path)).send(uncertain).expect(409);
+    assert.equal(sends,2);
+    await write(target.agent.patch(preferences)).send({subscribe:false}).expect(200);
+    assert.equal((await admin.get(path).expect(200)).body.data.count,0);
+  }finally{
+    globalThis.fetch=originalFetch;
+  }
 });
 
 test('admin direct mail looks up recipient activities, suggests editable text and sends without storing a copy',async()=>{
