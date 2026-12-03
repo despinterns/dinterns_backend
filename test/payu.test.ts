@@ -18,7 +18,8 @@ Object.assign(process.env,{
 });
 const {createApp}=await import('../src/app.js');
 const models=await import('../src/models.js');
-const {stages}=await import('../src/workflow.js');
+const {stages,internshipTerm}=await import('../src/workflow.js');
+const {payuCheckout}=await import('../src/payu.js');
 const app=createApp(),api=supertest(app),student=supertest.agent(app);
 const write=(path:string)=>student.post(path).set('Origin',origin).set('X-DInterns','web');
 const postForm=(path:string,fields:Record<string,string>)=>api.post(path).type('form').send(fields);
@@ -98,10 +99,13 @@ function providerResult(fields:Fields,payId:string,unmappedstatus='captured',amt
 }
 
 async function enrollment(code:string){
-  return models.enrollments.create({
+  const row=await models.enrollments.create({
     userId,studentInternshipId:code,domainName:'Python',applicationDetails:{fullName:'Maya Kumar'},
-    internshipStatus:stages.payment,submissionStatus:'approved',certificatePaymentStatus:'unpaid',
+    internshipStatus:stages.payment,submissionStatus:'approved',certificatePaymentStatus:'unpaid',...internshipTerm(new Date()),
   });
+  const project=await models.submissions.create({enrollmentId:row._id,userId,certificateName:'Maya Kumar',status:'approved',submissionVersion:1,performance:'Good'});
+  await models.enrollments.updateOne({_id:row._id},{$set:{latestSubmissionId:project._id}});
+  return row;
 }
 
 test('internship payment requires a valid callback and matching captured amount, and handles duplicate returns and refunds',async()=>{
@@ -119,6 +123,7 @@ test('internship payment requires a valid callback and matching captured amount,
   await postForm(webhook,callback(fields)).expect(200);
   assert.equal((await models.payments.findById(data._id))?.status,'paid');
   assert.equal((await models.enrollments.findById(row._id))?.internshipStatus,stages.review);
+  assert.equal(await models.certificates.countDocuments({enrollmentId:row._id,status:'issued'}),1);
   assert.equal(await models.paymentEvents.countDocuments({paymentId:data._id}),1);
   const refund={action:'refund',merchantTxnId:fields.txnid,key:merchantKey,mihpayid:'1001',status:'success',amt:'9999.00'};
   await api.post(webhook).send(refund).expect(200);
@@ -126,33 +131,39 @@ test('internship payment requires a valid callback and matching captured amount,
   refunds.set('1001',{ref1:{mihpayid:'1001',amt:'99.00',status:'success',action:'refund'}});
   await api.post(webhook).send(refund).expect(200);
   assert.equal((await models.payments.findById(data._id))?.status,'refunded');
+  assert.ok(await models.certificates.exists({enrollmentId:row._id,status:'revoked'}));
 });
 
-test('discounted PayU checkout publishes the saved internship tasks after verified capture',async()=>{
+test('already-paid internships unlock their certificate without a second checkout or a review',async()=>{
+  const row=await enrollment('DI/PY/000005');
+  await models.enrollments.updateOne({_id:row._id},{$set:{internshipStatus:stages.review,certificatePaymentStatus:'paid'}});
+  const payment=await models.payments.create({enrollmentId:row._id,userId,status:'paid',amountInPaise:9900,currency:'INR'});
+  const path='/api/student/enrollments/'+row._id;
+  await student.get('/api/student/enrollments').expect(200).expect(({body})=>{
+    assert.equal(body.data.items.find((item:{_id:string})=>item._id===String(row._id))?.certificateStatus,'issued');
+  });
+  await student.get(path+'/certificate').set('X-DInterns','web').expect(200);
+  await student.get(path+'/recommendation-letter').set('X-DInterns','web').expect(404);
+  await write('/api/payments/create-order').send({enrollmentId:String(row._id)}).expect(409);
+  assert.equal(await models.payments.countDocuments({enrollmentId:row._id}),1);
+  assert.equal(await models.certificates.countDocuments({enrollmentId:row._id,paymentId:payment._id}),1);
+});
+
+test('an outstanding pre-approval PayU checkout still credits the saved internship once',async()=>{
+  const draft={certificateName:'Maya Kumar',taskLinks:['https://example.com/task1','https://example.com/task2'],linkedinPostLink:'https://example.com/offer'};
   const row=await models.enrollments.create({
     userId,studentInternshipId:'DI/PY/000004',domainName:'Python',applicationDetails:{fullName:'Maya Kumar'},
     applicationStatus:'approved',internshipStatus:stages.active,submissionVersion:0,totalTasks:4,minimumRequiredTasks:2,
-    taskDocumentAccessedAt:new Date(),deadlineAt:new Date(Date.now()+60_000),
+    taskDocumentAccessedAt:new Date(),deadlineAt:new Date(Date.now()-1000),submissionDraft:draft,
   });
-  const code='HALF099';
-  await models.promos.create({code,product:'internship',percent:50,maxUsers:1,used:0,audience:'everyone',expiresAt:new Date(Date.now()+86_400_000)});
-  await write('/api/student/enrollments/'+row._id+'/submissions').send({
-    certificateName:'Maya Kumar',taskLinks:['https://example.com/task1','https://example.com/task2'],
-    linkedinPostLink:'https://example.com/offer',confirmed:true,
-  }).expect(200);
-  const initial=(await write('/api/payments/create-order').send({enrollmentId:String(row._id)}).expect(200)).body.data;
-  const initialFields=verifyFields(initial,'99.00');
-  providerResult(initialFields,'1005','usercancelled');
-  await postForm(webhook,callback(initialFields,'failure')).expect(200);
-  await write('/api/payments/promo/quote').send({referenceId:String(row._id),product:'internship',code}).expect(200)
-    .expect(({body})=>assert.equal(body.data.amountInPaise,4950));
-  const {body:{data}}=await write('/api/payments/create-order').send({enrollmentId:String(row._id),promoCode:code}).expect(200);
-  const fields=verifyFields(data,'49.50');
-  assert.notEqual(fields.txnid,initialFields.txnid);
-  assert.equal(data._id,initial._id);
-  assert.equal(fields.productinfo,'DInterns Internship Task Submission');
-  assert.equal(await models.submissions.countDocuments({enrollmentId:row._id}),0);
-  await models.enrollments.updateOne({_id:row._id},{$set:{deadlineAt:new Date(Date.now()-1000)}});
+  const olderId='di'+'a'.repeat(22),txnId='di'+'b'.repeat(22),code='HALF099';
+  const account={email:'payu-student@example.com',fullName:'Maya Kumar',mobileNumber:'+919812345600'} as Parameters<typeof payuCheckout>[3];
+  const fields=payuCheckout(txnId,4950,'DInterns Internship Task Submission',account).fields;
+  const initialFields=payuCheckout(olderId,9900,'DInterns Internship Task Submission',account).fields;
+  const payment=await models.payments.create({userId,enrollmentId:row._id,currency:'INR',amountInPaise:4950,originalAmountInPaise:9900,
+    promoCode:code,status:'created',testMode:true,gatewayOrderId:txnId,payuOrderIds:[txnId,olderId],
+    supersededPayuOrders:{ids:[olderId],amountInPaise:9900},
+  });
   await write('/api/payments/create-order').send({enrollmentId:String(row._id),promoCode:code}).expect(409);
   const tracker=await student.get('/api/student/enrollments/'+row._id).expect(200);
   assert.equal(tracker.body.data.internshipStatus,stages.expired);
@@ -169,7 +180,7 @@ test('discounted PayU checkout publishes the saved internship tasks after verifi
   await postForm(webhook,callback(initialFields)).expect(200);
   assert.equal(await models.supersededPayuPayments.countDocuments({_id:initialFields.txnid,amountInPaise:9900}),1);
   assert.equal(await models.submissions.countDocuments({enrollmentId:row._id}),1);
-  assert.equal((await models.payments.findById(data._id))?.amountInPaise,4950);
+  assert.equal((await models.payments.findById(payment._id))?.status,'paid');
 });
 
 test('an abandoned PayU exam checkout can use a full promo, while a processing payment cannot be repriced',async()=>{

@@ -215,7 +215,7 @@ admin.delete('/domains/:id',async(req,res)=>{
 async function userCounts(rows:Record<string,any>[]){
   const stats=await enrollments.aggregate([
     {$match:{userId:{$in:rows.map(row=>row._id)}}},
-    {$group:{_id:'$userId',applied:{$sum:1},completed:{$sum:{$cond:[{$eq:['$submissionStatus','approved']},1,0]}}}},
+    {$group:{_id:'$userId',applied:{$sum:1},completed:{$sum:{$cond:[{$eq:['$internshipStatus',stages.complete]},1,0]}}}},
   ]);
   const lookup=new Map(stats.map(row=>[String(row._id),row]));
   return rows.map(row=>({...row,stats:lookup.get(String(row._id))??{applied:0,completed:0}}));
@@ -477,7 +477,7 @@ admin.get('/dashboard',async(req,res)=>{
     users.countDocuments(),domains.countDocuments(),domains.countDocuments({status:'active'}),enrollments.countDocuments(),
     enrollments.countDocuments({applicationStatus:'pending'}),enrollments.countDocuments({applicationStatus:'approved'}),enrollments.countDocuments({applicationStatus:'rejected'}),
     enrollments.countDocuments(activeInternshipFilter()),
-    submissions.countDocuments({status:'pending'}),enrollments.countDocuments({submissionStatus:'approved'}),
+    submissions.countDocuments({status:'pending'}),enrollments.countDocuments({internshipStatus:stages.complete}),
     tickets.countDocuments(pendingSupportFilter),reviews.aggregate([{$group:{_id:null,value:{$avg:'$rating'}}}]),
     series(users,'$createdAt','%Y-%m-%d'),series(enrollments,'$createdAt','%Y-%m'),
     domains.aggregate([...applicantCounts(),{$match:{applicantCount:{$gt:0}}},{$sort:{applicantCount:-1,domainName:1,_id:1}},{$limit:12},
@@ -508,7 +508,7 @@ const recent=(model:Model<Record<string,any>>,filter:Record<string,unknown>,fiel
   model.find(filter).select(fields).sort({[sort]:-1,_id:-1}).limit(recentLimit).lean();
 const applicationMetrics={
   applications:{},'pending-applications':{applicationStatus:'pending'},'approved-applications':{applicationStatus:'approved'},
-  'rejected-applications':{applicationStatus:'rejected'},'completed-internships':{submissionStatus:'approved'},
+  'rejected-applications':{applicationStatus:'rejected'},'completed-internships':{internshipStatus:stages.complete},
 };
 admin.get('/dashboard/:metric',async(req,res)=>{
   const metric=z.string().refine(value=>Object.hasOwn(dashboardCards,value),'Unknown overview metric').parse(req.params.metric) as DashboardCard;

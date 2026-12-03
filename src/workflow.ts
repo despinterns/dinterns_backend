@@ -47,7 +47,7 @@ export async function studentStats(userId:string){
     {$match:{userId: new (enrollments.base.Types.ObjectId)(String(userId))}},
     {$group:{_id:null,applied:{$sum:1},pending:{$sum:{$cond:[{$eq:['$applicationStatus','pending']},1,0]}},
       active:{$sum:{$cond:[{$in:['$internshipStatus',[stages.rules,stages.active,stages.reviewing,stages.revision]]},1,0]}},
-      completed:{$sum:{$cond:[{$eq:['$submissionStatus','approved']},1,0]}},
+      completed:{$sum:{$cond:[{$eq:['$internshipStatus',stages.complete]},1,0]}},
       unlocked:{$sum:{$cond:[{$eq:['$certificatePaymentStatus','paid']},1,0]}}}},
   ]);
   return counts[0]??{applied:0,pending:0,active:0,completed:0,unlocked:0};
@@ -139,17 +139,21 @@ student.get('/enrollments',async(req,res)=>{
   const page=z.coerce.number().int().min(1).max(10000).default(1).parse(req.query.page);
   const filter={userId:req.account._id};
   const [items,total]=await Promise.all([enrollments.find(filter).sort({createdAt:-1}).skip((page-1)*20).limit(20).lean(),enrollments.countDocuments(filter)]);
-  send(res,{items:items.map(row=>({...row,offerLetterUnlocked:offerLetterUnlocked(req.account,row)})),total,page,limit:20});
+  const visible=await Promise.all(items.map(async row=>{
+    const certificate=needsPaidCertificate(row)?await paidCertificate(row):null;
+    return {...row,...(certificate?{certificateStatus:certificate.status}:{}),offerLetterUnlocked:offerLetterUnlocked(req.account,row)};
+  }));
+  send(res,{items:visible,total,page,limit:20});
 });
 student.get('/enrollments/:id',async(req,res)=>{
   const row=await enrollment(req);
   const [history,certificate,payment,siteReviewSubmitted]=await Promise.all([
     submissions.find({enrollmentId:row._id}).sort({submissionVersion:-1}).lean(),
-    certificates.findOne({enrollmentId:row._id}).select('status issueDate certificateId documentVersion candidateName startDate endDate').lean(),
+    paidCertificate(row),
     payments.findOne({enrollmentId:row._id}).select('status amountInPaise').lean(),
     hasSiteReview(row.userId),
   ]);
-  send(res,{...row,history,certificate,payment,siteReviewSubmitted,
+  send(res,{...row,history,certificate,payment,siteReviewSubmitted,...(certificate?{certificateStatus:certificate.status}:{}),
     offerLetterUnlocked:offerLetterUnlocked(req.account,row),serverTime:dateNow()});
 });
 student.post('/telegram-click',async(req,res)=>{
@@ -260,10 +264,8 @@ function submissionTarget(row:Record<string,any>){
   return {_id:row._id,submissionVersion:row.submissionVersion,internshipStatus:{$in:submissionStages},taskDocumentAccessedAt:{$exists:true}};
 }
 
-export const internshipPaymentStage={$or:[
-  {internshipStatus:stages.payment,submissionStatus:'approved'},
-  {internshipStatus:{$in:submissionStages},'submissionDraft.taskLinks.0':{$exists:true},taskDocumentAccessedAt:{$exists:true}},
-],certificatePaymentStatus:{$nin:['paid','refunded']}};
+export const internshipPaymentStage={internshipStatus:stages.payment,submissionStatus:'approved',
+  certificatePaymentStatus:{$nin:['paid','refunded']}};
 
 export function submissionReceipt(payment:Record<string,any>){
   const originalAmountInPaise=payment.originalAmountInPaise??payment.amountInPaise;
@@ -271,17 +273,17 @@ export function submissionReceipt(payment:Record<string,any>){
     promoCode:payment.promoCode,testMode:payment.testMode};
 }
 
-// The caller's transaction commits the verified payment and submission together.
-export async function publishPaidSubmission(row:Record<string,any>,draft:SubmissionDraft,payment:Record<string,any>,verifiedCheckout=false){
+// Legacy captures may still submit a draft saved under the old checkout flow.
+export async function publishSubmission(row:Record<string,any>,draft:SubmissionDraft,payment?:Record<string,any>,verifiedCheckout=false){
   const filter={...submissionTarget(row),...(verifiedCheckout?{internshipStatus:row.internshipStatus}:openDeadline())};
   const updated=await enrollments.findOneAndUpdate(filter,{
-    $inc:{submissionVersion:1},$set:{internshipStatus:stages.reviewing,submissionStatus:'pending',certificatePaymentStatus:'paid'},
+    $inc:{submissionVersion:1},$set:{internshipStatus:stages.reviewing,submissionStatus:'pending',...(payment?{certificatePaymentStatus:'paid'}:{})},
     $unset:{submissionDraft:1,expiredAt:1,reapplyUntil:1,resumeStage:1},
   },{new:true});
   ensure(updated,409,'This internship is not ready for submission');
   const submission=await submissions.create({
     ...draft,enrollmentId:row._id,userId:row.userId,linkedinAlternative:row.linkedinAlternative,
-    submissionVersion:updated.submissionVersion,status:'pending',submittedAt:dateNow(),paymentReceipt:submissionReceipt(payment),
+    submissionVersion:updated.submissionVersion,status:'pending',submittedAt:dateNow(),...(payment?{paymentReceipt:submissionReceipt(payment)}:{}),
   });
   await enrollments.updateOne({_id:row._id},{$set:{latestSubmissionId:submission._id}});
   await notify(row.userId,'Submission received','Your projects are awaiting evaluation.',tracking(row._id));
@@ -300,17 +302,14 @@ student.post('/enrollments/:id/submissions',async(req,res)=>{
   const draft={certificateName,taskLinks,linkedinPostLink};
   const result=await transaction(async()=>{
     const payment=await payments.findOne({enrollmentId:row._id,userId:row.userId});
-    ensure(payment?.status!=='refunded',409,'This internship payment was refunded. Contact support for help.');
-    if(payment?.status==='paid')return await publishPaidSubmission(row,draft,payment);
-    const updated=await enrollments.findOneAndUpdate({...submissionTarget(row),...openDeadline(),certificatePaymentStatus:{$nin:['paid','refunded']}},{$set:{submissionDraft:draft}});
-    ensure(updated,409,'This internship is not ready for submission');
-    return null;
+    return publishSubmission(row,draft,payment?.status==='paid'?payment:undefined);
   });
-  if(result)send(res,result,201);
-  else send(res,{awaitingPayment:true});
+  send(res,result,201);
 });
 
 export async function issueCertificate(row:Record<string,any>,actorId:unknown){
+  const existing=await certificates.findOne({enrollmentId:row._id});
+  if(existing)return existing;
   const payment=await payments.findOne({enrollmentId:row._id,status:'paid'});
   const project=await submissions.findOne({_id:row.latestSubmissionId,status:'approved'});
   ensure(payment&&project&&row.startDate&&row.endDate,409,'Certificate requirements are incomplete');
@@ -318,13 +317,38 @@ export async function issueCertificate(row:Record<string,any>,actorId:unknown){
     domainName:row.domainName,startDate:row.startDate,endDate:row.endDate,issueDate:dateNow(),documentVersion:1,paymentId:payment._id,status:'issued',signatory:await signatory(),performance:project.performance};
   const certificate=await certificates.create(fields);
   await certificateVersions.create(fields);
-  await enrollments.updateOne({_id:row._id},{$set:{internshipStatus:stages.available,certificateStatus:'issued'}});
+  await enrollments.updateOne({_id:row._id},{$set:{certificateStatus:'issued'}});
   await notify(row.userId,'Certificate available','Your completion certificate is ready to download.',tracking(row._id));
   await queueMail(row.userId,'certificates','Your internship certificate is ready',{
-    lines:['Congratulations on completing your '+row.domainName+' internship. Your certificate and letter of recommendation are ready.','Certificate ID: '+certificate.certificateId],
+    lines:['Your '+row.domainName+' internship certificate is ready to download. Complete your reviews to unlock the letter of recommendation.','Certificate ID: '+certificate.certificateId],
     href:tracking(row._id),action:'View Internship Documents',
   });
   await audit(actorId,'certificate.issue',certificate._id);
+  return certificate;
+}
+
+function needsPaidCertificate(row:Record<string,any>){
+  return row.internshipStatus===stages.review&&row.submissionStatus==='approved'&&row.certificatePaymentStatus==='paid'&&
+    !['issued','revoked'].includes(row.certificateStatus)&&row.latestSubmissionId&&row.startDate&&row.endDate;
+}
+
+async function paidCertificate(row:Record<string,any>){
+  const fields='status issueDate certificateId documentVersion candidateName startDate endDate';
+  const existing=await certificates.findOne({enrollmentId:row._id}).select(fields).lean();
+  if(existing||!needsPaidCertificate(row))return existing;
+  // Materialize certificates for users who paid before the old review gate was removed.
+  await transaction(async()=>{
+    const current=await enrollments.findOneAndUpdate({_id:row._id,internshipStatus:stages.review,
+      submissionStatus:'approved',certificatePaymentStatus:'paid',certificateStatus:{$nin:['issued','revoked']}},
+      {$set:{certificateStatus:'issuing'}},{new:true});
+    if(current)await issueCertificate(current,current.userId);
+  });
+  return certificates.findOne({enrollmentId:row._id}).select(fields).lean();
+}
+
+async function unlockRecommendation(row:Record<string,any>){
+  await enrollments.updateOne({_id:row._id},{$set:{internshipStatus:stages.available}});
+  await notify(row.userId,'Letter of recommendation available','Download your letter of recommendation from your internship tracker.',tracking(row._id));
 }
 student.post('/enrollments/:id/review',async(req,res)=>{
   const input=programReviewForm.parse(req.body);
@@ -335,6 +359,7 @@ student.post('/enrollments/:id/review',async(req,res)=>{
     ensure(changed,409,'A verified certificate payment is required before submitting a review');
     await reviews.create({...input,text:input.experience,kind:'program',enrollmentId:row._id,userId:row.userId,displayName:row.applicationDetails.fullName,domainName:row.domainName,moderation:'pending'});
     await issueCertificate(row,req.account._id);
+    await unlockRecommendation(row);
   });
   send(res,{available:true},201);
 });
@@ -343,15 +368,17 @@ student.get(['/enrollments/:id/certificate','/enrollments/:id/recommendation-let
   requireDocumentHeader(req);
   const recommendation=req.path.endsWith('/recommendation-letter');
   const row=await enrollment(req);
+  if(recommendation)ensure(row.reviewSubmitted||row.reviewAssistance,404,'Complete both reviews to download your letter of recommendation');
+  else await paidCertificate(row);
   const certificate=await certificates.findOne({enrollmentId:row._id,status:'issued'}).lean();
-  ensure(certificate&&(row.reviewSubmitted||row.reviewAssistance),404,'A valid certificate is not available');
+  ensure(certificate,404,'A valid certificate is not available');
   const paid={_id:certificate.paymentId,enrollmentId:row._id,status:'paid'};
   ensure(await payments.exists(paid),404,'A valid certificate is not available');
   const pdf=await (recommendation?recommendationPdf:certificatePdf)(certificate);
   await transaction(async()=>{
     const stillValid=await certificates.exists({_id:certificate._id,status:'issued',documentVersion:certificate.documentVersion});
     ensure(stillValid&&await payments.exists(paid),409,'The certificate changed. Refresh before downloading');
-    if(!recommendation)await enrollments.updateOne({_id:row._id,internshipStatus:stages.available},{$set:{internshipStatus:stages.complete,completedAt:dateNow()}});
+    if(recommendation&&req.query.view!=='1')await enrollments.updateOne({_id:row._id,internshipStatus:stages.available},{$set:{internshipStatus:stages.complete,completedAt:dateNow()}});
     await audit(row.userId,recommendation?'recommendation.access':'certificate.access',certificate._id);
   });
   servePdf(req,res,pdf,recommendation?'DInterns-Letter-of-Recommendation':'DInterns-Certificate');
@@ -415,6 +442,7 @@ decisions.post('/applications/:id/review-assistance',async(req,res)=>{
     const row=await enrollments.findOneAndUpdate({_id:key(req),internshipStatus:stages.review,certificatePaymentStatus:'paid'},{$set:{reviewAssistance:{reason,actorId:req.account._id,at:dateNow()}}});
     ensure(row,409,'This enrollment is not eligible for review assistance');
     await issueCertificate(row,req.account._id);
+    await unlockRecommendation(row);
     await audit(req.account._id,'certificate.review_assistance',row._id,{reason});
   });
   send(res,{updated:true});
@@ -439,6 +467,7 @@ decisions.post('/submissions/:id/review',async(req,res)=>{
     const now=dateNow();
     const resumeWindow=input.decision!=='approved'&&row.deadlineAt&&row.deadlineAt<now?{deadlineAt:now}:{};
     await enrollments.updateOne({_id:row._id},{$set:{internshipStatus:outcome,submissionStatus:input.decision,...resumeWindow}});
+    if(outcome===stages.review)await issueCertificate(row,req.account._id);
     await notify(row.userId,outcome,input.feedback,tracking(row._id));
     await audit(req.account._id,'submission.'+input.decision,work._id);
   });

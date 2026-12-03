@@ -47,7 +47,7 @@ const schema = z.object({
 export const config = schema.parse(process.env);
 export const production = config.NODE_ENV === 'production';
 export const rulesVersion = '2026-11-28';
-export const policyVersion = '2026-11-27.3';
+export const policyVersion = '2026-12-03';
 export const razorpayConfigured = Boolean(config.RAZORPAY_KEY_ID && config.RAZORPAY_KEY_SECRET && config.RAZORPAY_WEBHOOK_SECRET);
 const payuTestBlocked = production && config.PAYU_ENV==='test' && config.FRONTEND_URL===config.PUBLIC_SITE_URL;
 export const payuConfigured = Boolean(config.PAYU_MERCHANT_KEY && config.PAYU_MERCHANT_SALT) && !payuTestBlocked;

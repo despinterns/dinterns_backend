@@ -75,7 +75,7 @@ async function remind(id:unknown,now:Date){
     const when=days===0?'today':days===1?'tomorrow':'in 2 days';
     await queueMail(row.userId,'internships','Your internship deadline is '+when,{
       lines:['Your '+row.domainName+' internship deadline is '+dateTime(row.deadlineAt)+'.',
-        'Submit your projects and complete payment before the deadline to send them for admin review.'],
+        'Submit your projects for free before the deadline to send them for admin review.'],
       href:tracking(row._id),action:'Open Internship Tracker',
     });
   });

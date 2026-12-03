@@ -322,32 +322,12 @@ test('student and admin lifecycle, protected documents, verified payments and ce
     await write(student.post(path+'/submissions')).send({...submitted,taskLinks:[submitted.taskLinks[0]]}).expect(400);
     await write(student.post(path+'/submissions')).send({...submitted,taskLinks:[submitted.taskLinks[0],submitted.taskLinks[0]]}).expect(400);
     await write(student.post(path+'/submissions')).send({...submitted,linkedinPostLink:'mailto:student@example.com'}).expect(400);
-    await write(student.post(path+'/submissions')).send(submitted).expect(200)
-      .expect(({body})=>assert.equal(body.data.awaitingPayment,true));
-    assert.equal(await models.submissions.countDocuments({enrollmentId:_id}),0);
-    assert.deepEqual((await student.get(path).expect(200)).body.data.submissionDraft.taskLinks,submitted.taskLinks);
-    const order=(await write(student.post('/api/payments/create-order')).send({enrollmentId:_id}).expect(200)).body.data;
-    assert.equal(order.orderId,'order_test');assert.equal(order.amountInPaise,9900);
-    const checkout={paymentId:order._id,razorpay_order_id:'order_test',razorpay_payment_id:'pay_known',razorpay_signature:sign(process.env.RAZORPAY_KEY_SECRET!,'order_test|pay_known')};
-    await write(student.post('/api/payments/verify')).send({...checkout,razorpay_signature:'0'.repeat(64)}).expect(400);
-    await write(other.post('/api/payments/verify')).send(checkout).expect(404);
-    await write(student.post('/api/payments/verify')).send(checkout).expect(200);
-    assert.equal((await student.get('/api/payments/'+order._id+'/status')).body.data.status,'failed');
-    assert.equal(await models.submissions.countDocuments({enrollmentId:_id}),0);
-    status='captured';amount=9800;
-    await write(student.post('/api/payments/verify')).send(checkout).expect(409);
-    amount=9900;
-    const event=JSON.stringify({event:'payment.captured',payload:{payment:{entity:{id:'pay_known'}}}});
-    await api.post('/api/payments/webhook').set('Content-Type','application/json').set('X-Razorpay-Signature',sign(secret,event)).send(event).expect(200);
-    await api.post('/api/payments/webhook').set('Content-Type','application/json').set('X-Razorpay-Signature',sign(secret,event)).send(event).expect(200);
-    assert.equal(await models.paymentEvents.countDocuments({eventId:'gateway:pay_known:captured:0'}),1);
-    assert.equal(await models.submissions.countDocuments({enrollmentId:_id}),1);
-    const {history:[first],submissionDraft,internshipStatus}= (await student.get(path).expect(200)).body.data;
-    assert.equal(submissionDraft,undefined);
-    assert.equal(internshipStatus,workflow.stages.reviewing);
+    const first=(await write(student.post(path+'/submissions')).send(submitted).expect(201)).body.data;
+    assert.equal(await models.payments.countDocuments({enrollmentId:_id}),0);
+    assert.equal(first.paymentReceipt,undefined);
     assert.deepEqual(first.taskLinks,submitted.taskLinks);
     assert.equal(first.linkedinPostLink,submitted.linkedinPostLink);
-    assert.equal(first.paymentReceipt.amountInPaise,9900);
+    await write(student.post('/api/payments/create-order')).send({enrollmentId:_id}).expect(409);
     await write(student.post(path+'/review')).send({rating:5,experience:'Waiting for approval.'}).expect(409);
     await write(student.post('/api/student/site-review')).send({rating:5,text:'This review is too early.'}).expect(409);
     await write(student.post(path+'/submissions')).send(submitted).expect(409);
@@ -357,21 +337,40 @@ test('student and admin lifecycle, protected documents, verified payments and ce
     const second=await write(student.post(path+'/submissions')).send(submitted).expect(201);
     await models.enrollments.updateOne({_id},{$set:{deadlineAt:new Date(Date.now()-60_000)}});
     assert.equal((await student.get(path).expect(200)).body.data.internshipStatus,workflow.stages.reviewing);
-    assert.deepEqual(second.body.data.paymentReceipt,first.paymentReceipt);
-    assert.equal(await models.payments.countDocuments({enrollmentId:_id}),1);
+    assert.equal(second.body.data.paymentReceipt,undefined);
     const approvedReview={decision:'approved',feedback:'Both repositories meet the criteria.',tasks:['Accepted','Accepted']};
     const reviewPath='/api/admin/submissions/'+second.body.data._id+'/review';
     await write(admin.post(reviewPath)).send(approvedReview).expect(400);
     await write(admin.post(reviewPath)).send({...approvedReview,performance:'Approved'}).expect(400);
     await write(admin.post(reviewPath)).send({...approvedReview,performance:'Excellent'}).expect(200);
     await internshipLifecycle.runInternshipSweep(new Date(),async()=>false);
+    assert.equal((await models.enrollments.findById(_id))?.internshipStatus,workflow.stages.payment);
+    await student.get(path+'/certificate').set('X-DInterns','web').expect(404);
+    const order=(await write(student.post('/api/payments/create-order')).send({enrollmentId:_id}).expect(200)).body.data;
+    assert.equal(order.orderId,'order_test');
+    assert.equal(order.amountInPaise,9900);
+    const checkout={paymentId:order._id,razorpay_order_id:'order_test',razorpay_payment_id:'pay_known',razorpay_signature:sign(process.env.RAZORPAY_KEY_SECRET!,'order_test|pay_known')};
+    await write(student.post('/api/payments/verify')).send({...checkout,razorpay_signature:'0'.repeat(64)}).expect(400);
+    await write(other.post('/api/payments/verify')).send(checkout).expect(404);
+    await write(student.post('/api/payments/verify')).send(checkout).expect(200);
+    assert.equal((await student.get('/api/payments/'+order._id+'/status')).body.data.status,'failed');
+    assert.equal(await models.certificates.countDocuments({enrollmentId:_id}),0);
+    status='captured';amount=9800;
+    await write(student.post('/api/payments/verify')).send(checkout).expect(409);
+    amount=9900;
+    const event=JSON.stringify({event:'payment.captured',payload:{payment:{entity:{id:'pay_known'}}}});
+    await api.post('/api/payments/webhook').set('Content-Type','application/json').set('X-Razorpay-Signature',sign(secret,event)).send(event).expect(200);
+    await api.post('/api/payments/webhook').set('Content-Type','application/json').set('X-Razorpay-Signature',sign(secret,event)).send(event).expect(200);
+    assert.equal(await models.paymentEvents.countDocuments({eventId:'gateway:pay_known:captured:0'}),1);
+    assert.equal(await models.certificates.countDocuments({enrollmentId:_id,status:'issued'}),1);
     assert.equal((await models.enrollments.findById(_id))?.internshipStatus,workflow.stages.review);
+    assert.equal((await models.submissions.findById(second.body.data._id))?.paymentReceipt.amountInPaise,9900);
     assert.equal((await models.evaluations.findOne({submissionId:second.body.data._id}))?.performance,'Excellent');
     assert.equal(await models.submissions.countDocuments({enrollmentId:_id}),2);
     const priorTerm=workflow.internshipTerm(new Date('2000-01-31T00:00:00Z'));
     assert.equal(priorTerm.endDate.toISOString(),'2000-02-29T00:00:00.000Z');
     assert.ok(term.endDate.getTime()>Date.now(),'The internship end date is still in the future');
-    assert.equal((await student.get('/api/student/dashboard').expect(200)).body.data.stats.completed,1);
+    assert.equal((await student.get('/api/student/dashboard').expect(200)).body.data.stats.completed,0);
     const rewardBefore=(await coordinator.get('/api/coordinator').expect(200)).body.data;
     assert.equal(rewardBefore.rewards,1);
     assert.equal(rewardBefore.financials.earnedPaise,990);
@@ -417,12 +416,12 @@ test('student and admin lifecycle, protected documents, verified payments and ce
     await api.get('/api/coordinator-policy').expect(200).expect(({body})=>assert.equal(body.data.rows[1].commissionPaise,261));
     assert.equal((await student.get(path)).body.data.internshipStatus,workflow.stages.review);
     await write(student.post('/api/payments/create-order')).send({enrollmentId:_id}).expect(409);
-    await student.get(path+'/certificate').set('X-DInterns','web').expect(404);
+    await student.get(path+'/certificate').set('X-DInterns','web').expect(200);
     await student.get(path+'/recommendation-letter').set('X-DInterns','web').expect(404);
     const programReview={rating:1,experience:'The project directions were unclear.',consent:true};
     await write(student.post(path+'/review')).send(programReview).expect(409);
     await write(student.post('/api/student/site-review')).send({rating:2,text:'The dashboard was easy to use.',consent:true}).expect(201);
-    await student.get(path+'/certificate').set('X-DInterns','web').expect(404);
+    await student.get(path+'/recommendation-letter').set('X-DInterns','web').expect(404);
     await write(student.post(path+'/review')).send(programReview).expect(201);
     const linkedInternshipId=await certificateVerificationId(student.get(path+'/certificate'),studentInternshipId,3);
     await other.get(path+'/certificate').set('X-DInterns','web').expect(404);
@@ -430,6 +429,7 @@ test('student and admin lifecycle, protected documents, verified payments and ce
     await other.get(path+'/recommendation-letter').set('X-DInterns','web').expect(404);
     await student.get(path+'/recommendation-letter?view=1').set('X-DInterns','web').expect('Content-Type',/application\/pdf/)
       .expect('Content-Disposition',/^inline; filename="DInterns-Letter-of-Recommendation\.pdf"$/).expect(200);
+    assert.equal((await models.enrollments.findById(_id))?.internshipStatus,workflow.stages.available);
     const verified=await write(api.post('/api/certificates/verify')).send({id:linkedInternshipId}).expect(200);
     assert.equal(verified.body.data.status,'issued');
     assert.equal(verified.body.data.email,undefined);
@@ -460,6 +460,8 @@ test('student and admin lifecycle, protected documents, verified payments and ce
     await student.get(path+'/certificate').set('X-DInterns','web').expect('Content-Type',/application\/pdf/).expect(200);
     await student.get(path+'/offer-letter').set('X-DInterns','web').expect('Content-Type',/application\/pdf/).expect(200);
     await student.get(path+'/recommendation-letter').set('X-DInterns','web').expect('Content-Type',/application\/pdf/).expect(200);
+    assert.equal((await models.enrollments.findById(_id))?.internshipStatus,workflow.stages.complete);
+    assert.equal((await student.get('/api/student/dashboard').expect(200)).body.data.stats.completed,1);
     const certificate=await models.certificates.findOne({certificateId:studentInternshipId});
     await write(admin.post('/api/admin/certificates/'+certificate!._id+'/revoke')).send({reason:'Correction requested.'}).expect(200);
     await student.get(path+'/recommendation-letter').set('X-DInterns','web').expect(404);
@@ -942,7 +944,7 @@ test('admin overview returns the latest ten permitted records and applications r
     ...Array.from({length:12},(_,index)=>({...base,userId:index<2?repeatedStudentId:new mongoose.Types.ObjectId(),studentInternshipId:'DI/PROGRESS/'+index,
       applicationDetails:{fullName:'Overview Fixture '+index},approvedAt:new Date(now+index*1000)})),
     {...base,studentInternshipId:'DI/PROGRESS/pay',applicationDetails:{fullName:'Overview Fixture Payment'},
-      submissionDraft:{taskLinks:['https://example.com/project']}},
+      internshipStatus:workflow.stages.payment,submissionStatus:'approved'},
     {...base,studentInternshipId:'DI/PROGRESS/expired',applicationDetails:{fullName:'Overview Fixture Expired'},deadlineAt:openedAt},
     {...base,studentInternshipId:'DI/PROGRESS/review',applicationDetails:{fullName:'Overview Fixture Review'},
       internshipStatus:workflow.stages.reviewing,deadlineAt:openedAt,submissionStatus:'pending'},
@@ -987,13 +989,17 @@ test('promo codes enforce audience, certificate type, expiry and usage cap, and 
   const enrolled=async(userId:unknown,number:string)=>models.enrollments.create({
     userId,studentInternshipId:'DI/PROMO/'+number,domainName:'Python',
     applicationDetails:{fullName:'Feature Student'},submissionStatus:'approved',internshipStatus:workflow.stages.payment,
+    ...workflow.internshipTerm(new Date()),
   });
   const internship=await enrolled(primary.row._id,'000001'),otherInternship=await enrolled(secondary.row._id,'000002');
   await models.enrollments.updateOne({_id:internship._id},{$unset:{submissionStatus:1},$set:{
     internshipStatus:workflow.stages.active,submissionVersion:0,totalTasks:4,minimumRequiredTasks:2,taskDocumentAccessedAt:new Date(),
   }});
-  await write(primary.agent.post('/api/student/enrollments/'+internship._id+'/submissions')).send({
+  const project=(await write(primary.agent.post('/api/student/enrollments/'+internship._id+'/submissions')).send({
     certificateName:'Feature Student',confirmed:true,taskLinks:['https://example.com/task1','https://example.com/task2'],linkedinPostLink:'https://example.com/offer',
+  }).expect(201)).body.data;
+  await write(admin.post('/api/admin/submissions/'+project._id+'/review')).send({
+    decision:'approved',feedback:'Both tasks passed.',tasks:['Accepted','Accepted'],performance:'Good',
   }).expect(200);
   await models.referrals.create({userId:primary.row._id,coordinatorId:new mongoose.Types.ObjectId(),revision:0});
   const expiryDate=new Date(Date.now()+86_400_000).toISOString().slice(0,10);
@@ -1007,7 +1013,8 @@ test('promo codes enforce audience, certificate type, expiry and usage cap, and 
   const free=await write(primary.agent.post('/api/payments/create-order')).send({enrollmentId:String(internship._id),promoCode:'FREE099'}).expect(200);
   assert.equal(free.body.data.status,'paid');
   assert.equal(free.body.data.amountInPaise,0);
-  assert.equal((await models.enrollments.findById(internship._id))?.internshipStatus,workflow.stages.reviewing);
+  assert.equal((await models.enrollments.findById(internship._id))?.internshipStatus,workflow.stages.review);
+  assert.ok(await models.certificates.exists({enrollmentId:internship._id,status:'issued'}));
   const submission=await models.submissions.findOne({enrollmentId:internship._id}).lean();
   assert.equal(submission?.paymentReceipt.promoCode,'FREE099');
   assert.equal(submission?.paymentReceipt.amountInPaise,0);

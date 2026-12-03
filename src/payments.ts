@@ -2,10 +2,9 @@ import {randomBytes,randomUUID} from 'node:crypto';
 import {Router,type Request,type Response} from 'express';
 import {z} from 'zod';
 import {config,paymentsConfigured,payuConfigured,razorpayConfigured} from './config.js';
-import {payments,paymentEvents,certificateDatePayments,enrollments,certificates,certificateVersions,examAttempts,examCertificates,examPayments,notifications,supersededPayuPayments,transaction,users} from './models.js';
+import {payments,paymentEvents,certificateDatePayments,enrollments,submissions,certificates,certificateVersions,examAttempts,examCertificates,examPayments,notifications,supersededPayuPayments,transaction,users} from './models.js';
 import {audit,date,duplicate,ensure,equal,hmac,HttpError,key,noStore,notify,oid,send} from './http.js';
-import {internshipPaymentStage,publishPaidSubmission,stages,tracking} from './workflow.js';
-import {openDeadline} from './internship-lifecycle.js';
+import {internshipPaymentStage,issueCertificate,publishSubmission,submissionReceipt,stages,tracking} from './workflow.js';
 import {hasSiteReview} from './review-workflow.js';
 import {creditReferral,paymentTestMode,reverseReferral} from './coordinators.js';
 import {certificateDateFeePaise,editableCertificate,reviseCertificate,sameDate,validateCertificateDates} from './certificate-edits.js';
@@ -96,21 +95,29 @@ async function settle(row:LocalPayment,result:GatewayPayment,eventId:string,acto
       if(current.status==='paid')return;
       if(result.status==='captured'){
         const enrollment=await enrollments.findOne({
-          _id:current.enrollmentId,userId:current.userId,...internshipPaymentStage,
-          $or:[...internshipPaymentStage.$or,{internshipStatus:stages.expired,resumeStage:{$in:[stages.active,stages.revision]},
-            'submissionDraft.taskLinks.0':{$exists:true},taskDocumentAccessedAt:{$exists:true}}],
+          _id:current.enrollmentId,userId:current.userId,certificatePaymentStatus:{$nin:['paid','refunded']},
+          $or:[
+            {internshipStatus:stages.payment,submissionStatus:'approved'},
+            {internshipStatus:{$in:[stages.active,stages.revision,stages.expired]},
+              'submissionDraft.taskLinks.0':{$exists:true},taskDocumentAccessedAt:{$exists:true}},
+            {internshipStatus:{$in:[stages.active,stages.reviewing,stages.revision,stages.denied,stages.expired]},
+              latestSubmissionId:{$exists:true}},
+          ],
         });
         ensure(enrollment,409,'This enrollment is not eligible for payment');
-        const legacyCheckout=enrollment.internshipStatus===stages.payment;
-        if(legacyCheckout){
-          await enrollments.updateOne({_id:enrollment._id},{$set:{internshipStatus:stages.review,certificatePaymentStatus:'paid'}});
-        }else{
-          await publishPaidSubmission(enrollment,enrollment.submissionDraft,current,true);
-        }
+        const approved=enrollment.internshipStatus===stages.payment;
+        const publishLegacyDraft=!approved&&enrollment.internshipStatus!==stages.reviewing&&Boolean(enrollment.submissionDraft?.taskLinks?.length);
         await payments.updateOne({_id:row._id},{$set:{gatewayOrderId:result.order_id,gatewayPaymentId:result.id,status:'paid',verifiedAt:new Date()}});
+        if(publishLegacyDraft){
+          await publishSubmission(enrollment,enrollment.submissionDraft,current,true);
+        }else{
+          await enrollments.updateOne({_id:enrollment._id},{$set:{certificatePaymentStatus:'paid',...(approved?{internshipStatus:stages.review}:{})}});
+          if(enrollment.latestSubmissionId)await submissions.updateOne({_id:enrollment.latestSubmissionId},{$set:{paymentReceipt:submissionReceipt(current)}});
+          if(approved)await issueCertificate(enrollment,actorId??row.userId);
+        }
         if(result.amount>0)await creditReferral({...current.toObject(),refundAmount:Math.max(refundAmount,current.refundAmount??0)},'internship');
-        await notify(row.userId,'Payment successful',legacyCheckout?'Submit your internship review to access your certificate.':'Your tasks have been submitted for admin review.',tracking(row.enrollmentId));
-        await paymentEmail(row,result,(legacyCheckout?'Internship certificate for ':'Internship submission for ')+row.domainName,tracking(row.enrollmentId));
+        await notify(row.userId,'Payment successful',approved?'Your internship certificate is ready to download.':publishLegacyDraft?'Your tasks have been submitted for admin review.':'Your payment is recorded and will count toward your certificate after approval.',tracking(row.enrollmentId));
+        await paymentEmail(row,result,'Internship certificate for '+row.domainName,tracking(row.enrollmentId));
         await audit(actorId??row.userId,'payment.reconcile',row._id,{gatewayPaymentId:result.id});
       }else if(result.status==='failed'&&current.status!=='failed'){
         await payments.updateOne({_id:row._id},{$set:{status:'failed'}});
@@ -218,18 +225,17 @@ async function reserveGatewayOrder(row:LocalPayment,collection:typeof payments){
   }
   return row;
 }
-function checkoutView(row:LocalPayment,account:Request['account'],submission=false){
+function checkoutView(row:LocalPayment,account:Request['account']){
   if(!isPayuOrder(row.gatewayOrderId))return {orderId:row.gatewayOrderId,keyId:config.RAZORPAY_KEY_ID};
-  const product=row.examId?'DInterns Skill Certificate':row.certificateRecordId?'DInterns Certificate Date Edit':submission?'DInterns Internship Task Submission':'DInterns Internship Certificate';
+  const product=row.examId?'DInterns Skill Certificate':row.certificateRecordId?'DInterns Certificate Date Edit':'DInterns Internship Certificate';
   return {provider:'payu',orderId:row.gatewayOrderId,...(row.status==='created'?{checkout:payuCheckout(row.gatewayOrderId,row.amountInPaise,product,account)}:{})};
 }
 export const paymentRoutes=Router();
-const checkoutDeadline=()=>({$and:[{$or:[{internshipStatus:stages.payment},...openDeadline().$or]}]});
 paymentRoutes.post('/promo/quote',async(req,res)=>{
   const {product,referenceId,code}=z.object({product:certificateProduct,referenceId:oid,code:promoCodeInput}).strict().parse(req.body);
   const userId=req.account._id;
   if(product==='internship'){
-    const eligible=await enrollments.exists({_id:referenceId,userId,...internshipPaymentStage,...checkoutDeadline()});
+    const eligible=await enrollments.exists({_id:referenceId,userId,...internshipPaymentStage});
     ensure(eligible,409,'This internship is not ready for payment');
     const filter={userId,enrollmentId:referenceId};
     const order=await payments.findOne(filter).lean();
@@ -246,10 +252,10 @@ paymentRoutes.post('/promo/quote',async(req,res)=>{
 paymentRoutes.post('/create-order',async(req,res)=>{
   const {enrollmentId,promoCode}=z.object({enrollmentId:oid,promoCode:promoCodeInput.optional()}).strict().parse(req.body);
   const eligibility={_id:enrollmentId,userId:req.account._id,...internshipPaymentStage};
-  // Legacy post-approval checkouts remain available after the submission deadline.
-  const checkoutFilter=()=>({...eligibility,...checkoutDeadline()});
-  const enrollment=await enrollments.findOne(checkoutFilter());
-  ensure(enrollment,409,'This internship is not ready for payment. Save your tasks or refresh your tracker.');
+  const enrollment=await enrollments.findOne(eligibility);
+  ensure(enrollment,409,'You can unlock your certificate after your tasks are approved.');
+  ensure(enrollment.startDate&&enrollment.endDate&&enrollment.latestSubmissionId&&await submissions.exists({_id:enrollment.latestSubmissionId,status:'approved'}),
+    409,'Certificate requirements are incomplete. Please contact support.');
   const filter={enrollmentId};
   const replacement=promoCode?await checkedPromoReplacement(await payments.findOne(filter),promoCode):undefined;
   let row:LocalPayment|null=await certificateOrder(payments,filter,{
@@ -262,8 +268,8 @@ paymentRoutes.post('/create-order',async(req,res)=>{
   if(row?.status==='paid')return send(res,paymentView(row));
   ensure(row&&row.status!=='refunded',409,'Payment has already been processed. Refresh your tracker');
   row=await reserveGatewayOrder(row,payments);
-  ensure(await enrollments.exists(checkoutFilter()),409,'The submission deadline has passed. Reapply from your tracker.');
-  send(res,{...paymentView(row),...checkoutView(row,req.account,enrollment.internshipStatus!==stages.payment)});
+  ensure(await enrollments.exists(eligibility),409,'Certificate eligibility changed. Refresh your tracker.');
+  send(res,{...paymentView(row),...checkoutView(row,req.account)});
 });
 const callback=z.object({paymentId:oid,razorpay_order_id:z.string().regex(/^order_[a-zA-Z\d]+$/),razorpay_payment_id:z.string().regex(/^pay_[a-zA-Z\d]+$/),razorpay_signature:z.string().regex(/^[a-f\d]{64}$/)}).strict();
 const dateEditRequest=z.object({enrollmentId:oid,startDate:date,endDate:date}).strict();
