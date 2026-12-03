@@ -7,7 +7,7 @@ import {audit,candidateName,duplicate,email,enrollmentCode,ensure,key,noStore,no
 import {accountView,type Account} from './auth.js';
 import {applicantCounts} from './participation.js';
 import {certificatePdf,offerPdf,recommendationPdf,servePdf} from './documents.js';
-import {changeCertificateName,reviseCertificate,shiftCalendarMonth} from './certificate-edits.js';
+import {changeCertificateName,reviseCertificate,shiftCalendarMonth,studentNameEditUsed} from './certificate-edits.js';
 import {fetchTask} from './storage.js';
 import {queueMail} from './email.js';
 import {hasSiteReview,programReviewForm} from './review-workflow.js';
@@ -153,7 +153,9 @@ student.get('/enrollments/:id',async(req,res)=>{
     payments.findOne({enrollmentId:row._id}).select('status amountInPaise').lean(),
     hasSiteReview(row.userId),
   ]);
-  send(res,{...row,history,certificate,payment,siteReviewSubmitted,...(certificate?{certificateStatus:certificate.status}:{}),
+  const nameEditUsed=Boolean(certificate&&await studentNameEditUsed(row._id,certificate.studentNameEditedAt));
+  if(certificate)delete certificate.studentNameEditedAt;
+  send(res,{...row,history,certificate,payment,siteReviewSubmitted,nameEditUsed,...(certificate?{certificateStatus:certificate.status}:{}),
     offerLetterUnlocked:offerLetterUnlocked(req.account,row),serverTime:dateNow()});
 });
 student.post('/telegram-click',async(req,res)=>{
@@ -212,7 +214,7 @@ student.get('/enrollments/:id/offer-letter',async(req,res)=>{
       });
       await enrollments.updateOne({_id:row._id},{$set:{offerLetterIssuedAt:now}});
     }
-    const certificate=await certificates.findOne({enrollmentId:row._id}).select('candidateName startDate endDate -_id').lean();
+    const certificate=await certificates.findOne({enrollmentId:row._id}).select('candidateName domainName startDate endDate -_id').lean();
     return {...letter.toObject(),...certificate};
   });
   const pdf=await offerPdf(data);
@@ -333,7 +335,7 @@ function needsPaidCertificate(row:Record<string,any>){
 }
 
 async function paidCertificate(row:Record<string,any>){
-  const fields='status issueDate certificateId documentVersion candidateName startDate endDate';
+  const fields='status issueDate certificateId documentVersion candidateName domainName startDate endDate studentNameEditedAt';
   const existing=await certificates.findOne({enrollmentId:row._id}).select(fields).lean();
   if(existing||!needsPaidCertificate(row))return existing;
   // Materialize certificates for users who paid before the old review gate was removed.

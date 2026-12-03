@@ -5,6 +5,13 @@ import {audit,candidateName,ensure,key,notify,send} from './http.js';
 import {queueMail} from './email.js';
 
 export const certificateDateFeePaise=1900;
+const studentNameCorrection='Student name correction';
+
+export async function studentNameEditUsed(enrollmentId:unknown,studentNameEditedAt?:Date){
+  return Boolean(studentNameEditedAt||await certificateVersions.exists({
+    enrollmentId,correctionReason:studentNameCorrection,reissuedBy:{$exists:false},
+  }));
+}
 
 export async function editableCertificate(enrollmentId:string,userId:string){
   const certificate=await certificates.findOne({enrollmentId,userId,status:'issued'});
@@ -31,9 +38,10 @@ export function validateCertificateDates(startDate:Date,endDate:Date){
 
 export async function reviseCertificate(certificate:Awaited<ReturnType<typeof editableCertificate>>,
   changes:{candidateName?:string;startDate?:Date;endDate?:Date;performance?:CertificatePerformance},reason:string,reference?:string,actorId?:string){
-  const { _id,createdAt,updatedAt,revokedAt,revocationReason,...previous }=certificate.toObject();
+  const { _id,createdAt,updatedAt,revokedAt,revocationReason,studentNameEditedAt,...previous }=certificate.toObject();
   const revised={...changes,issueDate:changes.endDate??certificate.issueDate,documentVersion:certificate.documentVersion+1,correctionReason:reason};
-  const result=await certificates.updateOne({_id,status:'issued',documentVersion:certificate.documentVersion},{$set:revised});
+  const nameEdit=!actorId&&changes.candidateName&&reason===studentNameCorrection?{studentNameEditedAt:new Date()}:{};
+  const result=await certificates.updateOne({_id,status:'issued',documentVersion:certificate.documentVersion},{$set:{...revised,...nameEdit}});
   ensure(result.modifiedCount,409,'The certificate changed. Refresh and try again.');
   await certificateVersions.updateOne({enrollmentId:certificate.enrollmentId,documentVersion:certificate.documentVersion,status:'issued'},{$set:{status:'superseded'}});
   await certificateVersions.create({...previous,...revised});
@@ -45,9 +53,13 @@ export async function reviseCertificate(certificate:Awaited<ReturnType<typeof ed
 
 export async function changeCertificateName(req:Request,res:Response){
   const input=z.object({candidateName}).strict().parse(req.body);
-  await transaction(async()=>{
+  const updated=await transaction(async()=>{
     const certificate=await editableCertificate(key(req),req.account._id);
-    if(certificate.candidateName!==input.candidateName)await reviseCertificate(certificate,input,'Student name correction');
+    if(certificate.candidateName===input.candidateName)return false;
+    ensure(!await studentNameEditUsed(certificate.enrollmentId,certificate.studentNameEditedAt),409,
+      'You have already used your free name change. Contact support for another correction.');
+    await reviseCertificate(certificate,input,studentNameCorrection);
+    return true;
   });
-  send(res,{updated:true});
+  send(res,{updated});
 }
