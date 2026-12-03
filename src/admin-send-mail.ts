@@ -1,7 +1,8 @@
 import {Router} from 'express';
 import {z} from 'zod';
 import {config} from './config.js';
-import {mailConfigured,sendMail,sendMailBatch} from './email.js';
+import {sendMail,sendMailBatch} from './email.js';
+import {mailRouteAvailable} from './mail-routing.js';
 import {email,ensure,escaped,noStore,oid,send,string} from './http.js';
 import {enrollments,examAttempts,users} from './models.js';
 import {stages} from './workflow.js';
@@ -70,7 +71,7 @@ adminSendMail.post('/recipient',async(req,res)=>{
     ]),
   ]);
   send(res,{email:user.email,name:user.fullName,internships:internships.map(internshipInfo),exams:exams.map(examInfo),
-    mailConfigured,aiConfigured:Boolean(config.GEMINI_API_KEY)});
+    mailConfigured:await mailRouteAvailable('info'),aiConfigured:Boolean(config.GEMINI_API_KEY)});
 });
 
 adminSendMail.post('/draft',async(req,res)=>{
@@ -114,7 +115,7 @@ adminSendMail.post('/draft',async(req,res)=>{
 
 adminSendMail.post('/',async(req,res)=>{
   const input=contextFields.extend({...draftFields.shape,requestId:z.uuid()}).strict().parse(req.body);
-  ensure(mailConfigured,503,'Email sending is not configured');
+  ensure(await mailRouteAvailable('info'),503,'Email sending is not configured');
   const user=await recipient(input.email);
   if(input.activity)await activityFor(user._id,input.activity);
   const result=await sendMail({sender:'info',to:user.email,subject:input.subject,mail:{
@@ -126,7 +127,7 @@ adminSendMail.post('/',async(req,res)=>{
 
 adminSendMail.post('/batch',async(req,res)=>{
   const input=draftFields.extend({recipients:contexts,requestId:z.uuid()}).strict().parse(req.body);
-  ensure(mailConfigured,503,'Email sending is not configured');
+  ensure(await mailRouteAvailable('info'),503,'Email sending is not configured');
   const recipients=await Promise.all(input.recipients.map(resolveContext));
   const lines=input.message.split(/\r?\n\s*\r?\n/);
   const result=await sendMailBatch(recipients.map(({user})=>({

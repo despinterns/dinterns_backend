@@ -20,6 +20,7 @@ import {adminSendMail} from './admin-send-mail.js';
 import {adminCoordinators,rewardPaise} from './coordinators.js';
 import {internshipProgress,progressStages,type ProgressStage} from './admin-internship-progress.js';
 import {applicantCounts,examTakerCounts} from './participation.js';
+import {adminMailRouting} from './mail-routing.js';
 
 export const admin=Router();
 admin.use('/coordinators',adminCoordinators);
@@ -27,6 +28,7 @@ admin.use('/coordinator-commission',adminCommission);
 admin.use('/activity',adminActivity);
 admin.use('/promos',adminPromos);
 admin.use('/send-mail',adminSendMail);
+admin.use('/settings/mail',adminMailRouting);
 admin.use('/payments',adminPayments);
 admin.use(decisions,adminCommunication);
 function filters(req:Request, search:string[], statusKey='status', domainKey?:string, dateKey='createdAt'){

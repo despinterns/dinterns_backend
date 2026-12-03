@@ -30,8 +30,9 @@ export const emailOtps=collection('email_otps',{
 });
 emailOtps.schema.index({email:1,purpose:1},{unique:true});
 export const emailOutbox=collection('email_outbox',{
-  sender:String,to:String,subject:String,mail:Mixed,status:String,nextAt:Date,attempts:Number,firstAt:Date,
+  sender:String,to:String,subject:String,mail:Mixed,status:String,nextAt:Date,attempts:Number,firstAt:Date,provider:String,category:String,
 });
+export const mailRoutingSettings=collection('mail_routing_settings',{_id:String,routes:Mixed,revision:Number});
 emailOutbox.schema.index({status:1,nextAt:1});
 emailOutbox.schema.index({status:1,updatedAt:1});
 export const supportMailThreads=collection('support_mail_threads',{
@@ -190,7 +191,7 @@ export const referralRewards=collection('coordinator_rewards',{
 });
 referralRewards.schema.index({coordinatorId:1,testMode:1,earnedAt:1});
 export const coordinatorPayouts=collection('coordinator_payouts',{
-  coordinatorId:Id,month:String,testMode:Boolean,amountPaise:Number,reference:String,recordedBy:Id,upiId:String,recipientName:String,college:String,emailTo:String,emailStatus:String,emailNextAt:Date,emailAttempts:Number,emailFirstAt:Date,
+  coordinatorId:Id,month:String,testMode:Boolean,amountPaise:Number,reference:String,recordedBy:Id,upiId:String,recipientName:String,college:String,emailTo:String,emailStatus:String,emailNextAt:Date,emailAttempts:Number,emailFirstAt:Date,emailProvider:String,
 });
 coordinatorPayouts.schema.index({coordinatorId:1,testMode:1,createdAt:-1});
 coordinatorPayouts.schema.index({emailStatus:1,emailNextAt:1});

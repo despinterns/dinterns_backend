@@ -30,18 +30,18 @@ after(async()=>{
   await mongo?.stop();
 });
 
-test('payouts open on the fourth of the following month in IST and allow late recording',()=>{
+test('payouts open on the third of the following month in IST and allow late recording',()=>{
   assert.equal(payoutWindow('2026-11',indiaDate(new Date('2026-11-30T18:29:59Z'))),false);
   assert.equal(payoutWindow('2026-11','2026-12-01'),false);
-  assert.equal(payoutWindow('2026-11',indiaDate(new Date('2026-12-03T18:29:59Z'))),false);
-  assert.equal(payoutWindow('2026-11',indiaDate(new Date('2026-12-03T18:30:00Z'))),true);
+  assert.equal(payoutWindow('2026-11',indiaDate(new Date('2026-12-02T18:29:59Z'))),false);
+  assert.equal(payoutWindow('2026-11',indiaDate(new Date('2026-12-02T18:30:00Z'))),true);
   assert.equal(payoutWindow('2026-11','2026-12-04'),true);
   assert.equal(payoutWindow('2026-11','2026-12-05'),true);
 });
 
 test('payout access, staff permissions, allocations and private PDF history work end to end',async t=>{
   const now=new Date();
-  const nextMonth=new Date(Date.UTC(now.getUTCFullYear(),now.getUTCMonth()+1,4,12));
+  const nextMonth=new Date(Date.UTC(now.getUTCFullYear(),now.getUTCMonth()+1,3,12));
   const month=indiaDate(new Date(Date.UTC(now.getUTCFullYear(),now.getUTCMonth(),15))).slice(0,7);
   t.mock.timers.enable({apis:['Date'],now:nextMonth});
   const app=createApp(),manager=supertest.agent(app),otherAdmin=supertest.agent(app),employee=supertest.agent(app);
@@ -115,7 +115,7 @@ test('payout access, staff permissions, allocations and private PDF history work
   await models.audits.create({action:'payment.refund',targetId:String(previous._id),metadata:{refundAmount:200},createdAt:previousDate});
   const current=indiaDate(nextMonth).slice(0,7);
   await models.examPayments.create({...meta,amountInPaise:2900,verifiedAt:nextMonth});
-  await manager.get(base+'/schedule').expect(200).expect({data:{activeMonth:month,currentMonth:current,payOn:current+'-04'}});
+  await manager.get(base+'/schedule').expect(200).expect({data:{activeMonth:month,currentMonth:current,payOn:current+'-03'}});
   await manager.get(base+'/months/'+current).expect(200).expect(({body})=>{
     assert.equal(body.data.report.gross,2900);
     assert.equal(body.data.activeMonth,month);

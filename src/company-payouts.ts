@@ -106,7 +106,7 @@ async function payoutSchedule(){
 async function requirePayoutMonth(month:string){
   const {activeMonth}=await payoutSchedule();
   ensure(month===activeMonth,409,'Finish and archive the active payout month before processing the next one');
-  ensure(payoutWindow(month),409,'Payouts open on the 4th of the following month (IST)');
+  ensure(payoutWindow(month),409,'Payouts open on '+payoutDate(month)+' (IST)');
 }
 
 function outstanding(report:PayoutReport,transfers=report.transfers){

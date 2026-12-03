@@ -10,7 +10,7 @@ import {audit,candidateName,duplicate,email,ensure,equal,hmac,mobile,noStore,pas
 
 import {attributeReferral,inviteCode} from './coordinators.js';
 import {checkEmailOtp,consumeEmailOtp,issueEmailOtp} from './email-otp.js';
-import {mailConfigured} from './email.js';
+import {mailRouteAvailable} from './mail-routing.js';
 
 export type Account = {_id: string; role:'student'|'coordinator'|'admin'|'employee'; employeePages?:string[]; fullName:string; email:string; mobileNumber:string; emailVerified:boolean; mobileVerified:boolean; sessionVersion:number; createdAt:Date; officialTelegramClickedAt?:Date};
 declare global {namespace Express {interface Request {account:Account; sessionId:string;}}}
@@ -164,7 +164,7 @@ authentication.post('/change-password',limited,auth,async(req,res)=>{
 const resetBinding=(user:{_id:unknown;sessionVersion:number})=>String(user._id)+':'+user.sessionVersion;
 authentication.post('/password-reset/otp',limited,async(req,res)=>{
   const input=z.object({email}).strict().parse(req.body);
-  ensure(mailConfigured,503,'Password reset email is temporarily unavailable');
+  ensure(await mailRouteAvailable('passwordReset'),503,'Password reset email is temporarily unavailable');
   const user=await users.findOne({email:input.email,accountStatus:'active'}).select('_id sessionVersion').lean();
   noStore(res);send(res,{accepted:true});
   if(user)void issueEmailOtp('reset',input.email,resetBinding({_id:user._id,sessionVersion:user.sessionVersion})).catch(()=>console.warn('Password reset email could not be prepared'));

@@ -4,7 +4,8 @@ import {z} from 'zod';
 import {config} from './config.js';
 import {emailOutbox,supportMailMessages,supportMailThreads,transaction} from './models.js';
 import {audit,duplicate,ensure,equal,escaped,HttpError,key,oid,send,string} from './http.js';
-import {mailConfigured,queueAddressMail} from './email.js';
+import {queueAddressMail} from './email.js';
+import {mailRouteAvailable} from './mail-routing.js';
 
 const mailboxes=['contact@dinterns.online','support@dinterns.online'] as const;
 const mailbox=z.enum(mailboxes);
@@ -123,7 +124,9 @@ adminSupportMails.get('/',async(req,res)=>{
     supportMailThreads.countDocuments(filter),
   ]);
   send(res,{items,total,page:query.page,limit,inboundKeyConfigured:Boolean(config.RESEND_INBOUND_API_KEY),
-    receivingConfigured:Boolean(config.RESEND_INBOUND_API_KEY&&config.RESEND_WEBHOOK_SECRET),sendingConfigured:mailConfigured});
+    receivingConfigured:Boolean(config.RESEND_INBOUND_API_KEY&&config.RESEND_WEBHOOK_SECRET),
+    sendingConfigured:query.mailbox?await mailRouteAvailable(query.mailbox===mailboxes[0]?'contact':'support'):
+      await mailRouteAvailable('contact')||await mailRouteAvailable('support')});
 });
 adminSupportMails.post('/import',async(req,res)=>{
   const {after}=z.object({after:providerId.optional()}).strict().parse(req.body);
@@ -159,12 +162,13 @@ adminSupportMails.patch('/:id/read',async(req,res)=>{
   send(res,{updated:true});
 });
 adminSupportMails.post('/:id/reply',async(req,res)=>{
-  ensure(mailConfigured,503,'Reply email is not configured');
   const {body}=z.object({body:string(1,10000)}).strict().parse(req.body);
   const threadId=key(req);
   const id=await transaction(async()=>{
     const thread=await supportMailThreads.findById(threadId);
     ensure(thread,404,'Email thread not found');
+    const sender=thread.mailbox===mailboxes[0]?'contact':'support';
+    ensure(await mailRouteAvailable(sender),503,'Reply email is not configured for this mailbox');
     const incoming=await supportMailMessages.findOne({threadId,direction:'incoming'}).sort({sentAt:-1,_id:-1});
     const recipient=mailboxAddress(thread.contact);
     ensure(incoming&&recipient,409,'There is no reply address for this thread');
@@ -174,7 +178,7 @@ adminSupportMails.post('/:id/reply',async(req,res)=>{
     const headers=incoming?.messageId?{
       'In-Reply-To':incoming.messageId,References:[...new Set([...(incoming.references??[]),incoming.messageId])].slice(-15).join(' '),
     }:undefined;
-    const queued=await queueAddressMail(recipient,thread.mailbox===mailboxes[0]?'contact':'support',subject,{lines:[body],headers,threadMessage:String(message._id)});
+    const queued=await queueAddressMail(recipient,sender,subject,{lines:[body],headers,threadMessage:String(message._id)});
     await supportMailMessages.updateOne({_id:message._id},{$set:{outboxId:queued._id}});
     await supportMailThreads.updateOne({_id:threadId},{$set:{lastAt:now,preview:body.replace(/\s+/g,' ').slice(0,180)}});
     await audit(req.account._id,'support_mail.reply',message._id,{threadId});

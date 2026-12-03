@@ -14,7 +14,7 @@ export function adjacentPayoutMonth(month:string,offsetMonths:1|-1){
   const [year,index]=month.split('-').map(Number);
   return new Date(Date.UTC(year,index-1+offsetMonths,1)).toISOString().slice(0,7);
 }
-export function payoutDate(month:string){return adjacentPayoutMonth(month,1)+'-04';}
+export function payoutDate(month:string){return adjacentPayoutMonth(month,1)+'-03';}
 export function payoutWindow(month:string,today=indiaDate()){
   return today>=payoutDate(month);
 }

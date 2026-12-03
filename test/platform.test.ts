@@ -13,7 +13,9 @@ Object.assign(process.env,{
   NODE_ENV:'test',MONGODB_URI:'mongodb://127.0.0.1:27017/dinterns',JWT_SECRET:'test-access-key-with-at-least-32-characters',
   JWT_REFRESH_SECRET:'test-refresh-key-with-at-least-32-characters',FRONTEND_URL:origin,PUBLIC_SITE_URL:'https://dinterns.online',
   CLOUDINARY_CLOUD_NAME:'test-cloud',CLOUDINARY_API_KEY:'test-key',CLOUDINARY_API_SECRET:'test-secret',
-  RESEND_API_KEY:'re_test_dinterns_local_fixture',RESEND_INBOUND_API_KEY:'re_test_inbox_fixture',
+  RESEND_API_KEY:'re_test_dinterns_local_fixture',RESEND_INBOUND_API_KEY:'re_test_inbox_fixture',BREVO_API_KEY:'brevo-test-fixture',
+  MAIL_PROVIDERS_JSON:JSON.stringify([{id:'relay',name:'Test relay',adapter:'resend',url:'https://mail.example.com/emails',keyEnv:'MAIL_PROVIDER_RELAY_KEY'}]),
+  MAIL_PROVIDER_RELAY_KEY:'relay-test-fixture',
   GEMINI_API_KEY:'gemini-test-fixture',GEMINI_MAIL_MODEL:'gemini-3.5-flash-lite',
   RESEND_WEBHOOK_SECRET:'whsec_'+Buffer.from('test-resend-signing-secret').toString('base64'),
   RAZORPAY_KEY_ID:'rzp_test_integration',RAZORPAY_KEY_SECRET:'local-payment-signature-key',RAZORPAY_WEBHOOK_SECRET:secret,
@@ -26,11 +28,23 @@ const internshipLifecycle=await import('../src/internship-lifecycle.js');
 const {deliverNextEmail}=await import('../src/email.js');
 const {creditReferral}=await import('../src/coordinators.js');
 const realFetch=globalThis.fetch;
-const delivered:Array<{from:string;to:string[];subject:string;text:string;html:string;headers?:Record<string,string>;tags?:{name:string;value:string}[]}>=[];
+const delivered:Array<{from:string;to:string[];subject:string;text:string;html:string;provider:'resend'|'brevo';headers?:Record<string,string>;tags?:{name:string;value:string}[]}>=[];
+const brevoUrl='https://api.brevo.com/v3/smtp/email';
+type BrevoTestMail={sender:{name:string;email:string};to:{email:string}[];subject:string;textContent:string;htmlContent:string};
+function readBrevoMail(mail:BrevoTestMail){
+  return {from:mail.sender.name+' <'+mail.sender.email+'>',to:mail.to.map(recipient=>recipient.email),
+    subject:mail.subject,text:mail.textContent,html:mail.htmlContent,provider:'brevo' as const};
+}
 globalThis.fetch=async(input,options)=>{
   if(String(input)==='https://api.resend.com/emails'){
-    delivered.push(JSON.parse(String(options?.body)));
+    delivered.push({...JSON.parse(String(options?.body)),provider:'resend'});
     return Response.json({id:'test-email'});
+  }
+  if(String(input)===brevoUrl){
+    assert.equal(new Headers(options?.headers).get('api-key'),'brevo-test-fixture');
+    const email=JSON.parse(String(options?.body));
+    delivered.push(readBrevoMail(email));
+    return Response.json({messageId:'brevo-test-email'},{status:201});
   }
   return realFetch(input,options);
 };
@@ -628,6 +642,11 @@ test('transactional email uses branded senders, escaped content and the requeste
     assert.ok(delivered.some(mail=>mail.from.includes(sender+'@dinterns.online')),sender+' email missing');
   }
   const reply=delivered.find(mail=>mail.from.includes('info@')&&mail.subject.startsWith('Reply to DInterns ticket'))!;
+  assert.equal(reply.provider,'resend');
+  for(const sender of ['verifyotp','support','internships','certificates','payments']){
+    assert.ok(delivered.filter(mail=>mail.from.includes(sender+'@')).every(mail=>
+      mail.provider===(['verifyotp','support'].includes(sender)?'resend':'brevo')));
+  }
   assert.match(reply.html,/&lt;script&gt;ignored&lt;\/script&gt;/);
   assert.match(reply.html,/res\.cloudinary\.com\/rrglr4rn\/image\/upload\/v1795752873\/logo\.png/);
   assert.ok(delivered.some(mail=>mail.subject==='Your DInterns offer letter is ready'));
@@ -1075,12 +1094,16 @@ test('admin direct mail looks up recipient activities, suggests editable text an
         {text:JSON.stringify({subject:'Internship follow-up',message:'Thank you for completing the internship.'})},
       ]}}]});
     }
-    if(String(url)==='https://api.resend.com/emails/batch'){
-      const emails=JSON.parse(String(options?.body));
-      batches.push({key:new Headers(options?.headers).get('Idempotency-Key')??'',emails});
-      return Response.json({data:emails.map((_:unknown,index:number)=>({id:'batch-'+index}))});
+    if(String(url)===brevoUrl){
+      const mail=JSON.parse(String(options?.body));
+      assert.match(mail.headers.idempotencyKey,/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/);
+      if(Array.isArray(mail.messageVersions)){
+        const emails=mail.messageVersions.map((version:BrevoTestMail)=>readBrevoMail({...version,sender:mail.sender}));
+        batches.push({key:mail.headers.idempotencyKey,emails});
+        return Response.json({messageIds:emails.map((_:unknown,index:number)=>'batch-'+index)},{status:201});
+      }
+      sentKeys.push(mail.headers.idempotencyKey);
     }
-    if(String(url)==='https://api.resend.com/emails')sentKeys.push(new Headers(options?.headers).get('Idempotency-Key')??'');
     return previousFetch(url,options);
   };
   try{
@@ -1097,6 +1120,7 @@ test('admin direct mail looks up recipient activities, suggests editable text an
     assert.equal(sentKeys[0],sentKeys[1]);
     const mail=delivered.at(-1)!;
     assert.equal(mail.from,'DInterns <info@dinterns.online>');
+    assert.equal(mail.provider,'brevo');
     assert.deepEqual(mail.to,[address]);
     assert.ok(mail.text.includes('Hi '+target.row.fullName));
     assert.ok(mail.html.includes('&lt;Python&gt;'));
@@ -1327,4 +1351,40 @@ test('confirmed account deletion removes owned records and releases promo slots 
   const updatedPromo=await models.promos.findById(promo._id);
   assert.equal(updatedPromo?.used,0);
   assert.deepEqual(updatedPromo?.userIds.map(String),[String(unrelated.row._id)]);
+});
+test('admins can change mail routing and register a compatible provider through environment settings',async()=>{
+  const path='/api/admin/settings/mail';
+  await student.get(path).expect(403);
+  const initial=(await admin.get(path).expect(200)).body.data;
+  assert.equal(initial.routes.verify,'resend');
+  assert.equal(initial.routes.payments,'brevo');
+  assert.deepEqual(initial.providers.find((provider:{id:string})=>provider.id==='relay'),{id:'relay',name:'Test relay',available:true});
+  assert.ok(!JSON.stringify(initial).includes('relay-test-fixture'));
+  await write(admin.patch(path)).send({revision:initial.revision,routes:{...initial.routes,info:'unknown'}}).expect(400);
+  await write(admin.patch(path)).send({revision:initial.revision,routes:{info:'relay'}}).expect(400);
+  const routes=Object.fromEntries(initial.categories.map((category:{id:string})=>[category.id,'relay']));
+  const {queueAddressMail}=await import('../src/email.js');
+  const {issueEmailOtp}=await import('../src/email-otp.js');
+  const queued=await queueAddressMail('routing@example.com','info','Queued before routing change',{lines:['Routing test']},'support');
+  await write(admin.patch(path)).send({revision:initial.revision,routes}).expect(200);
+  await write(admin.patch(path)).send({revision:initial.revision,routes:initial.routes}).expect(409);
+  const previousFetch=globalThis.fetch,subjects:string[]=[];
+  globalThis.fetch=async(input,options)=>{
+    if(String(input)!=='https://mail.example.com/emails')return previousFetch(input,options);
+    assert.equal(new Headers(options?.headers).get('authorization'),'Bearer relay-test-fixture');
+    const mail=JSON.parse(String(options?.body));
+    subjects.push(mail.subject);
+    return Response.json({id:'relay-message'});
+  };
+  try{
+    await issueEmailOtp('reset','routing@example.com');
+    await models.emailOutbox.updateOne({_id:queued._id},{$set:{nextAt:new Date(0)}});
+    await deliverNextEmail();
+    assert.deepEqual(subjects,['Reset your DInterns password','Queued before routing change']);
+    assert.equal((await models.emailOutbox.findById(queued._id))?.provider,'relay');
+    assert.equal((await models.emailOutbox.findById(queued._id))?.status,'sent');
+  }finally{
+    globalThis.fetch=previousFetch;
+    await models.mailRoutingSettings.deleteOne({_id:'main'});
+  }
 });

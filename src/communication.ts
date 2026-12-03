@@ -112,10 +112,10 @@ export async function replyTicket(req:Request){
       if(row.userId){
         const href='/student/support?record='+row._id;
         await notify(row.userId,'Support ticket reply',row.subject,href);
-        await queueMail(row.userId,sender??'support',subject,{lines:[row.subject,content],href,action:'View Support Ticket'});
+        await queueMail(row.userId,sender??'support',subject,{lines:[row.subject,content],href,action:'View Support Ticket'},'support');
       }else{
         await queueAddressMail(row.email,sender??'support',subject,{name:row.studentName,lines:[row.subject,content,
-          'For follow-up, email support@dinterns.online and include ticket '+row.ticketId+'.']});
+          'For follow-up, email support@dinterns.online and include ticket '+row.ticketId+'.']},'contact');
       }
       await audit(req.account._id,'support.reply',row._id);
     }
