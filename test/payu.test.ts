@@ -20,6 +20,9 @@ const {createApp}=await import('../src/app.js');
 const models=await import('../src/models.js');
 const {stages,internshipTerm}=await import('../src/workflow.js');
 const {payuCheckout}=await import('../src/payu.js');
+const {config}=await import('../src/config.js');
+const {labStorage}=await import('../src/lab-storage.js');
+const {initialLabs}=await import('../src/lab-curriculum.js');
 const app=createApp(),api=supertest(app),student=supertest.agent(app);
 const write=(path:string)=>student.post(path).set('Origin',origin).set('X-DInterns','web');
 const postForm=(path:string,fields:Record<string,string>)=>api.post(path).type('form').send(fields);
@@ -31,6 +34,7 @@ const results=new Map<string,Result>();
 const refunds=new Map<string,Record<string,{mihpayid:string;amt:string;status:string;action:string}>>();
 const realFetch=globalThis.fetch;
 let replset:MongoMemoryReplSet|undefined;
+let labsReplset:MongoMemoryReplSet|undefined;
 let userId:mongoose.Types.ObjectId;
 
 before(async()=>{
@@ -72,6 +76,7 @@ after(async()=>{
     await mongoose.disconnect();
   }
   await replset?.stop();
+  await labsReplset?.stop();
 });
 
 function callback(fields:Fields,status='success'){
@@ -97,6 +102,25 @@ function verifyFields(data:{provider:string;orderId:string;checkout:{action:stri
 function providerResult(fields:Fields,payId:string,unmappedstatus='captured',amt=fields.amount){
   results.set(fields.txnid,{txnid:fields.txnid,mihpayid:payId,amt,status:unmappedstatus==='captured'?'success':'failure',unmappedstatus});
 }
+
+test('PayU checkout charges the Senior fee and its verified return unlocks the correct lab',async()=>{
+  if(!replset)labsReplset=await MongoMemoryReplSet.create({replSet:{count:1},binary:{version:'7.0.24'}});
+  config.MONGODB_URI2=(replset??labsReplset)!.getUri();
+  const {students}=await labStorage();
+  const labAttemptId=new mongoose.Types.ObjectId();
+  const definition=initialLabs[2];
+  await students.create({_id:userId,revision:1,active:{_id:labAttemptId,definition,accepted:true,level:2,finished:false,draft:definition.tasks[2].starter,submissions:{}}});
+  const order=(await write('/api/payments/virtual-lab/order').send({labAttemptId}).expect(200)).body.data;
+  const fields=verifyFields(order,'49.00');
+  assert.match(fields.productinfo,/Virtual Lab/);
+  assert.equal((await student.get('/api/student/virtual-labs').expect(200)).body.data.active.locked,true);
+  providerResult(fields,'6200990');
+  const response=await postForm(returnPath,callback(fields)).expect(303);
+  assert.equal(new URL(response.headers.location).pathname,'/student/virtual-labs');
+  assert.equal(new URL(response.headers.location).searchParams.get('paymentId'),order._id);
+  await postForm(webhook,callback(fields)).expect(200);
+  assert.equal((await student.get('/api/student/virtual-labs').expect(200)).body.data.active.locked,false);
+});
 
 async function enrollment(code:string){
   const row=await models.enrollments.create({
@@ -132,6 +156,64 @@ test('internship payment requires a valid callback and matching captured amount,
   await api.post(webhook).send(refund).expect(200);
   assert.equal((await models.payments.findById(data._id))?.status,'refunded');
   assert.ok(await models.certificates.exists({enrollmentId:row._id,status:'revoked'}));
+});
+
+test('the ₹129 internship plan issues one private Virtual Lab promo and revokes it after a full refund',async()=>{
+  const row=await enrollment('DI/PY/000019');
+  const plan={enrollmentId:String(row._id),plan:'certificate-lab'};
+  await write('/api/payments/create-order').send({...plan,promoCode:'PROMO99'}).expect(400);
+  const order=(await write('/api/payments/create-order').send(plan).expect(200)).body.data;
+  const fields=verifyFields(order,'129.00');
+  assert.equal(order.plan,'certificate-lab');
+  assert.equal(await models.promos.countDocuments({bundlePaymentId:order._id}),0);
+  await write('/api/payments/create-order').send({...plan,plan:'certificate'}).expect(409);
+  providerResult(fields,'6200190');
+  await postForm(webhook,callback(fields)).expect(200);
+  await postForm(webhook,callback(fields)).expect(200);
+  assert.equal(await models.promos.countDocuments({bundlePaymentId:order._id}),1);
+  const checkout=await models.payments.findById(order._id).orFail();
+  const code=checkout.labPromoCode;
+  assert.match(code,/^[A-Z0-9]{7}$/);
+  const promo=await models.promos.findOne({code}).orFail();
+  assert.equal(promo.maxUsers,1);
+  assert.equal(promo.percent,100);
+  assert.deepEqual(promo.userIds.map(String),[String(userId)]);
+  assert.equal((await student.get('/api/student/enrollments/'+row._id).expect(200)).body.data.labPromo.code,code);
+
+  const {students}=await labStorage();
+  const definition=initialLabs.find(lab=>lab.slug==='ui-ux-design')!;
+  async function eligibleLab(owner:mongoose.Types.ObjectId){
+    const _id=new mongoose.Types.ObjectId();
+    await students.updateOne({_id:owner},{$set:{active:{_id,definition,accepted:true,level:2,finished:false,draft:definition.tasks[2].starter,submissions:{}}},$inc:{revision:1}},{upsert:true});
+    return _id;
+  }
+  const attempt=await eligibleLab(userId);
+  const other=supertest.agent(app);
+  const guest=await models.users.create({fullName:'Other Student',email:'other-payu-student@example.com',mobileNumber:'+919812345601',
+    passwordHash:await bcrypt.hash('HostedCheckout!123',4),emailVerified:true});
+  const writeOther=(path:string)=>other.post(path).set('Origin',origin).set('X-DInterns','web');
+  await writeOther('/api/auth/login').send({identifier:guest.email,password:'HostedCheckout!123'}).expect(200);
+  const otherAttempt=await eligibleLab(guest._id);
+  await writeOther('/api/payments/virtual-lab/order').send({labAttemptId:otherAttempt,promoCode:code}).expect(400);
+  const quote=(await write('/api/payments/promo/quote').send({product:'virtual-lab',referenceId:attempt,code}).expect(200)).body.data;
+  assert.equal(quote.amountInPaise,0);
+  const redeem=(await write('/api/payments/virtual-lab/order').send({labAttemptId:attempt,promoCode:code}).expect(200)).body.data;
+  assert.equal(redeem.status,'paid');
+  assert.equal(redeem.amountInPaise,0);
+  assert.equal(String((await models.labPayments.findById(redeem._id))?.bundlePaymentId),order._id);
+  const labId='DI/LAB/0123456789ABCDEF1234';
+  await models.labCertificates.create({attemptId:attempt,userId,paymentId:redeem._id,certificateId:labId,
+    candidateName:'Maya Kumar',domainName:definition.title,hours:6,issueDate:new Date(),status:'issued',testMode:true});
+  assert.equal((await write('/api/certificates/verify').send({id:labId}).expect(200)).body.data.status,'issued');
+  const replacement=await eligibleLab(userId);
+  await write('/api/payments/virtual-lab/order').send({labAttemptId:replacement,promoCode:code}).expect(409);
+
+  refunds.set('6200190',{bundleRefund:{mihpayid:'6200190',amt:'129.00',status:'success',action:'refund'}});
+  await api.post(webhook).send({action:'refund',merchantTxnId:fields.txnid,key:merchantKey,mihpayid:'6200190',status:'success',amt:'129.00'}).expect(200);
+  assert.ok((await models.promos.findById(promo._id))?.revokedAt);
+  assert.equal((await models.labPayments.findById(redeem._id))?.status,'refunded');
+  assert.equal((await write('/api/certificates/verify').send({id:labId}).expect(200)).body.data.status,'revoked');
+  await write('/api/payments/promo/quote').send({product:'virtual-lab',referenceId:replacement,code}).expect(400);
 });
 
 test('already-paid internships unlock their certificate without a second checkout or a review',async()=>{

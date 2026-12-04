@@ -2,15 +2,16 @@ import {randomBytes,randomUUID} from 'node:crypto';
 import {Router,type Request,type Response} from 'express';
 import {z} from 'zod';
 import {config,paymentsConfigured,payuConfigured,razorpayConfigured} from './config.js';
-import {payments,paymentEvents,certificateDatePayments,enrollments,submissions,certificates,certificateVersions,examAttempts,examCertificates,examPayments,notifications,supersededPayuPayments,transaction,users} from './models.js';
+import {payments,paymentEvents,certificateDatePayments,enrollments,submissions,certificates,certificateVersions,examAttempts,examCertificates,examPayments,labCertificates,labPayments,notifications,supersededPayuPayments,transaction,users} from './models.js';
 import {audit,date,duplicate,ensure,equal,hmac,HttpError,key,noStore,notify,oid,send} from './http.js';
 import {internshipPaymentStage,issueCertificate,publishSubmission,submissionReceipt,stages,tracking} from './workflow.js';
 import {hasSiteReview} from './review-workflow.js';
 import {creditReferral,paymentTestMode,reverseReferral} from './coordinators.js';
 import {certificateDateFeePaise,editableCertificate,reviseCertificate,sameDate,validateCertificateDates} from './certificate-edits.js';
-import {certificateOrder,certificateProduct,promoCodeInput,promoQuote,type PromoReplacement} from './promos.js';
+import {certificateOrder,certificateProduct,internshipPlan,issueInternshipLabPromo,promoCodeInput,promoQuote,revokeInternshipLabPromo,type PromoReplacement} from './promos.js';
 import {paymentAmount,queueMail} from './email.js';
 import {authenticatePayuCallback,payuCheckout,payuRefundWebhook,payuTransactionId,requirePayu,verifiedPayuRefunds,verifyPayuPayment} from './payu.js';
+import {payableLab,requireVirtualLabsAvailable,withLabCheckout} from './lab-storage.js';
 
 type GatewayPayment={id:string;order_id:string;amount:number;currency:string;status:string;amount_refunded?:number};
 type GatewayOrder={id:string;amount:number;currency:string;status:string;receipt:string};
@@ -85,6 +86,7 @@ async function settle(row:LocalPayment,result:GatewayPayment,eventId:string,acto
         await audit(actorId??row.userId,'payment.refund',row._id,{gatewayPaymentId:result.id,refundAmount});
         if(full){
           await reverseReferral(current);
+          if(current.plan==='certificate-lab')await revokeInternshipLabPromo(current._id);
           await enrollments.updateOne({_id:row.enrollmentId},{$set:{certificatePaymentStatus:'refunded',certificateStatus:'revoked'}});
           const certificate=await certificates.findOneAndUpdate({enrollmentId:row.enrollmentId,status:'issued'},{$set:{status:'revoked',revokedAt:new Date(),revocationReason:'Payment refunded'}},{new:true});
           if(certificate) await certificateVersions.updateOne({enrollmentId:row.enrollmentId,documentVersion:certificate.documentVersion},{$set:{status:'revoked',revokedAt:certificate.revokedAt,revocationReason:certificate.revocationReason}});
@@ -108,6 +110,7 @@ async function settle(row:LocalPayment,result:GatewayPayment,eventId:string,acto
         const approved=enrollment.internshipStatus===stages.payment;
         const publishLegacyDraft=!approved&&enrollment.internshipStatus!==stages.reviewing&&Boolean(enrollment.submissionDraft?.taskLinks?.length);
         await payments.updateOne({_id:row._id},{$set:{gatewayOrderId:result.order_id,gatewayPaymentId:result.id,status:'paid',verifiedAt:new Date()}});
+        const labCode=await issueInternshipLabPromo(current);
         if(publishLegacyDraft){
           await publishSubmission(enrollment,enrollment.submissionDraft,current,true);
         }else{
@@ -117,6 +120,7 @@ async function settle(row:LocalPayment,result:GatewayPayment,eventId:string,acto
         }
         if(result.amount>0)await creditReferral({...current.toObject(),refundAmount:Math.max(refundAmount,current.refundAmount??0)},'internship');
         await notify(row.userId,'Payment successful',approved?'Your internship certificate is ready to download.':publishLegacyDraft?'Your tasks have been submitted for admin review.':'Your payment is recorded and will count toward your certificate after approval.',tracking(row.enrollmentId));
+        if(labCode)await notify(row.userId,'Your Virtual Lab promo is ready','Your internship tracker has your personal promo for one Virtual Lab Senior unlock.',tracking(row.enrollmentId));
         await paymentEmail(row,result,'Internship certificate for '+row.domainName,tracking(row.enrollmentId));
         await audit(actorId??row.userId,'payment.reconcile',row._id,{gatewayPaymentId:result.id});
       }else if(result.status==='failed'&&current.status!=='failed'){
@@ -142,7 +146,7 @@ async function reconcile(row:LocalPayment,actorId?:string){
   if(selected) await paymentSettlement(row)(row,selected,'gateway:'+selected.id+':'+selected.status+':'+(selected.amount_refunded??0),actorId);
   return selected?.status;
 }
-const paymentSettlement=(row:LocalPayment)=>row.examId?settleExamPayment:row.certificateRecordId?settleDateEdit:settle;
+const paymentSettlement=(row:LocalPayment)=>row.labAttemptId?settleLabPayment:row.examId?settleExamPayment:row.certificateRecordId?settleDateEdit:settle;
 async function reconcilePayu(row:LocalPayment,transactionId:string,actorId?:string){
   ensure(row.testMode===(config.PAYU_ENV==='test'),409,'This order belongs to a different PayU environment');
   const payment=await verifyPayuPayment(transactionId);
@@ -172,8 +176,8 @@ export async function checkoutStillAuthorized(row:LocalPayment){
   return authorized;
 }
 export function paymentView(row:LocalPayment){
-  const {_id,enrollmentId,amountInPaise,currency,status,verifiedAt,refundAmount,refundedAt,promoCode,originalAmountInPaise}=row;
-  return {_id,enrollmentId,amountInPaise,currency,status,verifiedAt,refundAmount,refundedAt,promoCode,originalAmountInPaise};
+  const {_id,enrollmentId,amountInPaise,currency,status,verifiedAt,refundAmount,refundedAt,promoCode,originalAmountInPaise,plan,labPromoCode}=row;
+  return {_id,enrollmentId,amountInPaise,currency,status,verifiedAt,refundAmount,refundedAt,promoCode,originalAmountInPaise,plan,labPromoCode};
 }
 async function completeFreeOrder(row:LocalPayment,collection:typeof payments,actorId:string){
   const id='promo_'+row._id;
@@ -216,7 +220,7 @@ async function reserveGatewayOrder(row:LocalPayment,collection:typeof payments){
       ensure(attempt.modifiedCount,409,'Another request is handling this order');
     }
     const order=existing??await gateway<GatewayOrder>('/orders',{
-      amount:row.amountInPaise,currency:row.currency,receipt,notes:row.examId?{examId:String(row.examId)}:{enrollmentId:String(row.enrollmentId)},
+      amount:row.amountInPaise,currency:row.currency,receipt,notes:row.labAttemptId?{labAttemptId:String(row.labAttemptId)}:row.examId?{examId:String(row.examId)}:{enrollmentId:String(row.enrollmentId)},
     });
     ensure(order.amount===row.amountInPaise&&order.currency===row.currency,502,'Gateway returned an unexpected order amount');
     const registered=await collection.findOneAndUpdate({_id:row._id,leaseToken},{$set:{gatewayOrderId:order.id,status:'pending'},$unset:{lease:1,leaseToken:1}},{new:true});
@@ -227,13 +231,22 @@ async function reserveGatewayOrder(row:LocalPayment,collection:typeof payments){
 }
 function checkoutView(row:LocalPayment,account:Request['account']){
   if(!isPayuOrder(row.gatewayOrderId))return {orderId:row.gatewayOrderId,keyId:config.RAZORPAY_KEY_ID};
-  const product=row.examId?'DInterns Skill Certificate':row.certificateRecordId?'DInterns Certificate Date Edit':'DInterns Internship Certificate';
+  const product=row.labAttemptId?'DInterns Virtual Lab Senior Level':row.examId?'DInterns Skill Certificate':row.certificateRecordId?'DInterns Certificate Date Edit':
+    row.plan==='certificate-lab'?'DInterns Internship Certificate and Virtual Lab':'DInterns Internship Certificate';
   return {provider:'payu',orderId:row.gatewayOrderId,...(row.status==='created'?{checkout:payuCheckout(row.gatewayOrderId,row.amountInPaise,product,account)}:{})};
 }
 export const paymentRoutes=Router();
 paymentRoutes.post('/promo/quote',async(req,res)=>{
   const {product,referenceId,code}=z.object({product:certificateProduct,referenceId:oid,code:promoCodeInput}).strict().parse(req.body);
   const userId=req.account._id;
+  if(product==='virtual-lab'){
+    await requireVirtualLabsAvailable();
+    await payableLab(userId,referenceId);
+    const filter={userId,labAttemptId:referenceId,testMode:paymentTestMode()};
+    const order=await labPayments.findOne(filter).lean();
+    const replacement=await checkedPromoReplacement(order,code);
+    return send(res,await promoQuote(code,product,userId,replacement?await labPayments.findOne(filter).lean():order,replacement));
+  }
   if(product==='internship'){
     const eligible=await enrollments.exists({_id:referenceId,userId,...internshipPaymentStage});
     ensure(eligible,409,'This internship is not ready for payment');
@@ -250,17 +263,20 @@ paymentRoutes.post('/promo/quote',async(req,res)=>{
   return send(res,await promoQuote(code,product,userId,replacement?await examPayments.findOne(filter).lean():order,replacement));
 });
 paymentRoutes.post('/create-order',async(req,res)=>{
-  const {enrollmentId,promoCode}=z.object({enrollmentId:oid,promoCode:promoCodeInput.optional()}).strict().parse(req.body);
+  const {enrollmentId,promoCode,plan}=z.object({enrollmentId:oid,promoCode:promoCodeInput.optional(),plan:internshipPlan.optional()}).strict().parse(req.body);
   const eligibility={_id:enrollmentId,userId:req.account._id,...internshipPaymentStage};
   const enrollment=await enrollments.findOne(eligibility);
   ensure(enrollment,409,'You can unlock your certificate after your tasks are approved.');
   ensure(enrollment.startDate&&enrollment.endDate&&enrollment.latestSubmissionId&&await submissions.exists({_id:enrollment.latestSubmissionId,status:'approved'}),
     409,'Certificate requirements are incomplete. Please contact support.');
   const filter={enrollmentId};
-  const replacement=promoCode?await checkedPromoReplacement(await payments.findOne(filter),promoCode):undefined;
+  const current=await payments.findOne(filter);
+  const selected=plan??current?.plan??'certificate';
+  ensure(!current||(current.plan??'certificate')===selected,409,'This enrollment already has a checkout for a different plan. Continue with that plan.');
+  const replacement=promoCode&&selected==='certificate'?await checkedPromoReplacement(current,promoCode):undefined;
   let row:LocalPayment|null=await certificateOrder(payments,filter,{
     userId:req.account._id,studentInternshipId:enrollment.studentInternshipId,candidateName:enrollment.applicationDetails.fullName,
-    domainName:enrollment.domainName,currency:'INR',status:'created',testMode:paymentTestMode(),
+    domainName:enrollment.domainName,currency:'INR',status:'created',testMode:paymentTestMode(),plan:selected,
   },'internship',promoCode,replacement);
   if(row.promoId&&row.amountInPaise===0)return send(res,paymentView(await completeFreeOrder(row,payments,req.account._id)));
   ensure(paymentsConfigured,503,'Certificate payments are currently unavailable');
@@ -272,6 +288,75 @@ paymentRoutes.post('/create-order',async(req,res)=>{
   send(res,{...paymentView(row),...checkoutView(row,req.account)});
 });
 const callback=z.object({paymentId:oid,razorpay_order_id:z.string().regex(/^order_[a-zA-Z\d]+$/),razorpay_payment_id:z.string().regex(/^pay_[a-zA-Z\d]+$/),razorpay_signature:z.string().regex(/^[a-f\d]{64}$/)}).strict();
+async function settleLabPayment(row:LocalPayment,result:GatewayPayment,eventId:string,actorId?:string){
+  try{
+    await transaction(async()=>{
+      const current=await labPayments.findById(row._id);
+      ensure(current,404,'Virtual Lab payment not found');
+      compatible(current,result);
+      if(await recordSupersededPayment(current,result))return;
+      if(current.status==='refunded'||await paymentEvents.exists({eventId}))return;
+      await paymentEvents.create({eventId,paymentId:row._id,type:result.status});
+      if(!appliesToCurrentOrder(current,result)||(current.gatewayPaymentId&&current.gatewayPaymentId!==result.id))return;
+      const fullRefund=result.status==='refunded'||(result.amount_refunded??0)>=current.amountInPaise&&current.amountInPaise>0;
+      const refundAmount=fullRefund?current.amountInPaise:result.amount_refunded??0;
+      if(refundAmount>(current.refundAmount??0)){
+        await labPayments.updateOne({_id:row._id},{$set:{refundAmount,refundedAt:new Date(),...(fullRefund?{status:'refunded',gatewayPaymentId:result.id}:{})}});
+        if(fullRefund)await labCertificates.updateMany({paymentId:current._id},{$set:{status:'revoked'}});
+        await audit(actorId??row.userId,'lab.payment_refund',row._id,{refundAmount});
+        if(fullRefund)return;
+      }
+      if(current.status==='paid')return;
+      if(result.status==='failed'||result.status==='authorized'){
+        await labPayments.updateOne({_id:row._id},{$set:{status:result.status==='failed'?'failed':'pending'}});
+        return;
+      }
+      if(result.status!=='captured')return;
+      await labPayments.updateOne({_id:row._id},{$set:{status:'paid',verifiedAt:new Date(),gatewayOrderId:result.order_id,gatewayPaymentId:result.id}});
+      await paymentEmail(row,result,'Senior Developer access for '+row.domainName,'/student/virtual-labs');
+      await notify(row.userId,'Senior Developer unlocked','Open your Virtual Lab workspace to continue.','/student/virtual-labs');
+      await audit(actorId??row.userId,'lab.payment',row._id,{gatewayPaymentId:result.id});
+    });
+  }catch(error){if(!duplicate(error,'eventId'))throw error;}
+}
+
+paymentRoutes.post('/virtual-lab/order',async(req,res)=>{
+  await requireVirtualLabsAvailable();
+  const {labAttemptId,promoCode}=z.object({labAttemptId:oid,promoCode:promoCodeInput.optional()}).strict().parse(req.body);
+  const userId=req.account._id;
+  const response=await withLabCheckout(userId,labAttemptId,async lab=>{
+    const filter={labAttemptId,userId,testMode:paymentTestMode()};
+    const replacement=promoCode?await checkedPromoReplacement(await labPayments.findOne(filter),promoCode):undefined;
+    let row:LocalPayment|null=await certificateOrder(labPayments,filter,{candidateName:req.account.fullName,domainName:lab.definition.title,currency:'INR',status:'created'},'virtual-lab',promoCode,replacement);
+    if(row.promoId&&row.amountInPaise===0)return paymentView(await completeFreeOrder(row,labPayments,userId));
+    if(row.gatewayOrderId&&row.status!=='paid'){
+      await reconcile(row,userId);
+      row=await labPayments.findById(row._id);
+    }
+    ensure(row&&row.status!=='refunded',409,'This Senior payment was refunded. Contact support to reopen checkout');
+    if(row.status==='paid')return paymentView(row);
+    row=await reserveGatewayOrder(row,labPayments);
+    return {...paymentView(row),...checkoutView(row,req.account)};
+  });
+  send(res,response);
+});
+
+paymentRoutes.post('/virtual-lab/verify',async(req,res)=>{
+  const input=callback.parse(req.body);
+  const row=await labPayments.findOne({_id:input.paymentId,userId:req.account._id,testMode:paymentTestMode()});
+  ensure(row,404,'Virtual Lab payment not found');
+  ensure(row.gatewayOrderId===input.razorpay_order_id&&equal(input.razorpay_signature,hmac(config.RAZORPAY_KEY_SECRET,row.gatewayOrderId+'|'+input.razorpay_payment_id)),400,'Payment signature could not be verified');
+  const result=await gateway<GatewayPayment>('/payments/'+input.razorpay_payment_id);
+  await settleLabPayment(row,result,'gateway:'+result.id+':'+result.status+':'+(result.amount_refunded??0),req.account._id);
+  send(res,paymentView((await labPayments.findById(row._id))!));
+});
+
+paymentRoutes.post('/virtual-lab/:id/reconcile',async(req,res)=>{
+  const row=await labPayments.findOne({_id:key(req),userId:req.account._id,testMode:paymentTestMode()});
+  ensure(row,404,'Virtual Lab payment not found');
+  await reconcile(row,req.account._id);
+  send(res,paymentView((await labPayments.findById(row._id))!));
+});
 const dateEditRequest=z.object({enrollmentId:oid,startDate:date,endDate:date}).strict();
 
 async function settleDateEdit(row:LocalPayment,result:GatewayPayment,eventId:string,actorId?:string){
@@ -490,7 +575,7 @@ paymentRoutes.post('/:id/reconcile',async(req,res)=>{
 });
 export async function adminReconcile(req:Request,res:Response){
   const id=key(req);
-  for(const collection of [payments,examPayments,certificateDatePayments]){
+  for(const collection of [payments,examPayments,certificateDatePayments,labPayments]){
     const row=await collection.findById(id);
     if(!row)continue;
     await reconcile(row,req.account._id);
@@ -507,7 +592,7 @@ export async function adminReconcile(req:Request,res:Response){
 
 async function findPayuOrder(transactionId:string){
   const filter={payuOrderIds:transactionId};
-  return await payments.findOne(filter)??await certificateDatePayments.findOne(filter)??await examPayments.findOne(filter);
+  return await payments.findOne(filter)??await certificateDatePayments.findOne(filter)??await examPayments.findOne(filter)??await labPayments.findOne(filter);
 }
 
 async function reconcilePayuRefund(row:LocalPayment,transactionId:string,paymentId:string,actorId?:string){
@@ -562,7 +647,7 @@ export async function payuReturn(req:Request,res:Response){
     // The webhook or an authenticated retry can reconcile a delayed provider response.
     if(!(error instanceof HttpError)||error.status!==502)throw error;
   }
-  const target=new URL(row.examId?'/skill-certification/attempts/'+row.attemptId:tracking(row.enrollmentId),config.FRONTEND_URL);
+  const target=new URL(row.labAttemptId?'/student/virtual-labs':row.examId?'/skill-certification/attempts/'+row.attemptId:tracking(row.enrollmentId),config.FRONTEND_URL);
   target.searchParams.set('paymentReturn','payu');
   if(!row.examId){
     target.searchParams.set('paymentId',String(row._id));
@@ -587,7 +672,7 @@ export async function webhook(req:Request,res:Response){
       ? entity.data
       : await gateway<GatewayPayment>('/payments/'+paymentId.data);
     const correction=await certificateDatePayments.findOne({gatewayOrderId:payment.order_id});
-    const row=correction??await payments.findOne({gatewayOrderId:payment.order_id})??await examPayments.findOne({gatewayOrderId:payment.order_id});
+    const row=correction??await payments.findOne({gatewayOrderId:payment.order_id})??await examPayments.findOne({gatewayOrderId:payment.order_id})??await labPayments.findOne({gatewayOrderId:payment.order_id});
     ensure(row,503,'Waiting for order registration');
     await paymentSettlement(row)(row,payment,'gateway:'+payment.id+':'+payment.status+':'+(payment.amount_refunded??0));
   }

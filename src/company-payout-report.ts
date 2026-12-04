@@ -1,6 +1,6 @@
 import {z} from 'zod';
 import {string,oid} from './http.js';
-import {audits,certificateDatePayments,coordinatorPayouts,examPayments,payments,referralRewards,users} from './models.js';
+import {audits,certificateDatePayments,coordinatorPayouts,examPayments,labPayments,payments,referralRewards,users} from './models.js';
 import {upiAddress} from './employees.js';
 
 export const payoutMonth=z.string().regex(/^20\d\d-(0[1-9]|1[0-2])$/,'Choose a valid month');
@@ -71,6 +71,7 @@ const sources=[
   ['Internship certificates',payments,'payment.refund'],
   ['Skill certificates',examPayments,'exam.payment_refund'],
   ['Certificate date edits',certificateDatePayments,'certificate.date_edit_refund'],
+  ['Virtual Lab Senior access',labPayments,'lab.payment_refund'],
 ] as const;
 async function revenueFor(month:string,taxBps:number,gstBps:number){
   const {start,end}=monthBounds(month),range={$gte:start,$lt:end};

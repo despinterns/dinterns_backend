@@ -101,6 +101,7 @@ export const certificateVersions = collection('certificate_versions',{...certFie
 certificateVersions.schema.index({enrollmentId:1,documentVersion:1},{unique:true});
 export const payments = collection('payments',{
   ...promoFields,
+  plan:String, labPromoCode:String,
   enrollmentId:{type:Id,unique:true},userId:{type:Id,index:true},studentInternshipId:String,candidateName:String,domainName:String,
   gatewayOrderId:{type:String,unique:true,sparse:true},gatewayPaymentId:{type:String,unique:true,sparse:true},
   payuOrderIds:{type:[String],default:undefined,index:true,sparse:true},
@@ -115,6 +116,19 @@ export const certificateDatePayments=collection('certificate_date_payments',{
 });
 certificateDatePayments.schema.index({enrollmentId:1,active:1},{unique:true,partialFilterExpression:{active:true}});
 export const paymentEvents = collection('payment_events',{eventId:{type:String,unique:true},paymentId:Id,type:String});
+export const labPayments=collection('lab_payments',{
+  ...promoFields,labAttemptId:Id,userId:{type:Id,index:true},candidateName:String,domainName:String,testMode:Boolean,
+  bundlePaymentId:{type:Id,index:true,sparse:true},
+  gatewayOrderId:{type:String,unique:true,sparse:true},gatewayPaymentId:{type:String,unique:true,sparse:true},
+  payuOrderIds:{type:[String],default:undefined,index:true,sparse:true},
+  amountInPaise:Number,currency:String,status:String,verifiedAt:Date,lease:Date,leaseToken:String,orderAttemptAt:Date,refundedAt:Date,refundAmount:Number,
+});
+labPayments.schema.index({labAttemptId:1,userId:1,testMode:1},{unique:true});
+export const labCertificates=collection('virtual_lab_certificates',{
+  attemptId:{type:Id,unique:true},userId:{type:Id,index:true},paymentId:Id,certificateId:{type:String,unique:true},
+  candidateName:String,domainName:String,hours:Number,issueDate:Date,status:String,testMode:Boolean,
+});
+export const labDeletionJobs=collection('lab_deletion_jobs',{});
 export const supersededPayuPayments=collection('superseded_payu_payments',{
   _id:String,paymentId:Id,gatewayPaymentId:String,amountInPaise:Number,refundAmount:Number,testMode:Boolean,
 });
@@ -178,7 +192,7 @@ audits.schema.index({action:1,targetId:1,createdAt:1});
 export const adminSectionReads=collection('admin_section_reads',{adminId:Id,section:String,seenThrough:Date});
 adminSectionReads.schema.index({adminId:1,section:1},{unique:true});
 export const settings = collection('platform_settings',{key:{type:String,unique:true},signatory:String,reviewTime:String,referralRewardPaise:Number,showPublicReviews:Boolean,
-  showProgramReviews:Boolean,coordinatorCommission:Mixed,adminActivitySince:Date});
+  showProgramReviews:Boolean,virtualLabsMaintenance:Boolean,coordinatorCommission:Mixed,adminActivitySince:Date});
 export const coordinatorApplications=collection('coordinator_applications',{
   userId:{type:Id,unique:true},fullName:String,email:String,mobileNumber:String,college:String,collegeKey:String,city:String,
   branch:String,year:String,motivation:String,status:{type:String,index:true},feedback:String,reviewedBy:Id,reviewedAt:Date,
@@ -208,7 +222,7 @@ export async function preparePayoutIndexes(){
 coordinatorPayouts.schema.index({testMode:1,reference:1},{unique:true});
 export const promos=collection('certificate_promos',{
   code:{type:String,unique:true},product:String,percent:Number,audience:String,userIds:[Id],maxUsers:Number,used:Number,
-  expiresAt:{type:Date,expires:0},
+  expiresAt:{type:Date,expires:0},bundlePaymentId:{type:Id,unique:true,sparse:true},testMode:Boolean,revokedAt:Date,
 });
 export const promoRedemptions=collection('certificate_promo_redemptions',{
   promoId:Id,userId:{type:Id,index:true},paymentId:Id,expiresAt:{type:Date,expires:0},

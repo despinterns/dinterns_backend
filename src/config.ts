@@ -5,6 +5,8 @@ const schema = z.object({
   NODE_ENV: z.enum(['development','test','production']).default('development'),
   PORT: z.coerce.number().int().min(1).default(5000),
   MONGODB_URI: z.string().min(1),
+  MONGODB_URI2: z.string().trim().pipe(z.string().regex(/^mongodb(?:\+srv)?:\/\//).or(z.literal(''))).default(''),
+  LAB_RUNNER_ENABLED: z.enum(['true','false']).default('false').transform(value=>value==='true'),
   JWT_SECRET: z.string().min(32),
   JWT_REFRESH_SECRET: z.string().min(32),
   JWT_ACCESS_EXPIRY: z.coerce.number().int().min(60).default(900),

@@ -45,6 +45,49 @@ export function pdfBuffer(pdf:PDFKit.PDFDocument){
   });
 }
 
+export function labCertificatePdf(award:{name:string;domain:string;issuedAt:Date;hours:number;certificateId?:string}){
+  const {certificateId}=award;
+  const date=new Intl.DateTimeFormat('en-US',{dateStyle:'long',timeZone:'Asia/Kolkata'}).format(award.issuedAt);
+  if(certificateId){
+    return renderLetter('virtual-lab-verified-certificate-template.pdf',pdf=>{
+      const middle=pdf.page.width/2;
+      certificateCenter(pdf,'VIRTUAL LAB COMPLETION AWARD',middle,125,182,8,'Helvetica-Bold',letterNavy,0.8);
+      certificateName(pdf,award.name);
+      certificateBody(pdf,'for successfully completing the Senior Developer track of the DInterns Virtual Lab in '+award.domain+'.\n'+
+        'This credential recognizes the ability to translate project requirements into practical deliverables, apply domain-specific techniques, '+
+        'and troubleshoot and refine solutions through guided, progressively challenging assignments.',275);
+      certificateCenter(pdf,'LAB DOMAIN',247,365,145,7.2,'Helvetica','#526785',0.8);
+      certificateCenter(pdf,'LEVEL',595,365,145,7.2,'Helvetica','#526785',0.8);
+      pdf.fillColor(letterNavy);
+      writeName(pdf,award.domain,174.5,370,145,9.3,true);
+      certificateCenter(pdf,award.hours+' hours',middle,380,145,9.3,'Helvetica-Bold',letterNavy);
+      certificateCenter(pdf,'Senior Developer',595,380,145,9.3,'Helvetica-Bold',letterNavy);
+      return certificateFooter(pdf,certificateId,date,76);
+    });
+  }
+
+  return renderLetter('virtual-lab-certificate-template.pdf',pdf=>{
+    const middle=pdf.page.width/2;
+    pdf.fillColor('#0765c5');
+    writeName(pdf,award.name,180,269,482,33,true);
+    certificateCenter(pdf,'For successfully completing the Junior Developer level of the DInterns Virtual Lab in',middle,331,640,12.5,'Helvetica',letterInk);
+    pdf.fillColor(letterNavy);
+    writeName(pdf,award.domain,76,339,690,15,true);
+
+    const fields=[['LAB PROGRAM','DInterns Virtual Lab'],['LAB DURATION',award.hours+' hours'],['LAB STATUS','Junior Completed']];
+    for(const [index,[label,value]] of fields.entries()){
+      const x=[276.5,418.5,566.5][index];
+      certificateCenter(pdf,label,x,391,121,8,'Helvetica','#415575');
+      certificateCenter(pdf,value,x,402,121,10,'Helvetica-Bold',letterNavy);
+    }
+    certificateCenter(pdf,'During the lab, the learner applied core concepts to guided practical assignments,',middle,433,610,11.5,'Helvetica',letterInk);
+    certificateCenter(pdf,'worked through technical problems, and refined their solutions through troubleshooting.',middle,450,610,11.5,'Helvetica',letterInk);
+
+    certificateCenter(pdf,date,203,523,170,10,'Helvetica-Bold',letterNavy);
+    certificateCenter(pdf,'Junior completion certificate \u00b7 Non-verifiable',middle,555,252,8,'Helvetica',letterNavy);
+  });
+}
+
 type DocumentLink={url:string;x:number;y:number;width:number;height:number};
 
 async function renderLetter(asset:string,write:(pdf:PDFKit.PDFDocument)=>DocumentLink[]|void){
@@ -154,6 +197,14 @@ function certificateVerificationUrl(id:string){
   return url;
 }
 
+function certificateCenter(pdf:PDFKit.PDFDocument,text:string,x:number,y:number,width:number,size:number,font:string,color:string,characterSpacing=0){
+  pdf.font(font).fontSize(size).fillColor(color);
+  const options={lineBreak:false,baseline:'alphabetic' as const,characterSpacing};
+  const textWidth=pdf.widthOfString(text,options);
+  if(textWidth>width)pdf.fontSize(size*width/textWidth);
+  pdf.text(text,x-pdf.widthOfString(text,options)/2,y,options);
+}
+
 function certificateBody(pdf:PDFKit.PDFDocument,text:string,y:number){
   const width=pdf.page.width-252;
   const options={width,align:'center' as const,lineGap:2};
@@ -174,7 +225,7 @@ function certificateName(pdf:PDFKit.PDFDocument,name:string){
   pdf.fontSize(fittedSize).text(name,(pdf.page.width-pdf.widthOfString(name))/2,247,{lineBreak:false,baseline:'alphabetic'});
 }
 
-function certificateFooter(pdf:PDFKit.PDFDocument,id:string,issueDate:Date,qrSize:number){
+function certificateFooter(pdf:PDFKit.PDFDocument,id:string,issueDateLabel:string,qrSize:number){
   const verification=certificateVerificationUrl(id);
   const url=verification.href;
   const x=88,y=501.5-qrSize/2,textX=x+qrSize+12;
@@ -191,7 +242,7 @@ function certificateFooter(pdf:PDFKit.PDFDocument,id:string,issueDate:Date,qrSiz
   }
   pdf.fill(letterNavy).restore();
 
-  pdf.font('Helvetica-Bold').fontSize(12).fillColor(letterNavy).text(usDateText(issueDate),textX,476,{lineBreak:false});
+  pdf.font('Helvetica-Bold').fontSize(12).fillColor(letterNavy).text(issueDateLabel,textX,476,{lineBreak:false});
   pdf.font('Helvetica').fontSize(9).fillColor(letterInk).text('Date of Issue  •  Delhi, India',textX,496,{lineBreak:false});
   const label='Verify: '+verification.origin+verification.pathname;
   pdf.fontSize(7.5).fillColor(certificateBlue);
@@ -227,7 +278,7 @@ export function examCertificatePdf(data:DocumentInfo){
       center(label,x,357,157,7.2,'#526785');
       center(value,x,371,157,9.4,letterNavy);
     });
-    return [...certificateFooter(pdf,data.certificateId,data.issueDate,82),
+    return [...certificateFooter(pdf,data.certificateId,usDateText(data.issueDate),82),
       {url:certificateVerificationUrl(data.certificateId).href,x:521,y:352,width:171,height:38}];
   });
 }
@@ -242,13 +293,6 @@ function certificateDuration(start:Date,end:Date){
 export function certificatePdf(data:DocumentInfo){
   return renderLetter('internship-certificate-template.pdf',pdf=>{
     const width=pdf.page.width;
-    function center(text:string,centerX:number,y:number,maxWidth:number,size:number,font:string,color:string){
-      pdf.font(font).fontSize(size).fillColor(color);
-      const fittedSize=Math.min(size,size*maxWidth/Math.max(1,pdf.widthOfString(text)));
-      pdf.fontSize(fittedSize);
-      pdf.text(text,centerX-pdf.widthOfString(text)/2,y,{lineBreak:false,baseline:'alphabetic'});
-    }
-
     certificateName(pdf,data.candidateName);
 
     const start=dateText(data.startDate);
@@ -256,11 +300,11 @@ export function certificatePdf(data:DocumentInfo){
     certificateBody(pdf,'for successfully completing the '+data.domainName+' internship at DInterns, from '+dateRange+'.\n'+
       'We commend the intern for their outstanding dedication, strong willingness to learn consistently, and structured approach to technical problem-solving. '+
       'They applied domain concepts to practical projects and documented their deliverables with care and professionalism.',275);
-    center(data.domainName,247,380,145,9.3,'Helvetica-Bold',letterNavy);
-    center(certificateDuration(data.startDate,data.endDate),width/2,380,145,9.3,'Helvetica-Bold',letterNavy);
+    certificateCenter(pdf,data.domainName,247,380,145,9.3,'Helvetica-Bold',letterNavy);
+    certificateCenter(pdf,certificateDuration(data.startDate,data.endDate),width/2,380,145,9.3,'Helvetica-Bold',letterNavy);
     const performance=data.performance==='Good'||data.performance==='Excellent'?data.performance:'Not rated';
-    center(performance,595,380,145,9.3,'Helvetica-Bold',letterNavy);
-    return certificateFooter(pdf,data.certificateId,data.issueDate,69);
+    certificateCenter(pdf,performance,595,380,145,9.3,'Helvetica-Bold',letterNavy);
+    return certificateFooter(pdf,data.certificateId,usDateText(data.issueDate),69);
   });
 }
 export function servePdf(req:Request,res:Response,bytes:Buffer,filename:string){

@@ -1,6 +1,8 @@
 import mongoose from 'mongoose';
 import {finishAttempt} from './exams.js';
-import {emailOutbox,examAttempts,notifications,supportMailMessages,transaction} from './models.js';
+import {emailOutbox,examAttempts,labDeletionJobs,notifications,supportMailMessages,transaction} from './models.js';
+import {config} from './config.js';
+import {labStorage} from './lab-storage.js';
 import {runInternshipSweep} from './internship-lifecycle.js';
 import {checkoutStillAuthorized} from './payments.js';
 
@@ -37,12 +39,22 @@ async function cleanObsoleteRecoveryCodes(cutoff:Date){
   const batch=await codes.find(filter,{projection:{_id:1}}).limit(batchSize).toArray();
   if(batch.length)await codes.deleteMany({...filter,_id:{$in:batch.map(row=>row._id)}});
 }
+async function cleanDeletedLabAccounts(){
+  if(!config.MONGODB_URI2)return;
+  const jobs=await labDeletionJobs.find().limit(batchSize).select('_id').lean();
+  if(!jobs.length)return;
+  const ids=jobs.map(job=>job._id);
+  const {students}=await labStorage();
+  await students.deleteMany({_id:{$in:ids}});
+  await labDeletionJobs.deleteMany({_id:{$in:ids}});
+}
 export async function runRetentionSweep(now=new Date()){
   const results=await Promise.allSettled([
     cleanEmailBatch(before(now,30)),cleanExamBatch(before(now,90)),cleanObsoleteRecoveryCodes(before(now,30)),
     // Apply the shorter read retention alongside the existing MongoDB TTL index.
     notifications.deleteMany({readAt:{$lte:before(now,15)}}),
     notifications.deleteMany({readAt:null,createdAt:{$lte:before(now,30)}}),
+    cleanDeletedLabAccounts(),
   ]);
   const errors=results.flatMap(result=>result.status==='rejected'?[result.reason]:[]);
   if(errors.length)throw new AggregateError(errors,'Data retention sweep failed');

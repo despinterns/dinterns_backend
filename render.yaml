@@ -3,6 +3,7 @@ services:
     name: dinterns-api
     runtime: node
     plan: free
+    rootDir: backend
     buildCommand: npm ci --include=dev && npm run build
     startCommand: npm start
     healthCheckPath: /health
@@ -18,6 +19,8 @@ services:
       - key: PUBLIC_SITE_URL
         value: https://dinterns.online
       - key: MONGODB_URI
+        sync: false
+      - key: MONGODB_URI2
         sync: false
       - key: JWT_SECRET
         generateValue: true

@@ -123,7 +123,7 @@ test('payout access, staff permissions, allocations and private PDF history work
   });
   const {report,canPay}=(await manager.get(path).expect(200)).body.data;
   assert.equal(canPay,true);
-  assert.deepEqual(report.revenue.map((row:{gross:number})=>row.gross),[9900,2900,1900]);
+  assert.deepEqual(report.revenue.map((row:{gross:number})=>row.gross),[9900,2900,1900,0]);
   assert.deepEqual([report.gross,report.refunds,report.tax,report.gst,report.net],[14700,1200,270,2430,10800]);
   assert.equal(report.coordinatorEarned,800);
   assert.equal(report.coordinatorPaid,200);

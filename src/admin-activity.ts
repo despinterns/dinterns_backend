@@ -3,7 +3,7 @@ import {z} from 'zod';
 import {duplicate,send} from './http.js';
 import {
   adminSectionReads,certificates,certificateDatePayments,coordinatorApplications,domains,enrollments,examCertificates,
-  examPayments,examinations,notifications,payments,promos,reviews,settings,siteReviews,submissions,supportMailMessages,tickets,users,
+  examPayments,labPayments,examinations,notifications,payments,promos,reviews,settings,siteReviews,submissions,supportMailMessages,tickets,users,
 } from './models.js';
 
 export async function initializeAdminActivity(){
@@ -27,7 +27,7 @@ const sources={
   support:[{model:tickets}],
   'support-mails':[{model:supportMailMessages,filter:{direction:'incoming'}}],
   notifications:[{model:notifications,owner:true}],
-  payments:[{model:payments,date:'verifiedAt'},{model:examPayments,date:'verifiedAt'},{model:certificateDatePayments,date:'verifiedAt'}],
+  payments:[{model:payments,date:'verifiedAt'},{model:examPayments,date:'verifiedAt'},{model:certificateDatePayments,date:'verifiedAt'},{model:labPayments,date:'verifiedAt'}],
   promos:[{model:promos}],
   certificates:[{model:certificates},{model:examCertificates}],
   coordinators:[{model:coordinatorApplications}],

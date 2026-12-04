@@ -13,7 +13,7 @@ import {admin} from './admin.js';
 import {coordinatorApply,coordinatorDashboard,paymentTestMode} from './coordinators.js';
 import {contactRoutes,conversationRoutes,notificationRoutes,supportRoutes} from './communication.js';
 import {paymentRoutes,payuReturn,payuWebhook,webhook} from './payments.js';
-import {certificates,examCertificates,settings} from './models.js';
+import {certificates,examCertificates,labCertificates,labPayments,settings} from './models.js';
 import {publicReviews,studentSiteReview} from './review-workflow.js';
 import {publicCommission} from './coordinator-commission.js';
 import {enrollmentCode,HttpError,noStore,send} from './http.js';
@@ -22,6 +22,9 @@ import {adminSupportMails,resendWebhook} from './support-mails.js';
 import {adminPageAccess,manageEmployees} from './employees.js';
 import {companyPayouts,employeePayout,payoutAccess} from './company-payouts.js';
 import {adminBroadcasts,emailPreferences} from './broadcasts.js';
+import {adminLabs,labCatalogue,labPreview,labTools,studentLabs} from './labs.js';
+import {labCertificateId} from './lab-certificates.js';
+import {internshipBundleFee} from './promos.js';
 
 export function createApp(){
   const app=express();
@@ -55,14 +58,26 @@ export function createApp(){
     }
     next();
   });
+  app.use(['/api/student/virtual-labs','/api/admin/virtual-labs'],express.json({limit:'640kb'}));
   app.use(express.json({limit:'64kb'}),cookieParser());
+  app.use('/api/lab-preview',labPreview);
+  app.use('/api/lab-tools',auth,role('student','coordinator','admin'),labTools);
+  app.use('/api/virtual-labs',labCatalogue);
   app.use('/api/auth',authentication);
   app.use('/api/contact',contactRoutes);
   app.use('/api/internships',publicDomains);
   app.use('/api/examinations',examCatalogue);
   app.post('/api/certificates/verify',rateLimit({windowMs:60_000,limit:12}),async(req,res)=>{
     noStore(res);
-    const {id}=z.object({id:z.union([enrollmentCode,z.string().trim().toUpperCase().regex(/^DI\/EXAM\/[A-F0-9]{16}$/)])}).strict().parse(req.body);
+    const {id}=z.object({id:z.union([enrollmentCode,z.string().trim().toUpperCase().regex(/^DI\/EXAM\/[A-F0-9]{16}$/),z.string().trim().toUpperCase().regex(labCertificateId)])}).strict().parse(req.body);
+    if(labCertificateId.test(id)){
+      const certificate=await labCertificates.findOne({certificateId:id,testMode:paymentTestMode()})
+        .select('candidateName domainName certificateId issueDate hours status paymentId userId -_id').lean();
+      if(!certificate)return send(res,{status:'invalid'});
+      const {paymentId,userId,...publicFields}=certificate;
+      if(certificate.status!=='issued'||!paymentId||!userId||!await labPayments.exists({_id:paymentId,userId,status:'paid'}))return send(res,{status:'revoked'});
+      return send(res,{...publicFields,type:'virtual-lab'});
+    }
     if(/^DI\/EXAM\/[A-F0-9]{16}$/.test(id)){
       const certificate=await examCertificates.findOne({certificateId:id,testMode:paymentTestMode()}).select('candidateName examName completedAt certificateId issueDate status -_id').lean();
       if(!certificate||certificate.status!=='issued')return send(res,{status:certificate?.status==='revoked'?'revoked':'invalid'});
@@ -76,9 +91,10 @@ export function createApp(){
   app.use('/api/coordinator-policy',publicCommission);
   app.get('/api/settings/public',async(_req,res)=>{
     const row=await settings.findOne({key:'main'}).lean();
-    send(res,{policyVersion,rulesVersion,fee:config.CERTIFICATE_FEE_PAISE,examCertificateFee,paymentsConfigured,promoCodesEnabled:true,reviewTime:row?.reviewTime||''});
+    send(res,{policyVersion,rulesVersion,fee:config.CERTIFICATE_FEE_PAISE,internshipBundleFee,examCertificateFee,paymentsConfigured,promoCodesEnabled:true,reviewTime:row?.reviewTime||''});
   });
   app.use('/api/student/examinations',auth,role('student','coordinator'),studentExams);
+  app.use('/api/student/virtual-labs',auth,role('student','coordinator'),studentLabs);
   app.use('/api/student/site-review',auth,role('student','coordinator'),studentSiteReview);
   app.use('/api/student',auth,role('student','coordinator'),student);
   app.use('/api/coordinator-application',auth,role('student','coordinator'),coordinatorApply);
@@ -88,6 +104,7 @@ export function createApp(){
   app.use('/api/admin',auth,adminPageAccess);
   app.use('/api/admin/broadcast',adminBroadcasts);
   app.use('/api/admin/examinations',adminExams);
+  app.use('/api/admin/virtual-labs',role('admin'),adminLabs);
   app.use('/api/admin/support-mails',adminSupportMails);
   app.use('/api/admin/employees',manageEmployees);
   app.use('/api/admin/payout-access',payoutAccess);

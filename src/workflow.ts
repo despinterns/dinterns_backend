@@ -2,7 +2,7 @@ import {randomInt} from 'node:crypto';
 import {Router,type Request} from 'express';
 import {z} from 'zod';
 import {config,rulesVersion} from './config.js';
-import {domains,enrollments,domainVersions,notifications,offerLetters,submissions,evaluations,reviews,certificates,certificateVersions,payments,retiredInternshipIds,transaction,users,certificatePerformance} from './models.js';
+import {domains,enrollments,domainVersions,notifications,offerLetters,submissions,evaluations,reviews,certificates,certificateVersions,payments,promos,retiredInternshipIds,transaction,users,certificatePerformance} from './models.js';
 import {audit,candidateName,duplicate,email,enrollmentCode,ensure,key,noStore,notify,oid,send,signatory,string} from './http.js';
 import {accountView,type Account} from './auth.js';
 import {applicantCounts} from './participation.js';
@@ -150,12 +150,15 @@ student.get('/enrollments/:id',async(req,res)=>{
   const [history,certificate,payment,siteReviewSubmitted]=await Promise.all([
     submissions.find({enrollmentId:row._id}).sort({submissionVersion:-1}).lean(),
     paidCertificate(row),
-    payments.findOne({enrollmentId:row._id}).select('status amountInPaise').lean(),
+    payments.findOne({enrollmentId:row._id}).select('status amountInPaise plan labPromoCode').lean(),
     hasSiteReview(row.userId),
   ]);
   const nameEditUsed=Boolean(certificate&&await studentNameEditUsed(row._id,certificate.studentNameEditedAt));
+  const promo=payment?.status==='paid'&&payment.labPromoCode?await promos.findOne({bundlePaymentId:payment._id,userIds:row.userId})
+    .select('code used expiresAt revokedAt').lean():null;
+  const labPromo=promo&&!promo.revokedAt?{code:promo.code,used:Boolean(promo.used),expiresAt:promo.expiresAt} : undefined;
   if(certificate)delete certificate.studentNameEditedAt;
-  send(res,{...row,history,certificate,payment,siteReviewSubmitted,nameEditUsed,...(certificate?{certificateStatus:certificate.status}:{}),
+  send(res,{...row,history,certificate,payment,labPromo,siteReviewSubmitted,nameEditUsed,...(certificate?{certificateStatus:certificate.status}:{}),
     offerLetterUnlocked:offerLetterUnlocked(req.account,row),serverTime:dateNow()});
 });
 student.post('/telegram-click',async(req,res)=>{

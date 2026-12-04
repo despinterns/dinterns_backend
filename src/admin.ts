@@ -1,11 +1,11 @@
 import {Router,type Request,type Response} from 'express';
 import type {Model,PipelineStage} from 'mongoose';
 import {z} from 'zod';
-import {users,sessions,domains,domainVersions,enrollments,offerLetters,submissions,evaluations,reviews,siteReviews,tickets,payments,certificateDatePayments,examPayments,examinations,certificates,examCertificates,certificateVersions,settings,transaction} from './models.js';
+import {users,sessions,domains,domainVersions,enrollments,offerLetters,submissions,evaluations,reviews,siteReviews,tickets,payments,certificateDatePayments,examPayments,labPayments,examinations,certificates,examCertificates,certificateVersions,settings,transaction} from './models.js';
 import {legacySiteReview} from './review-workflow.js';
 import {adminCommission} from './coordinator-commission.js';
 import {adminActivity} from './admin-activity.js';
-import {audit,candidateName,date,duplicate,ensure,escaped,key,notify,pagination,send,string} from './http.js';
+import {audit,candidateName,date,duplicate,ensure,escaped,key,noStore,notify,pagination,send,string} from './http.js';
 import {decisions,stages,tracking} from './workflow.js';
 import {adminCommunication} from './communication.js';
 import {adminPayments} from './admin-payments.js';
@@ -384,6 +384,15 @@ admin.post('/certificates/:id/reissue',async(req,res)=>{
   send(res,{status:'issued'});
 });
 admin.get('/settings',async(_req,res)=>send(res,(await settings.findOne({key:'main'}).lean())??{}));
+admin.patch('/settings/virtual-labs-maintenance',async(req,res)=>{
+  const input=z.object({enabled:z.boolean()}).strict().parse(req.body);
+  await transaction(async()=>{
+    await settings.updateOne({key:'main'},{$set:{virtualLabsMaintenance:input.enabled}},{upsert:true});
+    await audit(req.account._id,'platform.virtual_labs_maintenance','main',{enabled:input.enabled});
+  });
+  noStore(res);
+  send(res,input);
+});
 admin.patch('/settings',async(req,res)=>{
   const input=z.object({signatory:string(3,100),reviewTime:string(0,150).default(''),referralRewardPaise:rewardPaise.optional(),
     showPublicReviews:z.boolean().optional(),showProgramReviews:z.boolean().optional()}).strict().parse(req.body);
@@ -418,7 +427,7 @@ const dashboardCards={
   'certificates-issued':['Certificates issued','certificates'],
   'certificates-unlocked':['Certificates unlocked','payments'],
   'successful-payments':['Successful payments','payments'],
-  revenue:['Certificate revenue','payments'],
+  revenue:['Payment revenue','payments'],
   support:['Pending support requests','support'],
   rating:['Average rating','reviews'],
 } as const;
@@ -447,6 +456,7 @@ function dashboardPaymentRows(mode:DashboardMode,details=false):PipelineStage[]{
     ...source('Internship certificate','paid',true),
     {$unionWith:{coll:examPayments.collection.name,pipeline:source('Skill exam certificate','paid',true)}},
     {$unionWith:{coll:certificateDatePayments.collection.name,pipeline:source('Certificate date correction',['paid','needs_review'],false)}},
+    {$unionWith:{coll:labPayments.collection.name,pipeline:source('Virtual Lab Senior access','paid',false)}},
   ];
 }
 function dashboardPayments(mode:DashboardMode){

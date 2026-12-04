@@ -3,7 +3,7 @@ import {z} from 'zod';
 import {email,ensure,key,send} from './http.js';
 import {
   users,sessions,emailOtps,emailOutbox,policies,enrollments,submissions,evaluations,offerLetters,
-  certificates,certificateVersions,payments,certificateDatePayments,examAttempts,examPayments,examCertificates,paymentEvents,
+  certificates,certificateVersions,payments,certificateDatePayments,examAttempts,examPayments,examCertificates,paymentEvents,labPayments,labCertificates,labDeletionJobs,
   reviews,siteReviews,tickets,conversations,messages,notifications,supportMailThreads,supportMailMessages,
   coordinatorApplications,coordinatorPayouts,referrals,referralRewards,audits,promos,promoRedemptions,transaction,
 } from './models.js';
@@ -31,10 +31,12 @@ export async function deleteUserAccount(req:Request,res:Response){
       ...await payments.distinct('_id',enrollmentScope),
       ...await certificateDatePayments.distinct('_id',enrollmentScope),
       ...await examPayments.distinct('_id',owner),
+      ...await labPayments.distinct('_id',owner),
     ];
     const certificateIds=[
       ...await certificates.distinct('_id',enrollmentScope),
       ...await examCertificates.distinct('_id',owner),
+      ...await labCertificates.distinct('_id',owner),
     ];
     const threadScope={contact:account.email};
     const threadIds=await supportMailThreads.distinct('_id',threadScope);
@@ -63,6 +65,9 @@ export async function deleteUserAccount(req:Request,res:Response){
     await payments.deleteMany(enrollmentScope);
     await certificateDatePayments.deleteMany(enrollmentScope);
     await examPayments.deleteMany(owner);
+    await labPayments.deleteMany(owner);
+    await labCertificates.deleteMany(owner);
+    await labDeletionJobs.updateOne({_id:id},{$setOnInsert:{_id:id}},{upsert:true});
     await reviews.deleteMany(enrollmentScope);
     await siteReviews.deleteMany(owner);
     await messages.deleteMany({$or:[{conversationId:{$in:conversationIds}},{senderId:id}]});
@@ -76,6 +81,7 @@ export async function deleteUserAccount(req:Request,res:Response){
     await coordinatorApplications.deleteMany(owner);
     await coordinatorPayouts.deleteMany({coordinatorId:id});
     await promoRedemptions.deleteMany(owner);
+    await promos.deleteMany({bundlePaymentId:{$in:paymentIds}});
     await promos.updateMany({_id:{$in:promoIds},used:{$gt:0}},{$inc:{used:-1}});
     await promos.updateMany({userIds:id},{$pull:{userIds:id}});
     await enrollments.deleteMany(owner);

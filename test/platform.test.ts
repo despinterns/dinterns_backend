@@ -878,7 +878,7 @@ test('admin dashboard and Payments list combine verified transactions and relate
     const result=await fetchOverview(mode);
     assert.equal(result.paymentMode,mode);
     assert.equal(value(result,'Successful payments')-value(baseline,'Successful payments'),expectedPayments);
-    assert.equal(value(result,'Certificate revenue')-value(baseline,'Certificate revenue'),expectedAmount);
+    assert.equal(value(result,'Payment revenue')-value(baseline,'Payment revenue'),expectedAmount);
     assert.equal(value(result,'Certificates issued')-value(baseline,'Certificates issued'),2);
     assert.equal(value(result,'Certificates unlocked')-value(baseline,'Certificates unlocked'),2);
     assert.ok(result.charts['Certificates issued'].some((row:{_id:string;value:number})=>row._id==='2024-04'&&row.value===2));

@@ -2,15 +2,16 @@ import {Router} from 'express';
 import type {PipelineStage} from 'mongoose';
 import {z} from 'zod';
 import {ensure,escaped,key,noStore,pagination,send} from './http.js';
-import {certificates,certificateDatePayments,enrollments,examCertificates,examPayments,payments,users} from './models.js';
+import {certificates,certificateDatePayments,enrollments,examCertificates,examPayments,labPayments,payments,users} from './models.js';
 import {adminReconcile} from './payments.js';
 
-const kinds=['internship','skill','date-edit'] as const;
+const kinds=['internship','skill','date-edit','virtual-lab'] as const;
 type PaymentKind=typeof kinds[number];
 const sources={
   internship:payments,
   skill:examPayments,
   'date-edit':certificateDatePayments,
+  'virtual-lab':labPayments,
 };
 const completed=['paid','needs_review'];
 const indiaOffset=330*60_000;
@@ -30,16 +31,16 @@ function source(kind:PaymentKind,match:Record<string,unknown>,dates?:Record<stri
     {$match:match},
     {$set:{transactionDate:{$ifNull:['$verifiedAt',{$ifNull:['$refundedAt','$createdAt']}]}}},
     ...(dates?[{$match:{transactionDate:dates}}]:[]),
-    ...(!skill?[{$lookup:{from:enrollments.collection.name,localField:'enrollmentId',foreignField:'_id',
+    ...(!skill&&kind!=='virtual-lab'?[{$lookup:{from:enrollments.collection.name,localField:'enrollmentId',foreignField:'_id',
       pipeline:[{$project:{domainName:1,studentInternshipId:1,certificateStatus:1,'applicationDetails.fullName':1}}],as:'enrollment'}}]:[]),
-    {$lookup:{from:(skill?examCertificates:certificates).collection.name,...certificateLink,
-      pipeline:[{$project:{certificateId:1,status:1,issueDate:1,candidateName:1,domainName:1,examName:1}}],as:'certificate'}},
+    ...(kind==='virtual-lab'?[]:[{$lookup:{from:(skill?examCertificates:certificates).collection.name,...certificateLink,
+      pipeline:[{$project:{certificateId:1,status:1,issueDate:1,candidateName:1,domainName:1,examName:1}}],as:'certificate'}}]),
     {$lookup:{from:users.collection.name,localField:'userId',foreignField:'_id',
       pipeline:[{$project:{fullName:1,email:1}}],as:'payer'}},
-    {$set:{enrollment:{$first:{$ifNull:['$enrollment',[]]}},certificate:{$first:'$certificate'},payer:{$first:'$payer'}}},
+    {$set:{enrollment:{$first:{$ifNull:['$enrollment',[]]}},certificate:{$first:{$ifNull:['$certificate',[]]}},payer:{$first:'$payer'}}},
     {$project:{
       kind:{$literal:kind},status:1,amountInPaise:1,currency:1,testMode:1,transactionDate:1,
-      createdAt:1,verifiedAt:1,gatewayOrderId:1,gatewayPaymentId:1,refundAmount:1,refundedAt:1,
+      createdAt:1,verifiedAt:1,gatewayOrderId:1,gatewayPaymentId:1,refundAmount:1,refundedAt:1,labAttemptId:1,plan:1,labPromoCode:1,
       promoCode:1,originalAmountInPaise:1,previousStartDate:1,previousEndDate:1,startDate:1,endDate:1,
       candidateName:{$ifNull:['$candidateName','$certificate.candidateName','$enrollment.applicationDetails.fullName','$payer.fullName']},
       payerEmail:'$payer.email',
