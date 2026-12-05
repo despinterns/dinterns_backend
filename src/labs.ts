@@ -11,7 +11,7 @@ import {labStorage,requireVirtualLabsAvailable,virtualLabsUnderMaintenance,type 
 import {labCertificatePdf,servePdf} from './documents.js';
 import {runLabProgram} from './lab-runner.js';
 import {pythonLabFrame} from './lab-python-frame.js';
-import {juniorLabHours,seniorLabHours,syncLabCertificate} from './lab-certificates.js';
+import {attemptAwardMinutes,labDurationMinutes,labDurationFields,resolveLabAwardMinutes,syncLabCertificate} from './lab-certificates.js';
 
 export const labCatalogue=Router(),studentLabs=Router(),adminLabs=Router(),labPreview=Router(),labTools=Router();
 const studentPath=(id:string)=>({_id:id});
@@ -28,7 +28,7 @@ labCatalogue.get('/',async(_req,res)=>{
   const labs=await definitions.find({published:true}).sort({createdAt:1,_id:1}).lean();
   send(res,labs.map(row=>{
     const {slug,title,summary,workspace,toolchain,tasks}=labDefinition.parse(row.definition);
-    return {slug,title,summary,workspace,toolchain,minutes:tasks.reduce((sum,task)=>sum+task.minutes,0)};
+    return {slug,title,summary,workspace,toolchain,minutes:labDurationMinutes({tasks})};
   }));
 });
 
@@ -38,9 +38,10 @@ async function seniorPaid(studentId:mongoose.Types.ObjectId,attemptId:mongoose.T
 async function studentView(row:LabStudent|null){
   const active=row?.active;
   const awards=await Promise.all((row?.awards??[]).map(async award=>{
-    if(award.level!=='senior')return {...award,level:'junior',hours:juniorLabHours};
-    const certificate=row&&await syncLabCertificate(row._id,award);
-    return {...award,hours:seniorLabHours,certificateId:certificate?.status==='issued'?certificate.certificateId:undefined};
+    const minutes=await resolveLabAwardMinutes(award,active);
+    if(award.level!=='senior')return {...award,level:'junior',...labDurationFields(minutes)};
+    const certificate=row&&await syncLabCertificate(row._id,award,minutes);
+    return {...award,...labDurationFields(certificate?.durationMinutes??minutes),certificateId:certificate?.status==='issued'?certificate.certificateId:undefined};
   }));
   if(!active)return {active:null,awards,fee:labFee,paymentsConfigured};
   const {definition,submissions,checkoutLease,previousWorkspace,...progress}=active;
@@ -70,7 +71,7 @@ async function loadStudent(id:string){
     const junior=row.awards.find(award=>String(award.attemptId)===String(active._id));
     const name=junior?.name??(await users.findById(id).select('fullName').lean())?.fullName;
     if(!name)return row;
-    const award={attemptId:active._id,name,domain:active.definition.title,level:'senior',issuedAt:row.updatedAt??new Date()};
+    const award={attemptId:active._id,name,domain:active.definition.title,level:'senior',durationMinutes:labDurationMinutes(active.definition),issuedAt:row.updatedAt??new Date()};
     return await students.findOneAndUpdate({_id:row._id,revision:row.revision},{$push:{awards:award},$inc:{revision:1}},{new:true}).lean<LabStudent|null>()
       ??await students.findById(id).lean<LabStudent|null>();
   }
@@ -111,7 +112,8 @@ studentLabs.post('/start',async(req,res)=>{
   try{
     const filter:FilterQuery<LabStudent>={...studentPath(req.account._id),revision:row?.revision??0,
       $or:[{'active.checkoutLease':{$exists:false}},{'active.checkoutLease.until':{$lte:new Date()}}]};
-    const updated=await students.findOneAndUpdate(filter,{$set:{active:active as Record<string,unknown>},$inc:{revision:1}},{new:true,upsert:!row}).lean<LabStudent|null>();
+    const awards=(row?.awards??[]).map(award=>({...award,durationMinutes:attemptAwardMinutes(award,row?.active)}));
+    const updated=await students.findOneAndUpdate(filter,{$set:{active:active as Record<string,unknown>,awards},$inc:{revision:1}},{new:true,upsert:!row}).lean<LabStudent|null>();
     ensure(updated,409,'Your active lab changed. Refresh the workspace');
     send(res,await studentView(updated),201);
   }catch(error){if(duplicate(error))ensure(false,409,'Your active lab changed. Refresh the workspace');throw error;}
@@ -209,7 +211,7 @@ function approved(row:LabStudent,active:LabAttempt,name:string){
   if(active.level>=1){
     const level=active.level===2?'senior':'junior';
     if(!row.awards.some(award=>String(award.attemptId)===String(active._id)&&(award.level??'junior')===level)){
-      row.awards.push({attemptId:active._id,name,domain:active.definition.title,issuedAt:new Date(),level});
+      row.awards.push({attemptId:active._id,name,domain:active.definition.title,issuedAt:new Date(),level,durationMinutes:labDurationMinutes(active.definition,level)});
     }
   }
   if(active.level===2){active.finished=true;return;}
@@ -250,18 +252,18 @@ labTools.post('/request',async(req,res)=>{
 
 studentLabs.get('/awards/:id/pdf',async(req,res)=>{
   const {students}=await labStorage();
-  const row=await students.findById(req.account._id).select('awards').lean();
+  const row=await students.findById(req.account._id).select('awards active._id active.definition').lean<Pick<LabStudent,'active'|'awards'>|null>();
   const award=row?.awards.find(item=>String(item.attemptId)===key(req)&&item.level!=='senior');
   ensure(award,404,'Lab certificate not found');
-  servePdf(req,res,await labCertificatePdf({...award,hours:juniorLabHours}),'DInterns-Virtual-Lab-Junior-Certificate');
+  servePdf(req,res,await labCertificatePdf({...award,durationMinutes:await resolveLabAwardMinutes(award,row?.active)}),'DInterns-Virtual-Lab-Junior-Certificate');
 });
 studentLabs.get('/awards/:id/senior/pdf',async(req,res)=>{
   const row=await loadStudent(req.account._id);
   const award=row?.awards.find(item=>String(item.attemptId)===key(req)&&item.level==='senior');
   ensure(row&&award,404,'Lab completion certificate not found');
-  const certificate=await syncLabCertificate(row._id,award);
+  const certificate=await syncLabCertificate(row._id,award,await resolveLabAwardMinutes(award,row.active));
   ensure(certificate?.status==='issued'&&certificate.certificateId,409,'This lab completion certificate is unavailable');
-  servePdf(req,res,await labCertificatePdf({...award,hours:seniorLabHours,certificateId:certificate.certificateId}),'DInterns-Virtual-Lab-Verified-Certificate');
+  servePdf(req,res,await labCertificatePdf({...award,durationMinutes:certificate.durationMinutes,certificateId:certificate.certificateId}),'DInterns-Virtual-Lab-Verified-Certificate');
 });
 
 adminLabs.get('/',async(_req,res)=>{
@@ -367,7 +369,7 @@ adminLabs.post('/reviews/:id',async(req,res)=>{
   ensure(updated.modifiedCount,409,'This submission changed. Reload the review queue');
   if(active.finished&&input.decision==='approved'){
     const award=row.awards.find(item=>item.level==='senior'&&String(item.attemptId)===String(active._id));
-    if(award)await syncLabCertificate(row._id,award).catch(error=>{console.error('Lab certificate will sync on next student access.',error);});
+    if(award)await syncLabCertificate(row._id,award,attemptAwardMinutes(award,active)).catch(error=>{console.error('Lab certificate will sync on next student access.',error);});
   }
   send(res,{status:input.decision});
 });

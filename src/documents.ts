@@ -45,8 +45,13 @@ export function pdfBuffer(pdf:PDFKit.PDFDocument){
   });
 }
 
-export function labCertificatePdf(award:{name:string;domain:string;issuedAt:Date;hours:number;certificateId?:string}){
-  const {certificateId}=award;
+export function labCertificatePdf(award:{name:string;domain:string;issuedAt:Date;durationMinutes?:number;certificateId?:string}){
+  const {certificateId,durationMinutes}=award;
+  const hours=Math.floor((durationMinutes??0)/60),minutes=(durationMinutes??0)%60;
+  const duration=durationMinutes===undefined?'Unavailable':[
+    hours?hours+(hours===1?' hour':' hours'):'',
+    minutes?minutes+(minutes===1?' minute':' minutes'):'',
+  ].filter(Boolean).join(' ');
   const date=new Intl.DateTimeFormat('en-US',{dateStyle:'long',timeZone:'Asia/Kolkata'}).format(award.issuedAt);
   if(certificateId){
     return renderLetter('virtual-lab-verified-certificate-template.pdf',pdf=>{
@@ -60,7 +65,7 @@ export function labCertificatePdf(award:{name:string;domain:string;issuedAt:Date
       certificateCenter(pdf,'LEVEL',595,365,145,7.2,'Helvetica','#526785',0.8);
       pdf.fillColor(letterNavy);
       writeName(pdf,award.domain,174.5,370,145,9.3,true);
-      certificateCenter(pdf,award.hours+' hours',middle,380,145,9.3,'Helvetica-Bold',letterNavy);
+      certificateCenter(pdf,duration,middle,380,145,9.3,'Helvetica-Bold',letterNavy);
       certificateCenter(pdf,'Senior Developer',595,380,145,9.3,'Helvetica-Bold',letterNavy);
       return certificateFooter(pdf,certificateId,date,76);
     });
@@ -74,7 +79,7 @@ export function labCertificatePdf(award:{name:string;domain:string;issuedAt:Date
     pdf.fillColor(letterNavy);
     writeName(pdf,award.domain,76,339,690,15,true);
 
-    const fields=[['LAB PROGRAM','DInterns Virtual Lab'],['LAB DURATION',award.hours+' hours'],['LAB STATUS','Junior Completed']];
+    const fields=[['LAB PROGRAM','DInterns Virtual Lab'],['LAB DURATION',duration],['LAB STATUS','Junior Completed']];
     for(const [index,[label,value]] of fields.entries()){
       const x=[276.5,418.5,566.5][index];
       certificateCenter(pdf,label,x,391,121,8,'Helvetica','#415575');

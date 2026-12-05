@@ -126,7 +126,7 @@ export const labPayments=collection('lab_payments',{
 labPayments.schema.index({labAttemptId:1,userId:1,testMode:1},{unique:true});
 export const labCertificates=collection('virtual_lab_certificates',{
   attemptId:{type:Id,unique:true},userId:{type:Id,index:true},paymentId:Id,certificateId:{type:String,unique:true},
-  candidateName:String,domainName:String,hours:Number,issueDate:Date,status:String,testMode:Boolean,
+  candidateName:String,domainName:String,hours:Number,durationMinutes:Number,issueDate:Date,status:String,testMode:Boolean,
 });
 export const labDeletionJobs=collection('lab_deletion_jobs',{});
 export const supersededPayuPayments=collection('superseded_payu_payments',{

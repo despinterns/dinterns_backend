@@ -59,7 +59,11 @@ test('domain labs persist on the second database, enforce progression and preser
   await student.get('/api/admin/virtual-labs').expect(403);
   const definitions=(await admin.get('/api/admin/virtual-labs').expect(200)).body.data;
   const frontend=definitions.find((row:{slug:string})=>row.slug==='frontend-development');
-  const source=frontend.definition;
+  const source=structuredClone(frontend.definition);
+  source.tasks[2].minutes=230;
+  const configured=(await write(admin.patch('/api/admin/virtual-labs/'+frontend._id))
+    .send({revision:frontend.revision,definition:source}).expect(200)).body.data;
+  frontend.revision=configured.revision;
   const published={...source,title:'Accessible Frontend',slug:'accessible-frontend',published:false};
   const custom=(await write(admin.post('/api/admin/virtual-labs')).send(published).expect(201)).body.data;
   assert.equal((await api.get('/api/virtual-labs')).body.data.length,catalogue.length);
@@ -138,7 +142,8 @@ test('domain labs persist on the second database, enforce progression and preser
   assert.equal(state.active.draft,null);
   await student.get(path+'/awards/'+attemptId+'/pdf').expect('Content-Type',/application\/pdf/).expect(200);
   await student.get(path+'/awards/'+attemptId+'/senior/pdf').expect(404);
-  assert.equal(state.awards[0].hours,4);
+  assert.equal(state.awards[0].durationMinutes,220);
+  assert.equal(state.awards[0].hours,220/60);
   assert.equal(state.awards[0].certificateId,undefined);
   await other.get(path+'/awards/'+attemptId+'/pdf').expect(404);
   await write(student.post(attemptPath+'/submit')).send({revision:state.revision,files:juniorFiles}).expect(403);
@@ -163,7 +168,8 @@ test('domain labs persist on the second database, enforce progression and preser
   await write(student.post(attemptPath+'/submit')).send({revision:state.revision,files:completedFiles}).expect(200);
   state=await approve();
   const verified=state.awards.find((award:{level:string})=>award.level==='senior');
-  assert.equal(verified.hours,6);
+  assert.equal(verified.durationMinutes,450);
+  assert.equal(verified.hours,7.5);
   assert.match(verified.certificateId,/^DI\/LAB\/[A-F0-9]{20}$/);
   assert.equal((await labCertificates.findOne({attemptId}))?.certificateId,verified.certificateId);
   assert.equal(await stored.students.db.db!.listCollections({name:labCertificates.collection.name}).hasNext(),false);
@@ -171,12 +177,19 @@ test('domain labs persist on the second database, enforce progression and preser
   await other.get(path+'/awards/'+attemptId+'/senior/pdf').expect(404);
   const publicResult=(await write(api.post('/api/certificates/verify')).send({id:verified.certificateId}).expect(200)).body.data;
   assert.equal(publicResult.type,'virtual-lab');
-  assert.equal(publicResult.hours,6);
+  assert.equal(publicResult.durationMinutes,450);
+  assert.equal(publicResult.hours,7.5);
+  // Simulate an issued certificate from before durations were stored.
+  await labCertificates.updateOne({attemptId},{$set:{hours:6},$unset:{durationMinutes:1}});
+  const legacy=(await write(api.post('/api/certificates/verify')).send({id:verified.certificateId}).expect(200)).body.data;
+  assert.equal(legacy.durationMinutes,450);
+  assert.equal((await labCertificates.findOne({attemptId}))?.durationMinutes,450);
   await write(student.post(path+'/start')).send({slug:'backend-development'}).expect(409);
   state=(await write(student.post(path+'/start')).send({slug:'backend-development',replaceAttemptId:attemptId}).expect(201)).body.data;
   assert.equal((await admin.get(studentsPath).expect(200)).body.data.total,0);
   assert.equal(state.active.submissions.length,0);
   assert.equal(state.awards.length,2);
+  assert.deepEqual(state.awards.map((award:{durationMinutes:number})=>award.durationMinutes),[220,450]);
   assert.equal(String((await stored.students.findOne()).active?._id),state.active._id);
   await student.get(path+'/awards/'+attemptId+'/pdf').expect(200);
 

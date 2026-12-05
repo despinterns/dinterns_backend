@@ -23,7 +23,7 @@ import {adminPageAccess,manageEmployees} from './employees.js';
 import {companyPayouts,employeePayout,payoutAccess} from './company-payouts.js';
 import {adminBroadcasts,emailPreferences} from './broadcasts.js';
 import {adminLabs,labCatalogue,labPreview,labTools,studentLabs} from './labs.js';
-import {labCertificateId} from './lab-certificates.js';
+import {labCertificateId,labDurationFields,legacyVerifiedLabMinutes,saveVerifiedLabMinutes} from './lab-certificates.js';
 import {internshipBundleFee} from './promos.js';
 
 export function createApp(){
@@ -72,11 +72,16 @@ export function createApp(){
     const {id}=z.object({id:z.union([enrollmentCode,z.string().trim().toUpperCase().regex(/^DI\/EXAM\/[A-F0-9]{16}$/),z.string().trim().toUpperCase().regex(labCertificateId)])}).strict().parse(req.body);
     if(labCertificateId.test(id)){
       const certificate=await labCertificates.findOne({certificateId:id,testMode:paymentTestMode()})
-        .select('candidateName domainName certificateId issueDate hours status paymentId userId -_id').lean();
+        .select('candidateName domainName certificateId issueDate durationMinutes status paymentId userId attemptId -_id').lean();
       if(!certificate)return send(res,{status:'invalid'});
-      const {paymentId,userId,...publicFields}=certificate;
+      const {paymentId,userId,attemptId,durationMinutes,...publicFields}=certificate;
       if(certificate.status!=='issued'||!paymentId||!userId||!await labPayments.exists({_id:paymentId,userId,status:'paid'}))return send(res,{status:'revoked'});
-      return send(res,{...publicFields,type:'virtual-lab'});
+      let minutes=durationMinutes;
+      if(minutes===undefined&&attemptId){
+        minutes=await legacyVerifiedLabMinutes(userId,attemptId,certificate.domainName).catch(()=>undefined);
+        if(minutes!==undefined)minutes=await saveVerifiedLabMinutes(attemptId,minutes);
+      }
+      return send(res,{...publicFields,...labDurationFields(minutes),type:'virtual-lab'});
     }
     if(/^DI\/EXAM\/[A-F0-9]{16}$/.test(id)){
       const certificate=await examCertificates.findOne({certificateId:id,testMode:paymentTestMode()}).select('candidateName examName completedAt certificateId issueDate status -_id').lean();
