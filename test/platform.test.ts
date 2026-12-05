@@ -1177,6 +1177,32 @@ test('admin direct mail looks up recipient activities, suggests editable text an
     models.examAttempts.create({userId:target.row._id,examId:new mongoose.Types.ObjectId(),examName:'JavaScript',submittedAt:new Date(),passed:true}),
   ]);
   const path='/api/admin/send-mail',address=target.row.email;
+  const python=await models.domains.create({domainName:'Mail Python',domainCode:'MAILPY'});
+  const web=await models.domains.create({domainName:'Mail Web',domainCode:'MAILWEB'});
+  await models.enrollments.updateOne({_id:completed._id},{$set:{domainId:python._id}});
+  await models.enrollments.updateOne({_id:ongoing._id},{$set:{domainId:web._id}});
+  await models.users.collection.updateOne({_id:target.row._id},{$set:{createdAt:new Date('2026-01-01T19:00:00Z')}});
+
+  await target.agent.get(path+'/recipients').expect(403);
+  const list=(await admin.get(path+'/recipients').query({q:address.toUpperCase(),from:'2026-01-02',to:'2026-01-02',
+    domain:String(python._id),progress:'completed'}).expect(200)).body.data;
+  assert.equal(list.total,1);
+  assert.deepEqual(list.items,[{email:address,fullName:target.row.fullName}]);
+  await admin.get(path+'/recipients').query({q:address,from:'2026-01-01',to:'2026-01-01'}).expect(200)
+    .expect(({body})=>assert.equal(body.data.total,0));
+  await admin.get(path+'/recipients').query({domain:String(web._id),progress:'completed'}).expect(200)
+    .expect(({body})=>assert.equal(body.data.total,0));
+  await admin.get(path+'/options').expect(200).expect(({body})=>{
+    assert.ok(body.data.domains.some((domain:{_id:string})=>domain._id===String(python._id)));
+    assert.ok(body.data.progress.some((stage:{value:string})=>stage.value==='completed'));
+  });
+  await target.agent.get(path+'/templates').expect(403);
+  const note={name:'Lab follow-up',subject:'Weekly reminder',message:'Please review your progress.'};
+  const template=(await write(admin.post(path+'/templates')).send(note).expect(201)).body.data;
+  await write(admin.post(path+'/templates')).send({...note,name:note.name.toUpperCase()}).expect(409);
+  await write(admin.patch(path+'/templates/'+template._id)).send({...note,message:'Updated reminder'}).expect(200);
+  await admin.get(path+'/templates').expect(200).expect(({body})=>
+    assert.deepEqual(body.data,[{...note,_id:template._id,message:'Updated reminder'}]));
   await write(target.agent.post(path+'/recipient')).send({email:address}).expect(403);
   await write(admin.post(path+'/recipient')).send({email:'missing-email@example.com'}).expect(404);
   const lookup=await write(admin.post(path+'/recipient')).send({email:' '+address.toUpperCase()+' '}).expect(200);

@@ -1,10 +1,12 @@
 import {Router} from 'express';
+import {Types,type PipelineStage} from 'mongoose';
 import {z} from 'zod';
 import {config} from './config.js';
 import {sendMail,sendMailBatch} from './email.js';
 import {mailRouteAvailable} from './mail-routing.js';
-import {email,ensure,escaped,noStore,oid,send,string} from './http.js';
-import {enrollments,examAttempts,users} from './models.js';
+import {date,duplicate,email,ensure,escaped,key,noStore,oid,send,string} from './http.js';
+import {adminMailTemplates,domains,enrollments,examAttempts,users} from './models.js';
+import {internshipProgress,progressStages} from './admin-internship-progress.js';
 import {stages} from './workflow.js';
 
 export const adminSendMail=Router();
@@ -20,6 +22,80 @@ const draftFields=z.object({
   subject:string(1,150).regex(/^[^\r\n]+$/,'Enter a single-line subject'),
   message:string(1,5000),
 });
+const templateFields=draftFields.extend({name:string(1,80)}).strict();
+const recipientFilters=z.object({
+  q:string(0,100).default(''),page:z.coerce.number().int().min(1).max(10000).default(1),
+  from:date.optional(),to:date.optional(),domain:oid.optional(),
+  progress:z.string().refine(value=>Object.hasOwn(progressStages,value),'Invalid internship progress').optional(),
+}).strict();
+const indiaOffset=330*60_000;
+
+adminSendMail.get('/options',async(_req,res)=>{
+  const [domainOptions,mailConfigured]=await Promise.all([
+    domains.find().select('domainName').sort({domainName:1,_id:1}).lean(),mailRouteAvailable('info'),
+  ]);
+  send(res,{domains:domainOptions,progress:Object.entries(progressStages).map(([value,label])=>({value,label})),
+    mailConfigured,aiConfigured:Boolean(config.GEMINI_API_KEY)});
+});
+
+adminSendMail.get('/recipients',async(req,res)=>{
+  const {q,page,from,to,domain,progress}=recipientFilters.parse(req.query);
+  ensure(!from||!to||from<=to,400,'The signup start date must be before the end date');
+  const filter:Record<string,unknown>={email:{$regex:/^[^\s@]+@[^\s@]+\.[^\s@]+$/}};
+  if(q){
+    const pattern=new RegExp(escaped(q),'i');
+    filter.$or=[{fullName:pattern},{email:pattern}];
+  }
+  if(from||to)filter.createdAt={
+    ...(from?{$gte:new Date(from.getTime()-indiaOffset)}:{}),
+    ...(to?{$lt:new Date(to.getTime()+86_400_000-indiaOffset)}:{}),
+  };
+  const limit=20,offset=(page-1)*limit;
+  const pipeline:PipelineStage[]=[{$match:filter}];
+  if(domain||progress){
+    const matching:PipelineStage.Lookup['$lookup']['pipeline']=[
+      ...(domain?[{$match:{domainId:new Types.ObjectId(domain)}}]:[]),
+      ...(progress?[{$match:{$expr:{$eq:[internshipProgress(),progress]}}}]:[]),
+      {$limit:1},{$project:{_id:1}},
+    ];
+    pipeline.push({$lookup:{from:enrollments.collection.name,localField:'_id',foreignField:'userId',pipeline:matching,as:'matched'}},
+      {$match:{'matched.0':{$exists:true}}});
+  }
+  const [result]=await users.aggregate<{items:{email:string;fullName:string}[];count:{total:number}[]}>([
+    ...pipeline,{$facet:{
+      items:[{$sort:{createdAt:-1,_id:-1}},{$skip:offset},{$limit:limit},{$project:{_id:0,email:1,fullName:1}}],
+      count:[{$count:'total'}],
+    }},
+  ]);
+  send(res,{items:result.items,total:result.count[0]?.total??0,page,limit});
+});
+
+adminSendMail.get('/templates',async(_req,res)=>{
+  send(res,await adminMailTemplates.find().select('name subject message').sort({nameKey:1}).lean());
+});
+adminSendMail.post('/templates',async(req,res)=>{
+  const input=templateFields.parse(req.body);
+  try{
+    const {_id,name,subject,message}=await adminMailTemplates.create({...input,nameKey:input.name.toLowerCase()});
+    send(res,{_id,name,subject,message},201);
+  }catch(error){
+    if(duplicate(error,'nameKey'))ensure(false,409,'A template with this name already exists');
+    throw error;
+  }
+});
+adminSendMail.patch('/templates/:id',async(req,res)=>{
+  const input=templateFields.parse(req.body);
+  try{
+    const saved=await adminMailTemplates.findByIdAndUpdate(key(req),{$set:{...input,nameKey:input.name.toLowerCase()}},{new:true})
+      .select('name subject message').lean();
+    ensure(saved,404,'Email template not found');
+    send(res,saved);
+  }catch(error){
+    if(duplicate(error,'nameKey'))ensure(false,409,'A template with this name already exists');
+    throw error;
+  }
+});
+
 const geminiResponse=z.object({candidates:z.array(z.object({
   finishReason:z.string(),
   content:z.object({parts:z.array(z.object({text:z.string().optional(),thought:z.boolean().optional()}))}).optional(),
@@ -113,6 +189,15 @@ adminSendMail.post('/draft',async(req,res)=>{
   send(res,parsed.data);
 });
 
+function confirmDelivery(result:{ok:boolean;status?:number},isBatch=false){
+  const status=result.status;
+  if(result.ok)return;
+  if(status===429)ensure(false,429,'The mail provider reached its sending limit. Retry this draft later.');
+  if(status===401||status===403)ensure(false,502,'The mail provider rejected its credentials or sender. Check the info mail route and sender configuration.');
+  if(status&&status<500)ensure(false,502,'The mail provider rejected '+(isBatch?'this batch':'this email')+'. Check the recipients and sender configuration.');
+  ensure(false,502,'Could not confirm delivery. Retry the same draft to keep the existing send request ID.');
+}
+
 adminSendMail.post('/',async(req,res)=>{
   const input=contextFields.extend({...draftFields.shape,requestId:z.uuid()}).strict().parse(req.body);
   ensure(await mailRouteAvailable('info'),503,'Email sending is not configured');
@@ -121,7 +206,7 @@ adminSendMail.post('/',async(req,res)=>{
   const result=await sendMail({sender:'info',to:user.email,subject:input.subject,mail:{
     name:user.fullName,lines:input.message.split(/\r?\n\s*\r?\n/),
   }},'admin-mail/'+req.account._id+'/'+input.requestId);
-  ensure(result.ok,502,result.status?'The mail provider could not send this email. Please try again.':'Could not confirm whether the email was sent. Retry this same draft to avoid sending it twice.');
+  confirmDelivery(result);
   send(res,{sent:true});
 });
 
@@ -133,6 +218,6 @@ adminSendMail.post('/batch',async(req,res)=>{
   const result=await sendMailBatch(recipients.map(({user})=>({
     sender:'info',to:user.email,subject:input.subject,mail:{name:user.fullName,lines},
   })),'admin-mail-batch/'+req.account._id+'/'+input.requestId);
-  ensure(result.ok,502,result.status?'The mail provider could not send this batch. Please try again.':'Could not confirm whether the emails were sent. Retry this same draft to avoid sending them twice.');
+  confirmDelivery(result,true);
   send(res,{sent:true,count:recipients.length});
 });
