@@ -408,9 +408,11 @@ test('student and admin lifecycle, protected documents, verified payments and ce
     await write(admin.patch('/api/admin/coordinator-commission')).send({payoutDay:18,rows:[
       {product:'internship',label:'Internship Certificate',originalPaise:9900,taxPercent:0,commissionPercent:15},
       {product:'skill',label:'Skill Exam Certificate',originalPaise:2900,taxPercent:10,commissionPercent:10},
+      {product:'virtual-lab',label:'Virtual Lab Senior Access',originalPaise:4900,taxPercent:20,commissionPercent:15},
     ]}).expect(200);
     const prior=(await coordinator.get('/api/coordinator?month='+rewardBefore.currentMonth).expect(200)).body.data;
     assert.equal(prior.commission.rows[0].commissionPaise,1485);
+    assert.equal(prior.commission.rows[2].commissionPaise,588);
     assert.equal(prior.commission.payoutDay,18);
     assert.equal(prior.financials.paidPaise,990);
     await api.get('/api/coordinator-policy').expect(200).expect(({body})=>assert.equal(body.data.rows[1].commissionPaise,261));

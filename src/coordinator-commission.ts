@@ -4,7 +4,7 @@ import {config} from './config.js';
 import {audit,noStore,send,string} from './http.js';
 import {settings,transaction} from './models.js';
 
-export const commissionProducts=['internship','skill'] as const;
+export const commissionProducts=['internship','skill','virtual-lab'] as const;
 export type CommissionProduct=typeof commissionProducts[number];
 const percent=z.number().min(0).max(100);
 const commissionRow=z.object({
@@ -13,7 +13,7 @@ const commissionRow=z.object({
 }).strict();
 const commissionSettings=z.object({
   payoutDay:z.number().int().min(1).max(31),
-  rows:z.array(commissionRow).max(commissionProducts.length).refine(rows=>new Set(rows.map(row=>row.product)).size===rows.length,'Each certificate type can appear once'),
+  rows:z.array(commissionRow).max(commissionProducts.length).refine(rows=>new Set(rows.map(row=>row.product)).size===rows.length,'Each product can appear once'),
 }).strict();
 type CommissionRow=z.infer<typeof commissionRow>;
 const defaults:z.infer<typeof commissionSettings>={
