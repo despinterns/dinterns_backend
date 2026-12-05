@@ -75,6 +75,8 @@ test('domain labs persist on the second database, enforce progression and preser
 
   let state=(await write(student.post(path+'/start')).send({slug:'frontend-development'}).expect(201)).body.data;
   const attemptId=state.active._id,attemptPath=path+'/'+attemptId;
+  await api.get(path+'/awards').expect(401);
+  assert.deepEqual((await student.get(path+'/awards').expect(200)).body.data,[]);
   const studentsPath='/api/admin/virtual-labs/'+frontend._id+'/students';
   await student.get(studentsPath).expect(403);
   const labCount=(await admin.get('/api/admin/virtual-labs').expect(200)).body.data.find((row:{_id:string})=>row._id===frontend._id);
@@ -145,6 +147,8 @@ test('domain labs persist on the second database, enforce progression and preser
   assert.equal(state.awards[0].durationMinutes,220);
   assert.equal(state.awards[0].hours,220/60);
   assert.equal(state.awards[0].certificateId,undefined);
+  const juniorAwards=(await student.get(path+'/awards').expect(200)).body.data;
+  assert.deepEqual(juniorAwards.map(({level,slug}:{level:string;slug:string})=>({level,slug})),[{level:'junior',slug:'frontend-development'}]);
   await other.get(path+'/awards/'+attemptId+'/pdf').expect(404);
   await write(student.post(attemptPath+'/submit')).send({revision:state.revision,files:juniorFiles}).expect(403);
   await write(student.post(checkPath)).send({revision:state.revision,files:juniorFiles}).expect(403);
@@ -190,6 +194,15 @@ test('domain labs persist on the second database, enforce progression and preser
   assert.equal(state.active.submissions.length,0);
   assert.equal(state.awards.length,2);
   assert.deepEqual(state.awards.map((award:{durationMinutes:number})=>award.durationMinutes),[220,450]);
+  const switchedAwards=(await student.get(path+'/awards').expect(200)).body.data;
+  assert.ok(switchedAwards.some((award:{slug:string;certificateId:string})=>
+    award.slug==='frontend-development'&&award.certificateId===verified.certificateId));
+  assert.deepEqual((await other.get(path+'/awards').expect(200)).body.data,[]);
+  // Older completion records can still be linked to their lab after switching.
+  await stored.students.updateOne({'awards.attemptId':new mongoose.Types.ObjectId(attemptId)},{$unset:{'awards.$[].slug':1}});
+  const legacyAwards=(await student.get(path+'/awards').expect(200)).body.data;
+  assert.ok(legacyAwards.some((award:{slug:string;certificateId:string})=>
+    award.slug==='frontend-development'&&award.certificateId===verified.certificateId));
   assert.equal(String((await stored.students.findOne()).active?._id),state.active._id);
   await student.get(path+'/awards/'+attemptId+'/pdf').expect(200);
 

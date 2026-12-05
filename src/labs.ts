@@ -35,14 +35,31 @@ labCatalogue.get('/',async(_req,res)=>{
 async function seniorPaid(studentId:mongoose.Types.ObjectId,attemptId:mongoose.Types.ObjectId){
   return Boolean(await labPayments.exists({userId:studentId,labAttemptId:attemptId,status:'paid',testMode:paymentTestMode()}));
 }
+async function studentAwards(row:LabStudent|null){
+  if(!row)return [];
+  const {active}=row;
+  const matchesActive=(award:LabStudent['awards'][number])=>String(award.attemptId)===String(active?._id);
+  const legacyTitles=row.awards.filter(award=>!award.slug&&!matchesActive(award)).map(award=>award.domain);
+  const legacySlugs=new Map<string,string|undefined>();
+  if(legacyTitles.length){
+    const {definitions}=await labStorage();
+    const matches=await definitions.find({'definition.title':{$in:legacyTitles}}).select('slug definition.title').lean();
+    for(const match of matches){
+      const title=match.definition.title;
+      legacySlugs.set(title,legacySlugs.has(title)?undefined:match.slug??undefined);
+    }
+  }
+  return Promise.all(row.awards.map(async award=>{
+    const slug=award.slug??(matchesActive(award)?active?.definition.slug:legacySlugs.get(award.domain));
+    const minutes=await resolveLabAwardMinutes(award,active);
+    if(award.level!=='senior')return {...award,slug,level:'junior',...labDurationFields(minutes)};
+    const certificate=await syncLabCertificate(row._id,award,minutes);
+    return {...award,slug,...labDurationFields(certificate?.durationMinutes??minutes),certificateId:certificate?.status==='issued'?certificate.certificateId:undefined};
+  }));
+}
 async function studentView(row:LabStudent|null){
   const active=row?.active;
-  const awards=await Promise.all((row?.awards??[]).map(async award=>{
-    const minutes=await resolveLabAwardMinutes(award,active);
-    if(award.level!=='senior')return {...award,level:'junior',...labDurationFields(minutes)};
-    const certificate=row&&await syncLabCertificate(row._id,award,minutes);
-    return {...award,...labDurationFields(certificate?.durationMinutes??minutes),certificateId:certificate?.status==='issued'?certificate.certificateId:undefined};
-  }));
+  const awards=await studentAwards(row);
   if(!active)return {active:null,awards,fee:labFee,paymentsConfigured};
   const {definition,submissions,checkoutLease,previousWorkspace,...progress}=active;
   const payment=active.level===2?await labPayments.findOne({userId:row._id,labAttemptId:active._id,testMode:paymentTestMode()}).select('status amountInPaise originalAmountInPaise promoCode').lean():null;
@@ -71,7 +88,7 @@ async function loadStudent(id:string){
     const junior=row.awards.find(award=>String(award.attemptId)===String(active._id));
     const name=junior?.name??(await users.findById(id).select('fullName').lean())?.fullName;
     if(!name)return row;
-    const award={attemptId:active._id,name,domain:active.definition.title,level:'senior',durationMinutes:labDurationMinutes(active.definition),issuedAt:row.updatedAt??new Date()};
+    const award={attemptId:active._id,name,domain:active.definition.title,slug:active.definition.slug,level:'senior',durationMinutes:labDurationMinutes(active.definition),issuedAt:row.updatedAt??new Date()};
     return await students.findOneAndUpdate({_id:row._id,revision:row.revision},{$push:{awards:award},$inc:{revision:1}},{new:true}).lean<LabStudent|null>()
       ??await students.findById(id).lean<LabStudent|null>();
   }
@@ -91,6 +108,10 @@ async function loadStudent(id:string){
 studentLabs.get('/',async(req,res)=>{
   noStore(res);
   send(res,await studentView(await loadStudent(req.account._id)));
+});
+studentLabs.get('/awards',async(req,res)=>{
+  noStore(res);
+  send(res,await studentAwards(await loadStudent(req.account._id)));
 });
 studentLabs.post('/start',async(req,res)=>{
   await requireVirtualLabsAvailable();
@@ -112,7 +133,11 @@ studentLabs.post('/start',async(req,res)=>{
   try{
     const filter:FilterQuery<LabStudent>={...studentPath(req.account._id),revision:row?.revision??0,
       $or:[{'active.checkoutLease':{$exists:false}},{'active.checkoutLease.until':{$lte:new Date()}}]};
-    const awards=(row?.awards??[]).map(award=>({...award,durationMinutes:attemptAwardMinutes(award,row?.active)}));
+    const awards=(row?.awards??[]).map(award=>{
+      const current=row?.active;
+      return {...award,slug:award.slug??(String(award.attemptId)===String(current?._id)?current?.definition.slug:undefined),
+        durationMinutes:attemptAwardMinutes(award,current)};
+    });
     const updated=await students.findOneAndUpdate(filter,{$set:{active:active as Record<string,unknown>,awards},$inc:{revision:1}},{new:true,upsert:!row}).lean<LabStudent|null>();
     ensure(updated,409,'Your active lab changed. Refresh the workspace');
     send(res,await studentView(updated),201);
@@ -211,7 +236,7 @@ function approved(row:LabStudent,active:LabAttempt,name:string){
   if(active.level>=1){
     const level=active.level===2?'senior':'junior';
     if(!row.awards.some(award=>String(award.attemptId)===String(active._id)&&(award.level??'junior')===level)){
-      row.awards.push({attemptId:active._id,name,domain:active.definition.title,issuedAt:new Date(),level,durationMinutes:labDurationMinutes(active.definition,level)});
+      row.awards.push({attemptId:active._id,name,domain:active.definition.title,slug:active.definition.slug,issuedAt:new Date(),level,durationMinutes:labDurationMinutes(active.definition,level)});
     }
   }
   if(active.level===2){active.finished=true;return;}

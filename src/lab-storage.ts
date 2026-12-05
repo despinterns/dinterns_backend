@@ -20,7 +20,7 @@ export type LabAttempt={
   previousWorkspace?:{definition:LabDefinition;draft:LabFiles};
   submissions:Partial<Record<number,LabSubmission>>;checkoutLease?:{token:string;until:Date};
 };
-export type LabAward={attemptId:mongoose.Types.ObjectId;name:string;domain:string;issuedAt:Date;level?:'junior'|'senior';durationMinutes?:number};
+export type LabAward={attemptId:mongoose.Types.ObjectId;name:string;domain:string;slug?:string;issuedAt:Date;level?:'junior'|'senior';durationMinutes?:number};
 export type LabStudent={_id:mongoose.Types.ObjectId;revision:number;active?:LabAttempt;awards:LabAward[];updatedAt?:Date};
 
 let storage:ReturnType<typeof connect>|undefined;
@@ -31,7 +31,7 @@ async function connect(){
     const definitions=connection.model('LabDefinition',new Schema({
       slug:{type:String,unique:true},published:Boolean,definition:Schema.Types.Mixed,revision:Number,
     },{timestamps:true,collection:'definitions'}));
-    const awardSchema=new Schema<LabAward>({attemptId:Schema.Types.ObjectId,name:String,domain:String,issuedAt:Date,level:String,durationMinutes:Number},{_id:false});
+    const awardSchema=new Schema<LabAward>({attemptId:Schema.Types.ObjectId,name:String,domain:String,slug:String,issuedAt:Date,level:String,durationMinutes:Number},{_id:false});
     const students=connection.model<LabStudent>('LabStudent',new Schema<LabStudent>({
       revision:{type:Number,required:true},active:Schema.Types.Mixed,awards:{type:[awardSchema],default:[]},
     },{timestamps:true,minimize:false,collection:'students'}));
