@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import {after,before,test} from 'node:test';
 import {createHash,createHmac} from 'node:crypto';
+import {Writable} from 'node:stream';
+import {v2 as cloud,type UploadApiOptions,type UploadApiResponse} from 'cloudinary';
 import bcrypt from 'bcryptjs';
 import mongoose from 'mongoose';
 import {MongoMemoryReplSet} from 'mongodb-memory-server';
@@ -720,6 +722,83 @@ test('public contact requests reach the support inbox and accept staff email rep
   assert.match(reply?.from??'',/support@dinterns\.online/);
   assert.match(reply?.text??'',/Our team can help with your enquiry/);
   assert.ok(reply?.text.includes(data.ticketId));
+});
+
+test('support screenshots stay private and are deleted manually or two months after closure',async t=>{
+  const {cleanSupportScreenshots,screenshotExpiry}=await import('../src/support-screenshots.js');
+  const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/ZesAAAAASUVORK5CYII=','base64');
+  const assets=new Set<string>();
+  let failDeletion=false;
+  t.mock.method(cloud.uploader,'upload_stream',(options:UploadApiOptions,callback:(err:null,result:Partial<UploadApiResponse>)=>void)=>{
+    const id=options.public_id!;
+    assert.match(id,/^dinterns\/support-screenshots\//);
+    assert.equal(options.resource_type,'image');
+    assert.equal(options.type,'authenticated');
+    return new Writable({write(_chunk,_encoding,done){done();},final(done){
+      assets.add(id);
+      callback(null,{public_id:id,type:'authenticated',resource_type:'image',format:'png'});
+      done();
+    }});
+  });
+  t.mock.method(cloud.uploader,'destroy',async(id:string)=>{
+    if(failDeletion)throw new Error('Storage unavailable');
+    return {result:assets.delete(id)?'ok':'not found'};
+  });
+  const realFetch=globalThis.fetch;
+  globalThis.fetch=async(input,options)=>{
+    const url=new URL(String(input));
+    if(url.hostname!=='api.cloudinary.com')return realFetch(input,options);
+    assert.match(url.pathname,/\/image\/download$/);
+    assert.equal(url.searchParams.get('type'),'authenticated');
+    assert.ok(url.searchParams.get('signature'));
+    assert.ok(assets.has(url.searchParams.get('public_id')??''));
+    return new Response(new Uint8Array(png));
+  };
+  const contact=()=>write(api.post('/api/contact')).field('fullName','Nisha Gupta').field('email','images@example.com')
+    .field('category','Other').field('subject','Screenshot help').field('description','Please check these screenshots.');
+  try{
+    await contact().attach('screenshots',Buffer.from('fake image'),{filename:'spoof.png',contentType:'image/png'}).expect(415);
+    await contact().attach('screenshots',Buffer.alloc(5*1024*1024+1),'large.png').expect(413);
+    const tooMany=contact();
+    for(let i=0;i<4;i++)tooMany.attach('screenshots',png,'screen.png');
+    await tooMany.expect(400);
+    assert.equal(assets.size,0);
+    const uploaded=await contact().attach('screenshots',png,'screen.png').attach('screenshots',png,'another.png').expect(201);
+    const ticket=await models.tickets.findOne({ticketId:uploaded.body.data.ticketId}).orFail();
+    const path='/api/admin/support/tickets/'+ticket._id;
+    const detail=(await admin.get(path).expect(200)).body.data;
+    assert.equal(detail.screenshots.length,2);
+    const [first,second]=detail.screenshots.map((image:{_id:string})=>image._id);
+    const imagePath=path+'/screenshots/'+first;
+    await api.get(imagePath).expect(401);
+    await student.get(imagePath).expect(403);
+    await admin.get(imagePath).expect(200).expect('Content-Type',/image\/png/).expect('Cache-Control',/no-store/);
+
+    failDeletion=true;
+    await write(admin.delete(imagePath)).expect(502);
+    assert.ok(await models.supportScreenshots.exists({_id:first}));
+    failDeletion=false;
+    await write(admin.delete(imagePath)).expect(204);
+    await admin.get(imagePath).expect(404);
+    assert.equal(assets.size,1);
+
+    const status=(value:string)=>write(admin.patch(path+'/status')).send({status:value,priority:'Normal'}).expect(200);
+    await status('Closed');
+    await status('Open');
+    assert.equal((await models.supportScreenshots.findById(second))?.deleteAfter,undefined);
+    await status('Closed');
+    const expiry=(await models.supportScreenshots.findById(second).orFail()).deleteAfter as Date;
+    await cleanSupportScreenshots(new Date(expiry.getTime()-1));
+    assert.ok(await models.supportScreenshots.exists({_id:second}));
+    await cleanSupportScreenshots(expiry);
+    assert.equal(await models.supportScreenshots.exists({_id:second}),null);
+    assert.equal(assets.size,0);
+    assert.equal((await admin.get(path).expect(200)).body.data.screenshots.length,0);
+    assert.equal(screenshotExpiry(new Date('2026-12-31T13:00:00Z')).toISOString(),'2027-02-28T13:00:00.000Z');
+
+    await write(student.post('/api/support/tickets')).field('category','Other').field('subject','Student screenshot')
+      .field('description','An attached image from my account.').attach('screenshots',png,'screen.png').expect(201);
+  }finally{globalThis.fetch=realFetch;}
 });
 
 test('admin inbox imports only support mail and sends a reply in the original email thread',async()=>{

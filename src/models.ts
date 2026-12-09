@@ -177,6 +177,11 @@ export const tickets = collection('support_tickets',{
   ticketId:{type:String,unique:true},userId:{type:Id,index:true},studentName:String,email:String,phone:String,enrollmentId:Id,studentInternshipId:String,
   category:String,subject:String,description:String,status:{type:String,index:true},priority:String,
 });
+export const supportScreenshots=collection('support_screenshots',{
+  ticketId:Id,format:String,deleteAfter:Date,deleteLease:Date,deleting:Boolean,
+});
+supportScreenshots.schema.index({ticketId:1});
+supportScreenshots.schema.index({deleteAfter:1});
 export const conversations = collection('conversations',{
   userId:{type:Id,index:true},enrollmentId:Id,ticketId:{type:Id,unique:true,sparse:true},subject:String,studentReadAt:Date,adminReadAt:Date,
   lastAuthorRole:String,

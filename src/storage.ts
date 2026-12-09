@@ -59,12 +59,12 @@ function uploadError(error:unknown,pdf:boolean){
   if(status===413)return new HttpError(413,pdf?'Cloudinary rejected the size of this PDF. Try a smaller file.':'Cloudinary rejected the size of this image. Try a smaller file.');
   return new HttpError(502,pdf?'The PDF could not be uploaded to Cloudinary. Please try again.':'The image could not be uploaded to Cloudinary. Please try again.');
 }
-async function uploadAsset(bytes:Buffer,id:string,pdf:boolean){
+async function uploadAsset(bytes:Buffer,id:string,pdf:boolean,privateImage=false){
   configured();
   return await new Promise<UploadApiResponse>((resolve,reject)=>{
     const upload=cloud.uploader.upload_stream({
       public_id:id,
-      resource_type:pdf?'raw':'image',type:pdf?'authenticated':'upload',
+      resource_type:pdf?'raw':'image',type:pdf||privateImage?'authenticated':'upload',
       overwrite:false,timeout:12000,
     },(error,result)=>{
       if(error||!result){reject(uploadError(error,pdf));return;}
@@ -117,3 +117,30 @@ async function fetchPrivatePdf(id:string,label:string){
 }
 export const fetchTask=(id:string)=>fetchPrivatePdf(id,'The task PDF');
 export const fetchPayoutPdf=(id:string)=>fetchPrivatePdf(id,'The payout PDF');
+
+export async function uploadSupportScreenshot(file:Express.Multer.File,id:string){
+  const result=await uploadAsset(file.buffer,id,false,true);
+  ensure(result.public_id===id&&result.resource_type==='image'&&result.type==='authenticated'&&
+    ['png','jpg','webp'].includes(result.format),502,'Cloudinary did not confirm private screenshot storage.');
+  return result.format;
+}
+export async function removeSupportScreenshot(id:string){
+  configured();
+  const options={resource_type:'image',type:'authenticated',invalidate:true,timeout:12000} as const;
+  const result=await cloud.uploader.destroy(id,options).catch(()=>null);
+  ensure(result?.result==='ok'||result?.result==='not found',502,'Cloudinary could not delete this screenshot. Please try again.');
+}
+export async function fetchSupportScreenshot(id:string,format:string){
+  configured();
+  const url=cloud.utils.private_download_url(id,format,{
+    resource_type:'image',type:'authenticated',expires_at:Math.floor(Date.now()/1000)+90,
+  });
+  const response=await fetch(url,{redirect:'error',signal:AbortSignal.timeout(12000)}).catch(()=>null);
+  if(!response?.ok||Number(response.headers.get('content-length')??0)>imageLimit){
+    await response?.body?.cancel().catch(()=>{});
+    throw new HttpError(502,'The screenshot could not be loaded. Please try again.');
+  }
+  const bytes=await response.arrayBuffer().catch(()=>null);
+  ensure(bytes&&bytes.byteLength<=imageLimit,502,'The screenshot could not be loaded.');
+  return Buffer.from(bytes);
+}

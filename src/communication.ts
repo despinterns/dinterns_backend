@@ -3,11 +3,12 @@ import {Router,type Request} from 'express';
 import {rateLimit} from 'express-rate-limit';
 import {config} from './config.js';
 import {z} from 'zod';
-import {users,notifications,conversations,messages,tickets,enrollments,announcements,domains,transaction} from './models.js';
-import {audit,candidateName,email,ensure,escaped,key,notify,oid,send,string} from './http.js';
+import {users,notifications,conversations,messages,tickets,supportScreenshots,enrollments,announcements,domains,transaction} from './models.js';
+import {audit,candidateName,email,ensure,escaped,key,noStore,notify,oid,send,string} from './http.js';
 import {tracking} from './workflow.js';
 import {queueAddressMail,queueMail} from './email.js';
 import {canSupport} from './employees.js';
+import {createTicketWithScreenshots,deleteTicketScreenshot,parseScreenshots,screenshotExpiry,viewSupportScreenshot} from './support-screenshots.js';
 export const ticketStatuses=['Open','In Progress','Awaiting Student Reply','Resolved','Closed'] as const;
 export const categories=['Account & Login','Internship Application','Offer Letter','Task Download','Task Submission','Submission Review','Certificate','Payment','Profile Correction','Technical Issue','Other'] as const;
 const body=z.object({content:string(1,5000),sender:z.enum(['support','info']).optional()}).strict();
@@ -65,16 +66,17 @@ async function createTicket(fields:Record<string,unknown>,actor:Request['account
   return ticket;
 }
 export const contactRoutes=Router();
-contactRoutes.post('/',rateLimit({windowMs:15*60_000,limit:config.NODE_ENV==='test'?100:5}),async(req,res)=>{
+contactRoutes.post('/',rateLimit({windowMs:15*60_000,limit:config.NODE_ENV==='test'?100:5}),parseScreenshots,async(req,res)=>{
   const input=ticketFields.extend({fullName:candidateName,email,phone:string(7,25).regex(/^\+?[\d ().-]+$/,'Enter a valid phone number').optional()}).strict().parse(req.body);
   const {fullName,...fields}=input;
-  const ticket=await transaction(()=>createTicket({...fields,studentName:fullName},null));
+  const ticket=await createTicketWithScreenshots(req.files as Express.Multer.File[]??[],()=>createTicket({...fields,studentName:fullName},null));
   send(res,{ticketId:ticket.ticketId},201);
 });
 export const supportRoutes=Router();
-supportRoutes.post('/tickets',async(req,res)=>{
+const memberUploadLimit=rateLimit({windowMs:15*60_000,limit:config.NODE_ENV==='test'?100:5});
+supportRoutes.post('/tickets',(req,res,next)=>req.is('multipart/form-data')?memberUploadLimit(req,res,next):next(),parseScreenshots,async(req,res)=>{
   const input=ticketFields.extend({enrollmentId:oid.optional()}).strict().parse(req.body);
-  const row=await transaction(async()=>{
+  const row=await createTicketWithScreenshots(req.files as Express.Multer.File[]??[],async()=>{
     const enrollment=input.enrollmentId?await enrollments.findOne({_id:input.enrollmentId,userId:req.account._id}):null;
     ensure(!input.enrollmentId||enrollment,404,'Related internship not found');
     return createTicket({...input,studentName:req.account.fullName,email:req.account.email,phone:req.account.mobileNumber,
@@ -91,7 +93,8 @@ export async function ticketDetail(req:Request){
   ensure(row,404,'Ticket not found');
   const conversation=await conversations.findOne({ticketId:row._id}).select('_id');
   const related=canSupport(req.account)&&row.enrollmentId?await enrollments.findById(row.enrollmentId).select('studentInternshipId internshipStatus certificatePaymentStatus').lean():null;
-  return {...row,conversationId:conversation?._id,related};
+  const screenshots=canSupport(req.account)?await supportScreenshots.find({ticketId:row._id}).sort({_id:1}).select('_id').lean():undefined;
+  return {...row,conversationId:conversation?._id,related,screenshots};
 }
 supportRoutes.get('/tickets/:id',async(req,res)=>send(res,await ticketDetail(req)));
 export async function replyTicket(req:Request){
@@ -130,13 +133,32 @@ adminCommunication.get('/notification-recipients',async(req,res)=>{
   const items=await users.find({accountStatus:'active',$or:[{fullName:match},{email:match}]}).select('fullName email').limit(20).lean();
   send(res,{items});
 });
-adminCommunication.get('/support/tickets/:id',async(req,res)=>send(res,await ticketDetail(req)));
+adminCommunication.get('/support/tickets/:id',async(req,res)=>{
+  noStore(res);
+  send(res,await ticketDetail(req));
+});
+adminCommunication.get('/support/tickets/:id/screenshots/:imageId',async(req,res)=>{
+  noStore(res);
+  const {format,bytes}=await viewSupportScreenshot(key(req),key(req,'imageId'));
+  res.type(format==='jpg'?'image/jpeg':'image/'+format).send(bytes);
+});
+adminCommunication.delete('/support/tickets/:id/screenshots/:imageId',async(req,res)=>{
+  await deleteTicketScreenshot(key(req),key(req,'imageId'));
+  await audit(req.account._id,'support.screenshot.delete',key(req));
+  res.sendStatus(204);
+});
 adminCommunication.post('/support/tickets/:id/reply',async(req,res)=>send(res,await replyTicket(req),201));
 adminCommunication.patch('/support/tickets/:id/status',async(req,res)=>{
   const input=z.object({status:z.enum(ticketStatuses),priority:z.enum(['Low','Normal','High','Urgent'])}).strict().parse(req.body);
   await transaction(async()=>{
     const row=await tickets.findByIdAndUpdate(key(req),{$set:input});
     ensure(row,404,'Ticket not found');
+    const terminal=(status:string)=>status==='Closed'||status==='Resolved';
+    if(terminal(row.status)!==terminal(input.status)){
+      await supportScreenshots.updateMany({ticketId:row._id,deleting:{$ne:true}},terminal(input.status)
+        ?{$set:{deleteAfter:screenshotExpiry(new Date())}}
+        :{$unset:{deleteAfter:1}});
+    }
     if(row.userId)await notify(row.userId,'Support ticket updated',input.status,'/student/support?record='+row._id);
     await audit(req.account._id,'support.status',row._id,input);
   });

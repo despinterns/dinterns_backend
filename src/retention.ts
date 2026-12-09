@@ -4,6 +4,7 @@ import {emailOutbox,examAttempts,labDeletionJobs,notifications,supportMailMessag
 import {config} from './config.js';
 import {labStorage} from './lab-storage.js';
 import {runInternshipSweep} from './internship-lifecycle.js';
+import {cleanSupportScreenshots} from './support-screenshots.js';
 import {checkoutStillAuthorized} from './payments.js';
 
 const day=86_400_000;
@@ -54,7 +55,7 @@ export async function runRetentionSweep(now=new Date()){
     // Apply the shorter read retention alongside the existing MongoDB TTL index.
     notifications.deleteMany({readAt:{$lte:before(now,15)}}),
     notifications.deleteMany({readAt:null,createdAt:{$lte:before(now,30)}}),
-    cleanDeletedLabAccounts(),
+    cleanDeletedLabAccounts(),cleanSupportScreenshots(now),
   ]);
   const errors=results.flatMap(result=>result.status==='rejected'?[result.reason]:[]);
   if(errors.length)throw new AggregateError(errors,'Data retention sweep failed');
