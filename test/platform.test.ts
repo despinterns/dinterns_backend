@@ -525,7 +525,17 @@ test('student and admin lifecycle, protected documents, verified payments and ce
     await write(admin.patch('/api/admin/settings')).send({...reviewVisibility,showPublicReviews:true,showProgramReviews:false}).expect(200);
     await api.get('/api/reviews/public').expect(200).expect(({body})=>assert.equal(body.data.total,1));
     await api.get('/api/reviews/public?kind=program').expect(200).expect(({body})=>assert.equal(body.data.visible,false));
-    await write(admin.patch('/api/admin/settings')).send({...reviewVisibility,showPublicReviews:true,showProgramReviews:true}).expect(200);
+    await write(admin.patch('/api/admin/settings')).send({...reviewVisibility,showPublicReviews:true,showProgramReviews:true,showReviewCount:false}).expect(200);
+    for(const kind of ['site','program']){
+      const {body:{data}}=await api.get('/api/reviews/public?kind='+kind).expect(200);
+      assert.equal(data.showReviewCount,false);
+      assert.equal(data.visible,true);
+      assert.equal(data.total,1);
+      assert.equal(data.items.length,1);
+      assert.ok(data.average>0);
+    }
+    await write(admin.patch('/api/admin/settings')).send({...reviewVisibility,showPublicReviews:true,showProgramReviews:true,showReviewCount:true}).expect(200);
+    assert.equal((await api.get('/api/reviews/public')).body.data.showReviewCount,true);
     status='refunded';
     const refund=JSON.stringify({event:'refund.processed',payload:{refund:{entity:{payment_id:'pay_known'}}}});
     await api.post('/api/payments/webhook').set('Content-Type','application/json').set('X-Razorpay-Signature',sign(secret,refund)).send(refund).expect(200);

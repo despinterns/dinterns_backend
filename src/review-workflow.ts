@@ -49,7 +49,7 @@ publicReviews.get('/',async(req,res)=>{
     limit:z.coerce.number().int().min(1).max(50).default(9),kind:z.enum(['site','program']).default('site'),
   }).parse(req.query);
   const program=kind==='program';
-  const visibility=await settings.findOne({key:'main'}).select('showPublicReviews showProgramReviews').lean();
+  const visibility=await settings.findOne({key:'main'}).select('showPublicReviews showProgramReviews showReviewCount').lean();
   if((program?visibility?.showProgramReviews:visibility?.showPublicReviews)===false)return send(res,{visible:false,items:[],average:0,total:0,page,limit});
   const source:PipelineStage[]=program?legacyOrProgram(true):[
     {$match:publicFilter},{$unionWith:{coll:reviews.collection.name,pipeline:legacyOrProgram(false)}},
@@ -60,5 +60,5 @@ publicReviews.get('/',async(req,res)=>{
       stats:[{$group:{_id:null,average:{$avg:'$rating'},total:{$sum:1}}}],
     }},
   ]);
-  send(res,{visible:true,items,average:stats[0]?.average??0,total:stats[0]?.total??0,page,limit});
+  send(res,{visible:true,showReviewCount:visibility?.showReviewCount!==false,items,average:stats[0]?.average??0,total:stats[0]?.total??0,page,limit});
 });

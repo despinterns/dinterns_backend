@@ -395,7 +395,7 @@ admin.patch('/settings/virtual-labs-maintenance',async(req,res)=>{
 });
 admin.patch('/settings',async(req,res)=>{
   const input=z.object({signatory:string(3,100),reviewTime:string(0,150).default(''),referralRewardPaise:rewardPaise.optional(),
-    showPublicReviews:z.boolean().optional(),showProgramReviews:z.boolean().optional()}).strict().parse(req.body);
+    showPublicReviews:z.boolean().optional(),showProgramReviews:z.boolean().optional(),showReviewCount:z.boolean().optional()}).strict().parse(req.body);
   await transaction(async()=>{
     await settings.updateOne({key:'main'},{$set:input},{upsert:true});
     await audit(req.account._id,'platform.settings','main');
