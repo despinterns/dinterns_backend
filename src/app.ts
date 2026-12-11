@@ -25,6 +25,7 @@ import {adminBroadcasts,emailPreferences} from './broadcasts.js';
 import {adminLabs,labCatalogue,labPreview,labTools,studentLabs} from './labs.js';
 import {labCertificateId,labDurationFields,legacyVerifiedLabMinutes,saveVerifiedLabMinutes} from './lab-certificates.js';
 import {internshipBundleFee} from './promos.js';
+import {ownerPortfolio,portfolioEnabled,publicPortfolio} from './portfolio.js';
 
 export function createApp(){
   const app=express();
@@ -67,6 +68,10 @@ export function createApp(){
   app.use('/api/contact',contactRoutes);
   app.use('/api/internships',publicDomains);
   app.use('/api/examinations',examCatalogue);
+  if(portfolioEnabled){
+    app.use('/api/portfolios',publicPortfolio);
+    app.use('/api/student/portfolio',auth,role('student','coordinator'),ownerPortfolio);
+  }
   app.post('/api/certificates/verify',rateLimit({windowMs:60_000,limit:12}),async(req,res)=>{
     noStore(res);
     const {id}=z.object({id:z.union([enrollmentCode,z.string().trim().toUpperCase().regex(/^DI\/EXAM\/[A-F0-9]{16}$/),z.string().trim().toUpperCase().regex(labCertificateId)])}).strict().parse(req.body);
@@ -96,7 +101,7 @@ export function createApp(){
   app.use('/api/coordinator-policy',publicCommission);
   app.get('/api/settings/public',async(_req,res)=>{
     const row=await settings.findOne({key:'main'}).lean();
-    send(res,{policyVersion,rulesVersion,fee:config.CERTIFICATE_FEE_PAISE,internshipBundleFee,examCertificateFee,paymentsConfigured,promoCodesEnabled:true,reviewTime:row?.reviewTime||''});
+    send(res,{policyVersion,rulesVersion,fee:config.CERTIFICATE_FEE_PAISE,internshipBundleFee,examCertificateFee,paymentsConfigured,promoCodesEnabled:true,reviewTime:row?.reviewTime||'',portfolioEnabled});
   });
   app.use('/api/student/examinations',auth,role('student','coordinator'),studentExams);
   app.use('/api/student/virtual-labs',auth,role('student','coordinator'),studentLabs);

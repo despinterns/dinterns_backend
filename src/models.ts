@@ -241,5 +241,13 @@ export const companyPayoutMonths=collection('company_payout_months',{_id:String,
 export const companyPayoutArchives=collection('company_payout_archives',{
   _id:String,report:Mixed,pdfUploadId:String,pdfAssetId:String,pdfDeletePending:Boolean,pdfDeletedAt:Date,closedAt:Date,
 });
+export const portfolios=collection('student_portfolios',{
+  userId:{type:Id,unique:true},slug:{type:String,unique:true},content:Mixed,assets:Mixed,revision:Number,
+  tier:String,published:Boolean,lastOwnerAt:Date,freeDeadline:Date,freeNotifiedFor:Date,
+  internshipClaim:Mixed,paidUntil:Date,
+});
+portfolios.schema.index({freeDeadline:1,_id:1},{partialFilterExpression:{tier:'free'}});
+export const portfolioAssetJobs=collection('portfolio_asset_jobs',{_id:String,kind:String,deleteAfter:Date});
+portfolioAssetJobs.schema.index({deleteAfter:1});
 export const models = Object.values(mongoose.models);
 export const transaction = <T>(work:()=>Promise<T>) => mongoose.connection.transaction(work);

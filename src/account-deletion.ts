@@ -1,6 +1,7 @@
 import type {Request,Response} from 'express';
 import {z} from 'zod';
 import {email,ensure,key,send} from './http.js';
+import {removeAccountPortfolio} from './portfolio-assets.js';
 import {
   users,sessions,emailOtps,emailOutbox,policies,enrollments,submissions,evaluations,offerLetters,
   certificates,certificateVersions,payments,certificateDatePayments,examAttempts,examPayments,examCertificates,paymentEvents,labPayments,labCertificates,labDeletionJobs,
@@ -17,6 +18,7 @@ export async function deleteUserAccount(req:Request,res:Response){
     ensure(account.role!=='admin',403,'Administrator accounts cannot be deleted from this screen');
     ensure(account.email===confirmEmail,400,'Enter the email address shown on the account to confirm deletion');
     await users.deleteOne({_id:id,role:{$ne:'admin'}});
+    await removeAccountPortfolio(id);
 
     const owner={userId:id};
     const enrollmentIds=await enrollments.distinct('_id',owner);

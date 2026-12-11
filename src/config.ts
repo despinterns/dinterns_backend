@@ -7,6 +7,10 @@ const schema = z.object({
   MONGODB_URI: z.string().min(1),
   MONGODB_URI2: z.string().trim().pipe(z.string().regex(/^mongodb(?:\+srv)?:\/\//).or(z.literal(''))).default(''),
   LAB_RUNNER_ENABLED: z.enum(['true','false']).default('false').transform(value=>value==='true'),
+  PORTFOLIO_ENABLED: z.enum(['true','false']).default('false').transform(value=>value==='true'),
+  PORTFOLIO_PURGE_MODE: z.enum(['dry-run','enabled']).default('dry-run'),
+  PORTFOLIO_INTERNSHIP_REAPPLICATION: z.enum(['disabled','new-completion']).default('disabled'),
+  PORTFOLIO_DB_BUDGET_BYTES: z.coerce.number().int().min(0).default(0),
   JWT_SECRET: z.string().min(32),
   JWT_REFRESH_SECRET: z.string().min(32),
   JWT_ACCESS_EXPIRY: z.coerce.number().int().min(60).default(900),
@@ -36,6 +40,7 @@ const schema = z.object({
   COOKIE_DOMAIN: z.string().default(''),
   TRUST_PROXY_HOPS: z.coerce.number().int().nonnegative().default(0),
 }).superRefine((env, ctx) => {
+  if(env.NODE_ENV==='production'&&env.PORTFOLIO_ENABLED&&!env.PORTFOLIO_DB_BUDGET_BYTES)ctx.addIssue({code:'custom',path:['PORTFOLIO_DB_BUDGET_BYTES'],message:'Set a measured database budget before enabling portfolios'});
   if (env.JWT_SECRET === env.JWT_REFRESH_SECRET) ctx.addIssue({code:'custom',path:['JWT_REFRESH_SECRET'],message:'Use distinct JWT secrets'});
   if (Boolean(env.PAYU_MERCHANT_KEY)!==Boolean(env.PAYU_MERCHANT_SALT)) ctx.addIssue({code:'custom',path:['PAYU_MERCHANT_KEY'],message:'Configure the PayU merchant key and salt together'});
   if (env.PAYU_CALLBACK_BASE_URL && !env.PAYU_CALLBACK_BASE_URL.startsWith('https://')) {

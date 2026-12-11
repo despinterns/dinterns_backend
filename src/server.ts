@@ -6,6 +6,7 @@ import {startEmailWorker} from './email.js';
 import {startInternshipWorker,startRetentionWorker} from './retention.js';
 import {models,preparePayoutIndexes} from './models.js';
 import {initializeAdminActivity} from './admin-activity.js';
+import {startPortfolioWorker} from './portfolio.js';
 
 async function main(){
   await mongoose.connect(config.MONGODB_URI,{serverSelectionTimeoutMS:12000,maxPoolSize:20});
@@ -16,6 +17,7 @@ async function main(){
   const stopEmailWorker=startEmailWorker();
   const stopRetentionWorker=startRetentionWorker();
   const stopInternshipWorker=startInternshipWorker();
+  const stopPortfolioWorker=startPortfolioWorker();
   const server=createApp().listen(config.PORT,()=>console.log('DInterns API listening on '+config.PORT));
   server.requestTimeout=60_000;
   const shutdown=()=>{
@@ -23,6 +25,7 @@ async function main(){
     stopEmailWorker();
     stopRetentionWorker();
     stopInternshipWorker();
+    stopPortfolioWorker();
     const timer=setTimeout(()=>process.exit(1),15_000);timer.unref();
     server.close(()=>{void mongoose.disconnect().then(()=>process.exit(0));});
   };
