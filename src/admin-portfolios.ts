@@ -3,18 +3,31 @@ import type {PipelineStage} from 'mongoose';
 import {z} from 'zod';
 import {config} from './config.js';
 import {paymentTestMode} from './coordinators.js';
-import {escaped,noStore,pagination,send} from './http.js';
+import {audit,ensure,escaped,noStore,pagination,send} from './http.js';
+import {role} from './auth.js';
 import {stages} from './internship-lifecycle.js';
-import {certificates,enrollments,payments,portfolioPayments,portfolios,users} from './models.js';
-import {dayMs} from './portfolio-policy.js';
+import {certificates,enrollments,payments,portfolioPayments,portfolios,settings,transaction,users} from './models.js';
+import {dayMs,portfolioSiteVisible,portfolioVisibility} from './portfolio-policy.js';
 
 const filters=pagination.pick({page:true,q:true}).extend({
   status:z.enum(['','active','inactive','expired','restricted']).default(''),
 });
 const limit=20;
 export const adminPortfolios=Router();
+adminPortfolios.use(role('admin'),(_req,res,next)=>{noStore(res);next();});
+adminPortfolios.get('/visibility',async(_req,res)=>{
+  send(res,{available:config.PORTFOLIO_ENABLED,visible:await portfolioSiteVisible()});
+});
+adminPortfolios.patch('/visibility',async(req,res)=>{
+  ensure(config.PORTFOLIO_ENABLED,409,'Portfolio is disabled in this environment.');
+  const {visible}=z.object({visible:z.boolean()}).strict().parse(req.body);
+  await transaction(async()=>{
+    await settings.updateOne({key:'main'},{$set:{showPortfolios:visible}},{upsert:true});
+    await audit(req.account._id,'platform.portfolio_visibility','main',{visible});
+  });
+  send(res,{available:config.PORTFOLIO_ENABLED,visible:portfolioVisibility(visible)});
+});
 adminPortfolios.get('/',async(req,res)=>{
-  noStore(res);
   const input=filters.parse(req.query),now=new Date();
   const proofMode=paymentTestMode()?true:{$in:[false,null]};
   const allowTestTerms=config.PAYU_ENV==='test';

@@ -2,6 +2,14 @@ import mongoose from 'mongoose';
 import {z} from 'zod';
 import {email,ensure,string} from './http.js';
 import {config,payuConfigured} from './config.js';
+import {settings} from './models.js';
+
+export const portfolioVisibility=(preference?:boolean)=>config.PORTFOLIO_ENABLED&&preference!==false;
+export async function portfolioSiteVisible(){
+  if(!config.PORTFOLIO_ENABLED)return false;
+  const row=await settings.findOne({key:'main'}).select('showPortfolios').lean();
+  return portfolioVisibility(row?.showPortfolios);
+}
 
 export const portfolioPlans={
   free:{about:250,skills:3,projects:3,contacts:2,profiles:2},

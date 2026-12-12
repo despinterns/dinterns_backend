@@ -137,6 +137,25 @@ test('₹39 portfolio PayU checkout verifies capture once, appears in Admin and 
   assert.equal(list.items[0]._id,order._id);
   assert.equal(list.items[0].amountInPaise,3900);
   assert.equal((await admin.get('/api/admin/payments/'+order._id).expect(200)).body.data.kind,'portfolio');
+  const saved=(await student.patch('/api/student/portfolio').set('Origin',origin).set('X-DInterns','web')
+    .send({revision:unlocked.revision,content:{...unlocked.content,name:'Maya Portfolio'}}).expect(200)).body.data.profile;
+  await write('/api/student/portfolio/visibility').send({revision:saved.revision,published:true}).expect(200);
+  const publicPath='/api/portfolios/'+profile.slug;
+  const visibility='/api/admin/portfolios/visibility';
+  const toggle=(visible:boolean)=>admin.patch(visibility).set('Origin',origin).set('X-DInterns','web').send({visible});
+  await student.patch(visibility).set('Origin',origin).set('X-DInterns','web').send({visible:false}).expect(403);
+  await api.get(publicPath).expect(200);
+  await toggle(false).expect(200);
+  assert.equal((await api.get('/api/settings/public').expect(200)).body.data.portfolioEnabled,false);
+  for(const suffix of ['', '/credentials','/pdf','/assets/resume'])await api.get(publicPath+suffix).expect(404);
+  await student.get('/api/student/portfolio').expect(404);
+  await write('/api/payments/portfolio/order').expect(404);
+  await write('/api/payments/portfolio/'+order._id+'/reconcile').expect(200);
+  await admin.get('/api/admin/portfolios').expect(200);
+  await toggle(true).expect(200);
+  assert.equal((await api.get('/api/settings/public').expect(200)).body.data.portfolioEnabled,true);
+  assert.equal((await api.get(publicPath).expect(200)).body.data.name,'Maya Portfolio');
+  await api.get(publicPath+'/pdf').expect(200);
   const refund={action:'refund',merchantTxnId:fields.txnid,key:merchantKey,mihpayid:'7510390',status:'success'};
   refunds.set('7510390',{partial:{mihpayid:'7510390',amt:'9.00',status:'success',action:'refund'}});
   await api.post(webhook).send(refund).expect(200);

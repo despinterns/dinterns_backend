@@ -12,7 +12,7 @@ import {certificateOrder,certificateProduct,internshipPlan,issueInternshipLabPro
 import {paymentAmount,queueMail} from './email.js';
 import {authenticatePayuCallback,payuCheckout,payuRefundWebhook,payuTransactionId,requirePayu,verifiedPayuRefunds,verifyPayuPayment} from './payu.js';
 import {payableLab,requireVirtualLabsAvailable,withLabCheckout} from './lab-storage.js';
-import {portfolioPaidProduct,portfolioState,type PortfolioTerm} from './portfolio-policy.js';
+import {portfolioPaidProduct,portfolioSiteVisible,portfolioState,type PortfolioTerm} from './portfolio-policy.js';
 import {portfolioPaymentView,settlePortfolioPayment} from './portfolio-billing.js';
 
 type GatewayPayment={id:string;order_id:string;amount:number;currency:string;status:string;amount_refunded?:number};
@@ -240,7 +240,7 @@ function checkoutView(row:LocalPayment,account:Request['account']){
 export const paymentRoutes=Router();
 paymentRoutes.post('/portfolio/order',async(req,res)=>{
   noStore(res);
-  ensure(config.PORTFOLIO_ENABLED,404,'Portfolio is unavailable');
+  ensure(await portfolioSiteVisible(),404,'Portfolio is unavailable');
   ensure(req.account.role==='student',409,'No Restriction is already included with your coordinator role');
   requirePayu();
   const userId=req.account._id;

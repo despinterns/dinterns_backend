@@ -13,7 +13,7 @@ import {portfolioPdf} from './portfolio-pdf.js';
 import {cleanPortfolioAssets,parsePortfolioUpload,portfolioPrintImage,preparePortfolioAsset,queuePortfolioAsset,queuePortfolioAssets,readPortfolioAsset} from './portfolio-assets.js';
 import {
   assetKind,credentialOverrideCap,dayMs,enforcePortfolioCap,freeDeadline,newPortfolio,portfolioAssetLimits,portfolioContent,
-  portfolioPaidProduct,portfolioPlans,portfolioState,portfolioViolations,purgeDeadline,yearsAfter,
+  portfolioPaidProduct,portfolioPlans,portfolioSiteVisible,portfolioState,portfolioViolations,purgeDeadline,yearsAfter,
   type AssetKind,type PortfolioAssets,type PortfolioAsset,type PortfolioContent,type PortfolioTerm,
 } from './portfolio-policy.js';
 
@@ -33,6 +33,10 @@ for(const router of [ownerRouter,publicRouter]){
     next();
   });
 }
+ownerRouter.use(async(_req,_res,next)=>{
+  ensure(await portfolioSiteVisible(),404,'Portfolio is unavailable');
+  next();
+});
 
 let warnedAt=0;
 export async function portfolioCapacity(){
@@ -230,6 +234,7 @@ ownerRouter.delete('/assets/:kind',async(req,res)=>{
 async function guestRow(req:Request){
   const parsed=slugSchema.safeParse(req.params.slug);
   ensure(parsed.success,404,'Portfolio not found.');
+  ensure(await portfolioSiteVisible(),404,'Portfolio not found.');
   const row=await portfolios.findOne({slug:parsed.data,published:true}).lean<Row>();
   ensure(row,404,'Portfolio not found.');
   const account=await users.findOne({_id:row.userId,accountStatus:'active',role:{$in:['student','coordinator']}}).select('role').lean();
@@ -381,6 +386,7 @@ export function startPortfolioWorker(){
     if(running)return;
     running=true;
     try{
+      if(!await portfolioSiteVisible())return;
       const now=new Date();
       const result=await cleanFreePortfolios(now,config.PORTFOLIO_PURGE_MODE==='enabled');
       if(result.purgeCandidates)console.info('Portfolio retention',config.PORTFOLIO_PURGE_MODE,result);
