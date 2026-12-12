@@ -1,6 +1,7 @@
 import mongoose from 'mongoose';
 import {z} from 'zod';
 import {email,ensure,string} from './http.js';
+import {config,payuConfigured} from './config.js';
 
 export const portfolioPlans={
   free:{about:250,skills:3,projects:3,contacts:2,profiles:2},
@@ -8,7 +9,9 @@ export const portfolioPlans={
   paid:{about:2500,skills:20,projects:20,contacts:16,profiles:16},
 } as const;
 export type Tier=keyof typeof portfolioPlans;
-export const portfolioPaidProduct={amountInPaise:3900,years:3,salesEnabled:false} as const;
+export const portfolioPaidProduct={
+  amountInPaise:3900,years:3,salesEnabled:payuConfigured&&config.PORTFOLIO_ENABLED,testMode:config.PAYU_ENV==='test',
+} as const;
 export const dayMs=86400000;
 export const portfolioRecordCap=48*1024;
 export const credentialOverrideCap=256;
@@ -27,7 +30,7 @@ export function yearsAfter(from:Date,years:number){
 }
 export const freeDeadline=(now:Date)=>new Date(now.getTime()+90*dayMs);
 export const purgeDeadline=(due:Date)=>new Date(due.getTime()+3*dayMs);
-export type PortfolioTerm={tier:Tier;paidUntil?:Date;internshipClaim?:{until:Date;certificateId:string;claimedAt?:Date};freeDeadline?:Date};
+export type PortfolioTerm={tier:Tier;paidUntil?:Date;paidTestMode?:boolean;internshipClaim?:{until:Date;certificateId:string;claimedAt?:Date};freeDeadline?:Date};
 export function portfolioState(row:PortfolioTerm,now:Date){
   if(row.tier==='free'){
     const due=row.freeDeadline;
@@ -35,7 +38,8 @@ export function portfolioState(row:PortfolioTerm,now:Date){
     const deadline=purgeDeadline(due);
     return {tier:'free',status:now<deadline?'inactive':'expired',deadline} as const;
   }
-  if(row.paidUntil&&row.paidUntil>now)return {tier:'paid',status:'active',deadline:row.paidUntil} as const;
+  if(row.paidUntil&&row.paidUntil>now&&(!row.paidTestMode||config.PAYU_ENV==='test'))
+    return {tier:'paid',status:'active',deadline:row.paidUntil} as const;
   if(row.tier==='internship'&&row.internshipClaim?.until&&row.internshipClaim.until>now)
     return {tier:'internship',status:'active',deadline:row.internshipClaim.until} as const;
   return {tier:row.tier,status:'expired',deadline:row.tier==='paid'?row.paidUntil:row.internshipClaim?.until} as const;

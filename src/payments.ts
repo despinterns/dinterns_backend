@@ -2,7 +2,7 @@ import {randomBytes,randomUUID} from 'node:crypto';
 import {Router,type Request,type Response} from 'express';
 import {z} from 'zod';
 import {config,paymentsConfigured,payuConfigured,razorpayConfigured} from './config.js';
-import {payments,paymentEvents,certificateDatePayments,enrollments,submissions,certificates,certificateVersions,examAttempts,examCertificates,examPayments,labCertificates,labPayments,notifications,supersededPayuPayments,transaction,users} from './models.js';
+import {payments,paymentEvents,certificateDatePayments,enrollments,submissions,certificates,certificateVersions,examAttempts,examCertificates,examPayments,labCertificates,labPayments,notifications,portfolioPayments,portfolios,supersededPayuPayments,transaction,users} from './models.js';
 import {audit,date,duplicate,ensure,equal,hmac,HttpError,key,noStore,notify,oid,send} from './http.js';
 import {internshipPaymentStage,issueCertificate,publishSubmission,submissionReceipt,stages,tracking} from './workflow.js';
 import {hasSiteReview} from './review-workflow.js';
@@ -12,6 +12,8 @@ import {certificateOrder,certificateProduct,internshipPlan,issueInternshipLabPro
 import {paymentAmount,queueMail} from './email.js';
 import {authenticatePayuCallback,payuCheckout,payuRefundWebhook,payuTransactionId,requirePayu,verifiedPayuRefunds,verifyPayuPayment} from './payu.js';
 import {payableLab,requireVirtualLabsAvailable,withLabCheckout} from './lab-storage.js';
+import {portfolioPaidProduct,portfolioState,type PortfolioTerm} from './portfolio-policy.js';
+import {portfolioPaymentView,settlePortfolioPayment} from './portfolio-billing.js';
 
 type GatewayPayment={id:string;order_id:string;amount:number;currency:string;status:string;amount_refunded?:number};
 type GatewayOrder={id:string;amount:number;currency:string;status:string;receipt:string};
@@ -146,7 +148,7 @@ async function reconcile(row:LocalPayment,actorId?:string){
   if(selected) await paymentSettlement(row)(row,selected,'gateway:'+selected.id+':'+selected.status+':'+(selected.amount_refunded??0),actorId);
   return selected?.status;
 }
-const paymentSettlement=(row:LocalPayment)=>row.labAttemptId?settleLabPayment:row.examId?settleExamPayment:row.certificateRecordId?settleDateEdit:settle;
+const paymentSettlement=(row:LocalPayment)=>row.portfolioId?settlePortfolioPayment:row.labAttemptId?settleLabPayment:row.examId?settleExamPayment:row.certificateRecordId?settleDateEdit:settle;
 async function reconcilePayu(row:LocalPayment,transactionId:string,actorId?:string){
   ensure(row.testMode===(config.PAYU_ENV==='test'),409,'This order belongs to a different PayU environment');
   const payment=await verifyPayuPayment(transactionId);
@@ -231,11 +233,53 @@ async function reserveGatewayOrder(row:LocalPayment,collection:typeof payments){
 }
 function checkoutView(row:LocalPayment,account:Request['account']){
   if(!isPayuOrder(row.gatewayOrderId))return {orderId:row.gatewayOrderId,keyId:config.RAZORPAY_KEY_ID};
-  const product=row.labAttemptId?'DInterns Virtual Lab Senior Level':row.examId?'DInterns Skill Certificate':row.certificateRecordId?'DInterns Certificate Date Edit':
+  const product=row.portfolioId?'DInterns Portfolio No Restriction':row.labAttemptId?'DInterns Virtual Lab Senior Level':row.examId?'DInterns Skill Certificate':row.certificateRecordId?'DInterns Certificate Date Edit':
     row.plan==='certificate-lab'?'DInterns Internship Certificate and Virtual Lab':'DInterns Internship Certificate';
   return {provider:'payu',orderId:row.gatewayOrderId,...(row.status==='created'?{checkout:payuCheckout(row.gatewayOrderId,row.amountInPaise,product,account)}:{})};
 }
 export const paymentRoutes=Router();
+paymentRoutes.post('/portfolio/order',async(req,res)=>{
+  noStore(res);
+  ensure(config.PORTFOLIO_ENABLED,404,'Portfolio is unavailable');
+  ensure(req.account.role==='student',409,'No Restriction is already included with your coordinator role');
+  requirePayu();
+  const userId=req.account._id;
+  const profile=await portfolios.findOne({userId}).lean<PortfolioTerm&{_id:unknown;slug:string}>();
+  ensure(profile,404,'Activate your portfolio before upgrading');
+  const state=portfolioState(profile,new Date());
+  ensure(state.tier!=='paid'||state.status!=='active',409,'Your No Restriction plan is already active');
+  ensure(state.tier!=='free'||state.status==='active',409,'Reactivate the Free portfolio before upgrading');
+  const filter={portfolioId:profile._id,userId,testMode:config.PAYU_ENV==='test',active:true};
+  let row=await portfolioPayments.findOne(filter);
+  if(row?.gatewayOrderId){
+    await reconcile(row,userId);
+    row=await portfolioPayments.findById(row._id);
+    if(row&&['paid','needs_review'].includes(row.status))return send(res,{...portfolioPaymentView(row),provider:'payu'});
+  }
+  if(!row?.active){
+    try{
+      row=await portfolioPayments.findOneAndUpdate(filter,{$setOnInsert:{
+        ...filter,portfolioSlug:profile.slug,amountInPaise:portfolioPaidProduct.amountInPaise,currency:'INR',status:'created',
+      }},{upsert:true,new:true});
+    }catch(error){
+      if(!duplicate(error))throw error;
+      row=await portfolioPayments.findOne(filter);
+    }
+  }
+  ensure(row,409,'The portfolio order changed. Refresh and try again.');
+  const order=await reserveGatewayOrder(row,portfolioPayments);
+  send(res,{...portfolioPaymentView(order),...checkoutView(order,req.account)});
+});
+paymentRoutes.post('/portfolio/:id/reconcile',async(req,res)=>{
+  noStore(res);
+  ensure(config.PORTFOLIO_ENABLED,404,'Portfolio is unavailable');
+  const row=await portfolioPayments.findOne({_id:key(req),userId:req.account._id});
+  ensure(row,404,'Portfolio payment not found');
+  await reconcile(row,req.account._id);
+  const current=await portfolioPayments.findById(row._id);
+  ensure(current,404,'Portfolio payment not found');
+  send(res,portfolioPaymentView(current));
+});
 paymentRoutes.post('/promo/quote',async(req,res)=>{
   const {product,referenceId,code}=z.object({product:certificateProduct,referenceId:oid,code:promoCodeInput}).strict().parse(req.body);
   const userId=req.account._id;
@@ -579,7 +623,7 @@ paymentRoutes.post('/:id/reconcile',async(req,res)=>{
 });
 export async function adminReconcile(req:Request,res:Response){
   const id=key(req);
-  for(const collection of [payments,examPayments,certificateDatePayments,labPayments]){
+  for(const collection of [payments,examPayments,certificateDatePayments,labPayments,portfolioPayments]){
     const row=await collection.findById(id);
     if(!row)continue;
     await reconcile(row,req.account._id);
@@ -596,7 +640,7 @@ export async function adminReconcile(req:Request,res:Response){
 
 async function findPayuOrder(transactionId:string){
   const filter={payuOrderIds:transactionId};
-  return await payments.findOne(filter)??await certificateDatePayments.findOne(filter)??await examPayments.findOne(filter)??await labPayments.findOne(filter);
+  return await payments.findOne(filter)??await certificateDatePayments.findOne(filter)??await examPayments.findOne(filter)??await labPayments.findOne(filter)??await portfolioPayments.findOne(filter);
 }
 
 async function reconcilePayuRefund(row:LocalPayment,transactionId:string,paymentId:string,actorId?:string){
@@ -651,7 +695,7 @@ export async function payuReturn(req:Request,res:Response){
     // The webhook or an authenticated retry can reconcile a delayed provider response.
     if(!(error instanceof HttpError)||error.status!==502)throw error;
   }
-  const target=new URL(row.labAttemptId?'/student/virtual-labs':row.examId?'/skill-certification/attempts/'+row.attemptId:tracking(row.enrollmentId),config.FRONTEND_URL);
+  const target=new URL(row.portfolioId?'/student/portfolio':row.labAttemptId?'/student/virtual-labs':row.examId?'/skill-certification/attempts/'+row.attemptId:tracking(row.enrollmentId),config.FRONTEND_URL);
   target.searchParams.set('paymentReturn','payu');
   if(!row.examId){
     target.searchParams.set('paymentId',String(row._id));

@@ -1,7 +1,7 @@
 import {Router,type Request,type Response} from 'express';
 import type {Model,PipelineStage} from 'mongoose';
 import {z} from 'zod';
-import {users,sessions,domains,domainVersions,enrollments,offerLetters,submissions,evaluations,reviews,siteReviews,tickets,payments,certificateDatePayments,examPayments,labPayments,examinations,certificates,examCertificates,certificateVersions,settings,transaction} from './models.js';
+import {users,sessions,domains,domainVersions,enrollments,offerLetters,submissions,evaluations,reviews,siteReviews,tickets,payments,certificateDatePayments,examPayments,labPayments,portfolioPayments,examinations,certificates,examCertificates,certificateVersions,settings,transaction} from './models.js';
 import {legacySiteReview} from './review-workflow.js';
 import {adminCommission} from './coordinator-commission.js';
 import {adminActivity} from './admin-activity.js';
@@ -9,6 +9,7 @@ import {audit,candidateName,date,duplicate,ensure,escaped,key,noStore,notify,pag
 import {decisions,stages,tracking} from './workflow.js';
 import {adminCommunication} from './communication.js';
 import {adminPayments} from './admin-payments.js';
+import {adminPortfolios} from './admin-portfolios.js';
 import {deleteUserAccount} from './account-deletion.js';
 import {adminPromos} from './promos.js';
 import {fetchTask,removeAsset,storeAsset,uploads,validateAsset} from './storage.js';
@@ -30,6 +31,7 @@ admin.use('/promos',adminPromos);
 admin.use('/send-mail',adminSendMail);
 admin.use('/settings/mail',adminMailRouting);
 admin.use('/payments',adminPayments);
+admin.use('/portfolios',adminPortfolios);
 admin.use(decisions,adminCommunication);
 function filters(req:Request, search:string[], statusKey='status', domainKey?:string, dateKey='createdAt'){
   const input=pagination.parse(req.query);
@@ -457,6 +459,7 @@ function dashboardPaymentRows(mode:DashboardMode,details=false):PipelineStage[]{
     {$unionWith:{coll:examPayments.collection.name,pipeline:source('Skill exam certificate','paid',true)}},
     {$unionWith:{coll:certificateDatePayments.collection.name,pipeline:source('Certificate date correction',['paid','needs_review'],false)}},
     {$unionWith:{coll:labPayments.collection.name,pipeline:source('Virtual Lab Senior access','paid',false)}},
+    {$unionWith:{coll:portfolioPayments.collection.name,pipeline:source('No Restriction portfolio',['paid','needs_review'],false)}},
   ];
 }
 function dashboardPayments(mode:DashboardMode){

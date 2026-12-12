@@ -4,7 +4,7 @@ import {email,ensure,key,send} from './http.js';
 import {removeAccountPortfolio} from './portfolio-assets.js';
 import {
   users,sessions,emailOtps,emailOutbox,policies,enrollments,submissions,evaluations,offerLetters,
-  certificates,certificateVersions,payments,certificateDatePayments,examAttempts,examPayments,examCertificates,paymentEvents,labPayments,labCertificates,labDeletionJobs,
+  certificates,certificateVersions,payments,certificateDatePayments,examAttempts,examPayments,examCertificates,paymentEvents,labPayments,labCertificates,labDeletionJobs,portfolioPayments,
   reviews,siteReviews,tickets,supportScreenshots,conversations,messages,notifications,supportMailThreads,supportMailMessages,
   coordinatorApplications,coordinatorPayouts,referrals,referralRewards,audits,promos,promoRedemptions,transaction,
 } from './models.js';
@@ -34,6 +34,7 @@ export async function deleteUserAccount(req:Request,res:Response){
       ...await certificateDatePayments.distinct('_id',enrollmentScope),
       ...await examPayments.distinct('_id',owner),
       ...await labPayments.distinct('_id',owner),
+      ...await portfolioPayments.distinct('_id',owner),
     ];
     const certificateIds=[
       ...await certificates.distinct('_id',enrollmentScope),
@@ -65,6 +66,7 @@ export async function deleteUserAccount(req:Request,res:Response){
     await examCertificates.deleteMany(owner);
     await paymentEvents.deleteMany({paymentId:{$in:paymentIds}});
     await payments.deleteMany(enrollmentScope);
+    await portfolioPayments.deleteMany(owner);
     await certificateDatePayments.deleteMany(enrollmentScope);
     await examPayments.deleteMany(owner);
     await labPayments.deleteMany(owner);

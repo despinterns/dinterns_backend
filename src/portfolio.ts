@@ -6,7 +6,8 @@ import {z} from 'zod';
 import {config} from './config.js';
 import type {Account} from './auth.js';
 import {ensure,duplicate,noStore,notify,send} from './http.js';
-import {portfolioAssetJobs,portfolios,transaction,users} from './models.js';
+import {portfolioAssetJobs,portfolioPayments,portfolios,transaction,users} from './models.js';
+import {portfolioPaymentView} from './portfolio-billing.js';
 import {approvedProjects,credentialQuery,portfolioCredentials,portfolioExportCredentials,qualifyingInternship} from './portfolio-credentials.js';
 import {portfolioPdf} from './portfolio-pdf.js';
 import {cleanPortfolioAssets,parsePortfolioUpload,portfolioPrintImage,preparePortfolioAsset,queuePortfolioAsset,queuePortfolioAssets,readPortfolioAsset} from './portfolio-assets.js';
@@ -70,7 +71,11 @@ async function changed(row:Row,expected:number,values:Record<string,unknown>,uns
 async function ownerView(row:Row|null,account:Account){
   const owner=account._id;
   const coordinatorBenefit=account.role==='coordinator';
-  const eligible=await qualifyingInternship(owner);
+  const [eligible,latestPayment]=await Promise.all([
+    qualifyingInternship(owner),
+    row&&!coordinatorBenefit?portfolioPayments.findOne({portfolioId:row._id,userId:owner,testMode:config.PAYU_ENV==='test'})
+      .sort({createdAt:-1,_id:-1}).lean():null,
+  ]);
   const state=row&&await availableState(row,coordinatorBenefit);
   const allowedReapplication=Boolean(row?.internshipClaim&&row.internshipClaim.until<=new Date()&&
     config.PORTFOLIO_INTERNSHIP_REAPPLICATION==='new-completion');
@@ -83,6 +88,7 @@ async function ownerView(row:Row|null,account:Account){
       assets:{resume:Boolean(row.assets?.resume),avatar:Boolean(row.assets?.avatar),banner:Boolean(row.assets?.banner)},
       state,violations:portfolioViolations(row.content,state!.tier)},
     limits:portfolioPlans,paid:portfolioPaidProduct,mediaEligible:Boolean(eligible),canClaim,coordinatorBenefit,
+    payment:latestPayment?portfolioPaymentView(latestPayment):undefined,
     credentialOverrideCap,fileLimits:portfolioAssetLimits,
   };
 }

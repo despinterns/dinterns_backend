@@ -15,6 +15,7 @@ Object.assign(process.env,{
   PAYU_ENV:'test',PAYU_MERCHANT_KEY:merchantKey,PAYU_MERCHANT_SALT:merchantSalt,PAYU_CALLBACK_BASE_URL:'https://api.example.com',
   RAZORPAY_KEY_ID:'',RAZORPAY_KEY_SECRET:'',RAZORPAY_WEBHOOK_SECRET:'',
   RESEND_API_KEY:'',RESEND_INBOUND_API_KEY:'',RESEND_WEBHOOK_SECRET:'',
+  PORTFOLIO_ENABLED:'true',
 });
 const {createApp}=await import('../src/app.js');
 const models=await import('../src/models.js');
@@ -102,6 +103,60 @@ function verifyFields(data:{provider:string;orderId:string;checkout:{action:stri
 function providerResult(fields:Fields,payId:string,unmappedstatus='captured',amt=fields.amount){
   results.set(fields.txnid,{txnid:fields.txnid,mihpayid:payId,amt,status:unmappedstatus==='captured'?'success':'failure',unmappedstatus});
 }
+
+test('₹39 portfolio PayU checkout verifies capture once, appears in Admin and revokes fully refunded access',async()=>{
+  const profile=(await write('/api/student/portfolio/activate').expect(201)).body.data.profile;
+  const order=(await write('/api/payments/portfolio/order').send({amountInPaise:1}).expect(200)).body.data;
+  const fields=verifyFields(order,'39.00');
+  assert.equal((await write('/api/payments/portfolio/order').expect(200)).body.data._id,order._id);
+  assert.equal((await student.get('/api/student/portfolio').expect(200)).body.data.profile.state.tier,'free');
+  await postForm(webhook,{...callback(fields),hash:'a'.repeat(128)}).expect(400);
+  providerResult(fields,'7510390','captured','0.01');
+  await postForm(webhook,callback(fields)).expect(409);
+  providerResult(fields,'7510390');
+  await Promise.all([
+    postForm(webhook,callback(fields)).expect(200),
+    postForm(returnPath,callback(fields)).expect(303)
+      .expect('Location',origin+'/student/portfolio?paymentReturn=payu&paymentId='+order._id),
+  ]);
+  const unlocked=(await student.get('/api/student/portfolio').expect(200)).body.data.profile;
+  assert.equal(unlocked.state.tier,'paid');
+  assert.equal(unlocked.revision,profile.revision+1);
+  assert.equal(new Date(unlocked.state.deadline).getUTCFullYear(),new Date().getUTCFullYear()+3);
+  await write('/api/payments/portfolio/order').expect(409);
+  const admin=supertest.agent(app),password='AdminCheckout!123';
+  const user=await models.users.create({role:'admin',fullName:'Payments Admin',email:'portfolio-admin@example.com',
+    mobileNumber:'+919812345639',passwordHash:await bcrypt.hash(password,4)});
+  await admin.post('/api/auth/login').set('Origin',origin).set('X-DInterns','web').send({identifier:user.email,password}).expect(200);
+  await student.get('/api/admin/portfolios').expect(403);
+  const records=(await admin.get('/api/admin/portfolios?status=active').expect(200)).body.data;
+  assert.equal(records.counts.active,1);
+  assert.equal(records.items[0].slug,profile.slug);
+  assert.equal(records.items[0].payment._id,order._id);
+  const list=(await admin.get('/api/admin/payments?kind=portfolio&paymentMode=test').expect(200)).body.data;
+  assert.equal(list.items[0]._id,order._id);
+  assert.equal(list.items[0].amountInPaise,3900);
+  assert.equal((await admin.get('/api/admin/payments/'+order._id).expect(200)).body.data.kind,'portfolio');
+  const refund={action:'refund',merchantTxnId:fields.txnid,key:merchantKey,mihpayid:'7510390',status:'success'};
+  refunds.set('7510390',{partial:{mihpayid:'7510390',amt:'9.00',status:'success',action:'refund'}});
+  await api.post(webhook).send(refund).expect(200);
+  assert.equal((await models.portfolioPayments.findById(order._id))?.refundAmount,900);
+  assert.equal((await student.get('/api/student/portfolio').expect(200)).body.data.profile.state.tier,'paid');
+  refunds.set('7510390',{full:{mihpayid:'7510390',amt:'39.00',status:'success',action:'refund'}});
+  await api.post(webhook).send(refund).expect(200);
+  await postForm(webhook,callback(fields)).expect(200);
+  assert.equal((await student.get('/api/student/portfolio').expect(200)).body.data.profile.state.tier,'free');
+  const replacement=(await write('/api/payments/portfolio/order').expect(200)).body.data;
+  providerResult(replacement.checkout.fields,'7510391');
+  await postForm(webhook,callback(replacement.checkout.fields)).expect(200);
+  await models.portfolios.updateOne({userId},{$set:{paidUntil:new Date(Date.now()-1000)}});
+  assert.equal((await admin.get('/api/admin/portfolios?status=expired').expect(200)).body.data.items[0].status,'expired');
+  const renewal=(await write('/api/payments/portfolio/order').expect(200)).body.data;
+  assert.notEqual(renewal._id,replacement._id);
+  await models.users.updateOne({_id:userId},{$set:{role:'coordinator'}});
+  await write('/api/payments/portfolio/order').expect(409);
+  await models.users.updateOne({_id:userId},{$set:{role:'student'}});
+});
 
 test('PayU Senior checkout unlocks the lab, credits the configured referral once and reverses a full refund',async()=>{
   const coordinatorId=new mongoose.Types.ObjectId();

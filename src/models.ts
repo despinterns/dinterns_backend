@@ -244,10 +244,19 @@ export const companyPayoutArchives=collection('company_payout_archives',{
 export const portfolios=collection('student_portfolios',{
   userId:{type:Id,unique:true},slug:{type:String,unique:true},content:Mixed,assets:Mixed,revision:Number,
   tier:String,published:Boolean,lastOwnerAt:Date,freeDeadline:Date,freeNotifiedFor:Date,
-  internshipClaim:Mixed,paidUntil:Date,
+  internshipClaim:Mixed,paidUntil:Date,paidPaymentId:Id,paidTestMode:Boolean,
 });
 portfolios.schema.index({freeDeadline:1,_id:1},{partialFilterExpression:{tier:'free'}});
 export const portfolioAssetJobs=collection('portfolio_asset_jobs',{_id:String,kind:String,deleteAfter:Date});
 portfolioAssetJobs.schema.index({deleteAfter:1});
+export const portfolioPayments=collection('portfolio_payments',{
+  userId:{type:Id,index:true},portfolioId:Id,portfolioSlug:String,active:Boolean,testMode:Boolean,
+  gatewayOrderId:{type:String,unique:true,sparse:true},gatewayPaymentId:{type:String,unique:true,sparse:true},
+  payuOrderIds:{type:[String],default:undefined,index:true,sparse:true},
+  amountInPaise:Number,currency:String,status:{type:String,index:true},verifiedAt:Date,refundedAt:Date,refundAmount:Number,
+  accessUntil:Date,
+});
+portfolioPayments.schema.index({portfolioId:1,testMode:1,active:1},{unique:true,partialFilterExpression:{active:true}});
+portfolioPayments.schema.index({portfolioId:1,testMode:1,createdAt:-1});
 export const models = Object.values(mongoose.models);
 export const transaction = <T>(work:()=>Promise<T>) => mongoose.connection.transaction(work);
