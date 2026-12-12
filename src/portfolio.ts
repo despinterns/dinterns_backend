@@ -4,6 +4,7 @@ import {Router,type Request,type Response} from 'express';
 import {rateLimit} from 'express-rate-limit';
 import {z} from 'zod';
 import {config} from './config.js';
+import type {Account} from './auth.js';
 import {ensure,duplicate,noStore,notify,send} from './http.js';
 import {portfolioAssetJobs,portfolios,transaction,users} from './models.js';
 import {approvedProjects,credentialQuery,portfolioCredentials,portfolioExportCredentials,qualifyingInternship} from './portfolio-credentials.js';
@@ -54,8 +55,8 @@ const requireRow=async(req:Request)=>{
   ensure(row,404,'Activate your portfolio first.');
   return row;
 };
-function ensureActive(row:Row,now=new Date()){
-  const state=portfolioState(row,now);
+function ensureActive(row:Row,account:Account){
+  const state=effectiveState(row,account.role==='coordinator');
   ensure(state.status==='active',409,'Restore or reapply for this portfolio before editing.');
   return state.tier;
 }
@@ -66,12 +67,14 @@ async function changed(row:Row,expected:number,values:Record<string,unknown>,uns
   ensure(result,409,'This portfolio changed in another session. Reload and try again.');
   return result;
 }
-async function ownerView(row:Row|null,owner:unknown){
+async function ownerView(row:Row|null,account:Account){
+  const owner=account._id;
+  const coordinatorBenefit=account.role==='coordinator';
   const eligible=await qualifyingInternship(owner);
-  const state=row&&await availableState(row);
+  const state=row&&await availableState(row,coordinatorBenefit);
   const allowedReapplication=Boolean(row?.internshipClaim&&row.internshipClaim.until<=new Date()&&
     config.PORTFOLIO_INTERNSHIP_REAPPLICATION==='new-completion');
-  const canClaim=Boolean(eligible&&(!row?.internshipClaim||
+  const canClaim=Boolean(!coordinatorBenefit&&eligible&&(!row?.internshipClaim||
     (allowedReapplication&&await qualifyingInternship(owner,{
       excluded:row.internshipClaim?.certificateId,completedAfter:row.internshipClaim?.claimedAt,
     }))));
@@ -79,64 +82,68 @@ async function ownerView(row:Row|null,owner:unknown){
     profile:row&&{slug:row.slug,revision:row.revision,published:row.published,content:row.content,
       assets:{resume:Boolean(row.assets?.resume),avatar:Boolean(row.assets?.avatar),banner:Boolean(row.assets?.banner)},
       state,violations:portfolioViolations(row.content,state!.tier)},
-    limits:portfolioPlans,paid:portfolioPaidProduct,mediaEligible:Boolean(eligible),canClaim,
+    limits:portfolioPlans,paid:portfolioPaidProduct,mediaEligible:Boolean(eligible),canClaim,coordinatorBenefit,
     credentialOverrideCap,fileLimits:portfolioAssetLimits,
   };
 }
-async function availableState(row:Row){
-  const state=portfolioState(row,new Date());
+function effectiveState(row:Row,coordinator:boolean){
+  return coordinator?{tier:'paid',status:'active',deadline:undefined} as const:portfolioState(row,new Date());
+}
+async function availableState(row:Row,coordinator=false){
+  const state=effectiveState(row,coordinator);
   if(state.tier==='internship'&&state.status==='active'&&
     !await qualifyingInternship(row.userId,{required:row.internshipClaim?.certificateId}))return {...state,status:'expired' as const};
   return state;
 }
 ownerRouter.get('/',async(req,res)=>{
   const now=new Date(),startOfUtcDay=new Date(now.toISOString().slice(0,10)+'T00:00:00Z');
-  const touched=await portfolios.findOneAndUpdate({...own(req),tier:'free',freeDeadline:{$gt:now},lastOwnerAt:{$lt:startOfUtcDay}},
+  const touched=req.account.role==='coordinator'?null:await portfolios.findOneAndUpdate({...own(req),tier:'free',freeDeadline:{$gt:now},lastOwnerAt:{$lt:startOfUtcDay}},
     {$set:{lastOwnerAt:now,freeDeadline:freeDeadline(now)},$unset:{freeNotifiedFor:1}},{new:true}).lean<Row>();
-  send(res,await ownerView(touched??await portfolios.findOne(own(req)).lean<Row>(),req.account._id));
+  send(res,await ownerView(touched??await portfolios.findOne(own(req)).lean<Row>(),req.account));
 });
 ownerRouter.post('/activate',async(req,res)=>{
   const existing=await portfolios.findOne(own(req)).lean<Row>();
-  if(existing)return send(res,await ownerView(existing,req.account._id));
+  if(existing)return send(res,await ownerView(existing,req.account));
   ensure((await portfolioCapacity()).available,503,'New portfolio activations are temporarily paused due to storage capacity.');
   const now=new Date();
   // Account names are private by default. An owner explicitly enters their display name.
   try{
     const row=await portfolios.create({...own(req),slug:randomBytes(12).toString('hex'),content:newPortfolio(),
       assets:{},revision:0,tier:'free',published:false,lastOwnerAt:now,freeDeadline:freeDeadline(now)});
-    send(res,await ownerView(row.toObject() as unknown as Row,req.account._id),201);
+    send(res,await ownerView(row.toObject() as unknown as Row,req.account),201);
   }catch(error){
     if(!duplicate(error,'userId'))throw error;
-    send(res,await ownerView(await requireRow(req),req.account._id));
+    send(res,await ownerView(await requireRow(req),req.account));
   }
 });
 ownerRouter.patch('/',async(req,res)=>{
   const {revision:expected,content}=revision.extend({content:portfolioContent}).parse(req.body);
   const row=await requireRow(req);
-  const issues=portfolioViolations(content,ensureActive(row));
+  const issues=portfolioViolations(content,ensureActive(row,req.account));
   ensure(!issues.length,400,issues.join(' '));
   ensure(!content.showResume||row.assets?.resume,400,'Upload a resume before showing it.');
-  send(res,await ownerView(await changed(row,expected,{content}),req.account._id));
+  send(res,await ownerView(await changed(row,expected,{content}),req.account));
 });
 ownerRouter.post('/visibility',async(req,res)=>{
   const {revision:expected,published}=revision.extend({published:z.boolean()}).parse(req.body);
   const row=await requireRow(req);
   if(published){
-    const tier=ensureActive(row);
-    ensure((await availableState(row)).status==='active',409,'This portfolio plan is no longer eligible.');
+    const tier=ensureActive(row,req.account);
+    ensure((await availableState(row,req.account.role==='coordinator')).status==='active',409,'This portfolio plan is no longer eligible.');
     portfolioContent.parse(row.content);
     const issues=portfolioViolations(row.content,tier);
     ensure(!issues.length,409,issues.join(' '));
   }
-  send(res,await ownerView(await changed(row,expected,{published}),req.account._id));
+  send(res,await ownerView(await changed(row,expected,{published}),req.account));
 });
 ownerRouter.post('/restore',async(req,res)=>{
   const {revision:expected}=revision.parse(req.body);
   const row=await requireRow(req),now=new Date();
-  ensure(portfolioState(row,now).status==='inactive',409,'The 72-hour restoration window is closed.');
-  send(res,await ownerView(await changed(row,expected,{lastOwnerAt:now,freeDeadline:freeDeadline(now)},{freeNotifiedFor:1}),req.account._id));
+  ensure(effectiveState(row,req.account.role==='coordinator').status==='inactive',409,'The 72-hour restoration window is closed.');
+  send(res,await ownerView(await changed(row,expected,{lastOwnerAt:now,freeDeadline:freeDeadline(now)},{freeNotifiedFor:1}),req.account));
 });
 ownerRouter.post('/claim-internship',async(req,res)=>{
+  ensure(req.account.role!=='coordinator',409,'Your coordinator benefit already includes the No Restriction plan.');
   const {revision:expected}=revision.parse(req.body);
   const row=await requireRow(req),now=new Date();
   const renew=Boolean(row.internshipClaim);
@@ -150,13 +157,13 @@ ownerRouter.post('/claim-internship',async(req,res)=>{
   const active=portfolioState(row,now).status==='active';
   const tier=row.paidUntil&&row.paidUntil>now?'paid':'internship';
   send(res,await ownerView(await changed(row,expected,{tier,internshipClaim:{certificateId,claimedAt:now,until:yearsAfter(now,1)},
-    published:active&&row.published},{freeDeadline:1,freeNotifiedFor:1}),req.account._id));
+    published:active&&row.published},{freeDeadline:1,freeNotifiedFor:1}),req.account));
 });
 ownerRouter.post('/switch-to-free',async(req,res)=>{
   const {revision:expected}=revision.parse(req.body);
   const row=await requireRow(req),now=new Date();
-  ensure(row.tier!=='free'&&(await availableState(row)).status==='expired',409,'Switching to Free is available after the current plan expires.');
-  send(res,await ownerView(await changed(row,expected,{tier:'free',published:false,lastOwnerAt:now,freeDeadline:freeDeadline(now)},{freeNotifiedFor:1}),req.account._id));
+  ensure(row.tier!=='free'&&(await availableState(row,req.account.role==='coordinator')).status==='expired',409,'Switching to Free is available after the current plan expires.');
+  send(res,await ownerView(await changed(row,expected,{tier:'free',published:false,lastOwnerAt:now,freeDeadline:freeDeadline(now)},{freeNotifiedFor:1}),req.account));
 });
 ownerRouter.get('/credentials',async(req,res)=>{
   const row=await requireRow(req);
@@ -179,7 +186,7 @@ ownerRouter.post('/assets/:kind',assetLimiter,async(req,res,next)=>{
   const kind=assetKind.parse(req.params.kind);
   const {revision:expected}=revision.parse(req.query);
   const row=await requireRow(req);
-  ensureActive(row);
+  ensureActive(row,req.account);
   ensure(expected===row.revision,409,'This portfolio has changed. Reload before uploading.');
   if(kind!=='resume')ensure(await qualifyingInternship(row.userId),403,'Complete a verified DInterns internship to upload an avatar or banner.');
   ensure((await portfolioCapacity()).available,503,'New portfolio uploads are temporarily paused due to storage capacity.');
@@ -189,7 +196,7 @@ ownerRouter.post('/assets/:kind',assetLimiter,async(req,res,next)=>{
   const {kind,expected,row}=res.locals.uploadPortfolio as {kind:AssetKind;expected:number;row:Row};
   const asset=await preparePortfolioAsset(req.file,kind);
   const updated=await transaction(async()=>{
-    ensureActive(row);
+    ensureActive(row,req.account);
     if(kind!=='resume')ensure(await qualifyingInternship(row.userId),403,'A verified completed internship is required.');
     const reservation=await portfolioAssetJobs.deleteOne({_id:asset.id,deleteAfter:{$gt:new Date()}});
     ensure(reservation.deletedCount,409,'Upload expired. Try again.');
@@ -199,7 +206,7 @@ ownerRouter.post('/assets/:kind',assetLimiter,async(req,res,next)=>{
     if(previous)await queuePortfolioAsset(previous.id,kind);
     return profile;
   });
-  send(res,await ownerView(updated,req.account._id));
+  send(res,await ownerView(updated,req.account));
 });
 ownerRouter.delete('/assets/:kind',async(req,res)=>{
   const kind=assetKind.parse(req.params.kind);
@@ -211,15 +218,16 @@ ownerRouter.delete('/assets/:kind',async(req,res)=>{
     delete assets[kind];
     return changed(row,expected,{assets,content:kind==='resume'?{...row.content,showResume:false}:row.content});
   });
-  send(res,await ownerView(updated,req.account._id));
+  send(res,await ownerView(updated,req.account));
 });
 
 async function guestRow(req:Request){
   const parsed=slugSchema.safeParse(req.params.slug);
   ensure(parsed.success,404,'Portfolio not found.');
   const row=await portfolios.findOne({slug:parsed.data,published:true}).lean<Row>();
-  ensure(row&&(await availableState(row)).status==='active'&&
-    await users.exists({_id:row.userId,accountStatus:'active',role:{$in:['student','coordinator']}}),404,'Portfolio not found.');
+  ensure(row,404,'Portfolio not found.');
+  const account=await users.findOne({_id:row.userId,accountStatus:'active',role:{$in:['student','coordinator']}}).select('role').lean();
+  ensure(account&&(await availableState(row,account.role==='coordinator')).status==='active',404,'Portfolio not found.');
   return row;
 }
 const mediaPath=(slug:string,kind:AssetKind)=>'/portfolios/'+slug+'/assets/'+kind;
@@ -318,12 +326,19 @@ ownerRouter.get('/assets/:kind',async(req,res)=>{
 export async function cleanFreePortfolios(now:Date,purge=false){
   const due={tier:'free',freeDeadline:{$lte:now},$expr:{$ne:['$freeDeadline',{$ifNull:['$freeNotifiedFor',null]}]}};
   const expired={tier:'free',freeDeadline:{$lte:new Date(now.getTime()-3*dayMs)}};
-  const notices=await portfolios.find(due).sort({freeDeadline:1,_id:1}).limit(25).lean<Row[]>();
+  const studentRows=(filter:typeof due|typeof expired)=>portfolios.aggregate<Row>([
+    {$match:filter},
+    {$sort:{freeDeadline:1,_id:1}},
+    {$lookup:{from:users.collection.name,localField:'userId',foreignField:'_id',
+      pipeline:[{$match:{role:'coordinator'}},{$project:{_id:1}}],as:'coordinator'}},
+    {$match:{coordinator:{$size:0}}},{$limit:25},{$unset:'coordinator'},
+  ]);
+  const notices=await studentRows(due);
   for(const row of notices){
     if(!row.freeDeadline)continue;
     const deadline=purgeDeadline(row.freeDeadline);
     await transaction(async()=>{
-      const marked=await portfolios.updateOne({...due,_id:row._id,freeDeadline:row.freeDeadline},{$set:{freeNotifiedFor:row.freeDeadline}});
+      const marked=await portfolios.updateOne({...due,_id:row._id,revision:row.revision,freeDeadline:row.freeDeadline},{$set:{freeNotifiedFor:row.freeDeadline}});
       if(!marked.modifiedCount)return;
       const exact=deadline.toLocaleString('en-IN',{timeZone:'Asia/Kolkata',dateStyle:'long',timeStyle:'long'});
       const message=deadline>now?'Restore your portfolio by '+exact+' (India time) to keep your customizations.':
@@ -331,7 +346,7 @@ export async function cleanFreePortfolios(now:Date,purge=false){
       await notify(row.userId,'Your portfolio is inactive',message,'/student/portfolio');
     });
   }
-  const candidates=await portfolios.find(expired).sort({freeDeadline:1,_id:1}).limit(25).lean<Row[]>();
+  const candidates=await studentRows(expired);
   let removed=0;
   if(purge)for(const row of candidates){
     removed+=await transaction(async()=>{

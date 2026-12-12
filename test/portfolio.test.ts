@@ -241,6 +241,40 @@ test('90-day inactivity, exact 72-hour restore, idempotent notice and dry-run/pu
   assert.ok(await m.portfolios.exists({userId:ownerId}));
 });
 
+test('approved coordinators automatically use No Restriction and keep their portfolio through Free-plan cleanup',async()=>{
+  const admin=supertest.agent(createApp());
+  const email='portfolio-admin@example.test';
+  await m.users.create({fullName:'Portfolio Admin',role:'admin',email,mobileNumber:'+919876543229',passwordHash:await bcrypt.hash(password,4)});
+  await mutation(admin.post('/api/auth/login')).send({identifier:email,password}).expect(200);
+  const created=await mutation(another.post(path+'/activate')).expect(201);
+  const profile=created.body.data.profile;
+  await m.portfolios.updateOne({userId:otherId},{$set:{freeDeadline:new Date(Date.now()-4*dayMs)}});
+  const application=await m.coordinatorApplications.create({userId:otherId,status:'pending',collegeKey:'portfolio-college'});
+  const review='/api/admin/coordinators/'+application._id;
+  await mutation(admin.post(review+'/review')).send({decision:'approved',feedback:''}).expect(200);
+  const unlocked=(await another.get(path).expect(200)).body.data;
+  assert.equal(unlocked.coordinatorBenefit,true);
+  assert.deepEqual(unlocked.profile.state,{tier:'paid',status:'active'});
+  assert.equal(unlocked.profile.slug,profile.slug);
+  const content={...profile.content,name:'College Coordinator',about:'A'.repeat(1200)};
+  const saved=(await mutation(another.patch(path)).send({revision:unlocked.profile.revision,content}).expect(200)).body.data.profile;
+  await mutation(another.post(path+'/visibility')).send({revision:saved.revision,published:true}).expect(200);
+  const guest='/api/portfolios/'+saved.slug;
+  await api.get(guest).expect(200);
+  const notices={userId:otherId,title:'Your portfolio is inactive'};
+  const noticeCount=await m.notifications.countDocuments(notices);
+  assert.deepEqual(await cleanFreePortfolios(new Date(),true),{purgeCandidates:0,removed:0});
+  assert.equal(await m.notifications.countDocuments(notices),noticeCount);
+  assert.equal((await m.portfolios.findOne({userId:otherId}).lean())?.paidUntil,undefined);
+  await mutation(admin.post(review+'/remove')).send({reason:'Coordinator term completed'}).expect(200);
+  await api.get(guest).expect(404);
+  const reverted=(await another.get(path).expect(200)).body.data.profile;
+  assert.equal(reverted.state.tier,'free');
+  assert.equal(reverted.state.status,'active');
+  assert.equal(reverted.content.about,content.about);
+  assert.ok(reverted.violations.length);
+});
+
 test('term boundaries, payment grant isolation, and serialized cap',async()=>{
   const now=new Date('2028-02-29T12:00:00Z'),year=yearsAfter(now,1),paid=yearsAfter(now,3);
   assert.equal(year.toISOString(),'2029-02-28T12:00:00.000Z');

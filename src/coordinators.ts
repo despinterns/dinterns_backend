@@ -3,7 +3,8 @@ import QRCode from 'qrcode';
 import {Router} from 'express';
 import {z} from 'zod';
 import {config,payuConfigured} from './config.js';
-import {coordinatorApplications,coordinatorPayouts,referralRewards,referrals,transaction,users,notifications} from './models.js';
+import {coordinatorApplications,coordinatorPayouts,portfolios,referralRewards,referrals,transaction,users,notifications} from './models.js';
+import {freeDeadline,portfolioState,portfolioViolations,type PortfolioContent,type PortfolioTerm} from './portfolio-policy.js';
 import {audit,duplicate,ensure,escaped,key,notify,send,string} from './http.js';
 import {commissionAmounts,readCommissionSettings,type CommissionProduct} from './coordinator-commission.js';
 
@@ -162,6 +163,16 @@ adminCoordinators.post('/:id/remove',async(req,res)=>{
       {$set:{status:'removed',feedback:reason,reviewedBy:req.account._id,reviewedAt:new Date()},$unset:{inviteCode:1},$inc:{revision:1}});
     ensure(row,409,'This coordinator is no longer active');
     await users.updateOne({_id:row.userId,role:'coordinator'},{$set:{role:'student'}});
+    const portfolio=await portfolios.findOne({userId:row.userId}).lean<PortfolioTerm&{content:PortfolioContent}>();
+    if(portfolio){
+      const now=new Date();
+      const {tier}=portfolioState(portfolio,now);
+      const exceedsLimits=portfolioViolations(portfolio.content,tier).length>0;
+      await portfolios.updateOne({userId:row.userId},{$inc:{revision:1},$set:{
+        ...(tier==='free'?{lastOwnerAt:now,freeDeadline:freeDeadline(now)}:{}),
+        ...(exceedsLimits?{published:false}:{}),
+      },$unset:{freeNotifiedFor:1}});
+    }
     await notify(row.userId,'Coordinator role removed',reason,'/college-coordinator');
     await audit(req.account._id,'coordinator.remove',row._id,{reason});
   });
@@ -177,6 +188,7 @@ adminCoordinators.post('/:id/review',async(req,res)=>{
       if(input.decision==='approved'){
         const changed=await users.updateOne({_id:row.userId,role:'student',accountStatus:'active'},{$set:{role:'coordinator'}});
         ensure(changed.modifiedCount,409,'Only an active student can be approved');
+        await portfolios.updateOne({userId:row.userId},{$inc:{revision:1}});
         row.inviteCode=randomBytes(16).toString('hex');
       }
       row.status=input.decision;
