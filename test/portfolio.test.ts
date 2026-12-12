@@ -5,7 +5,7 @@ import bcrypt from 'bcryptjs';
 import mongoose from 'mongoose';
 import {MongoMemoryReplSet} from 'mongodb-memory-server';
 import {v2 as cloud,type UploadApiResponse} from 'cloudinary';
-import {PDFDocument} from 'pdf-lib';
+import {PDFArray,PDFDict,PDFDocument,PDFName,PDFString} from 'pdf-lib';
 import supertest from 'supertest';
 
 const origin='http://localhost:5173',password='PortfolioFixture!123';
@@ -82,6 +82,10 @@ test('activation is explicit, ownership and private visibility are enforced, and
   assert.equal(await m.portfolios.countDocuments(),1);
   const guest='/api/portfolios/'+profile.slug;
   await api.get(guest).expect(404).expect('Cache-Control',/no-store/);
+  await api.get(guest+'/pdf').expect(404);
+  await api.get(path+'/pdf').expect(401);
+  await another.get(path+'/pdf').expect(404);
+  await owner.get(path+'/pdf').expect(200).expect('Content-Type',/application\/pdf/);
   await another.get(guest).expect(404);
   await mutation(another.patch(path)).send({revision:0,content:{...profile.content,name:'Imposter'}}).expect(404);
   await mutation(owner.patch(path)).send({revision:0,tier:'paid',content:{...profile.content,name:'Imposter'}}).expect(400);
@@ -101,6 +105,18 @@ test('activation is explicit, ownership and private visibility are enforced, and
   assert.deepEqual(publicResult.body.data.skills,['HTML']);
   assert.equal(publicResult.body.data.projects.length,1);
   assert.ok(!JSON.stringify(publicResult.body).includes('private@'));
+  const exported=await api.get(guest+'/pdf').expect(200)
+    .expect('Content-Disposition',/DInterns-Portfolio\.pdf/).expect('Cache-Control',/no-store/);
+  const document=await PDFDocument.load(exported.body);
+  const links=document.getPages().flatMap(page=>{
+    const annotations=page.node.lookupMaybe(PDFName.of('Annots'),PDFArray);
+    return annotations?annotations.asArray().map(entry=>{
+      const annotation=document.context.lookup(entry,PDFDict);
+      return annotation.lookup(PDFName.of('A'),PDFDict).lookup(PDFName.of('URI'),PDFString).decodeText();
+    }):[];
+  });
+  assert.ok(links.includes('https://github.com/aarav-fixture'));
+  assert.ok(!links.some(link=>link.startsWith('mailto:')));
   const visible={...content,contacts:[{...content.contacts[0],visible:true}],sections:{...content.sections,projects:false}};
   result=await mutation(owner.patch(path)).send({revision:result.body.data.profile.revision,content:visible}).expect(200);
   const changed=(await api.get(guest).expect(200)).body.data;
@@ -108,6 +124,7 @@ test('activation is explicit, ownership and private visibility are enforced, and
   assert.equal(changed.projects,undefined);
   await mutation(owner.post(path+'/visibility')).send({revision:result.body.data.profile.revision,published:false}).expect(200);
   await api.get(guest).expect(404);
+  await api.get(guest+'/pdf').expect(404);
 });
 
 test('plan limits, media gating, private resume downloads and replacement are enforced',async()=>{
@@ -177,6 +194,13 @@ test('credentials use three issued sources, omit review-locked exams and revoke 
   assert.equal((await list())[0].id,internship.certificateId);
   await select(false,[internship.certificateId,'DI/FE/123457']);
   assert.deepEqual((await list()).map((row:{id:string})=>row.id),[internship.certificateId]);
+  const certificateExport=await api.get(guest+'/pdf').expect(200);
+  const certificateDocument=await PDFDocument.load(certificateExport.body);
+  const expectedLink='https://dinterns.online/verify-certificate?id='+encodeURIComponent(internship.certificateId);
+  const exportedLinks=certificateDocument.getPages().flatMap(page=>
+    page.node.lookupMaybe(PDFName.of('Annots'),PDFArray)?.asArray().map(entry=>
+      certificateDocument.context.lookup(entry,PDFDict).lookup(PDFName.of('A'),PDFDict).lookup(PDFName.of('URI'),PDFString).decodeText())??[]);
+  assert.deepEqual(exportedLinks.filter(link=>link.includes('/verify-certificate?')),[expectedLink]);
   await select(true,[internship.certificateId]);
   assert.equal((await list()).length,2);
   await m.labPayments.updateOne({_id:labPayment._id},{$set:{status:'refunded'}});

@@ -12,7 +12,7 @@ export const credentialQuery=z.object({
   page:z.coerce.number().int().min(1).max(10000).default(1),
   type:credentialType.optional(),
 });
-type Credential={id:string;name:string;type:Kind;issueDate:Date};
+export type Credential={id:string;name:string;type:Kind;issueDate:Date};
 const stores={
   internship:{model:certificates,payment:payments,title:'domainName'},
   lab:{model:labCertificates,payment:labPayments,title:'domainName'},
@@ -40,18 +40,24 @@ function source(kind:Kind,userId:mongoose.Types.ObjectId,selection?:PortfolioCon
   return [...scopes,{$project:{_id:0,id:'$certificateId',name:'$'+title,type:{$literal:kind},issueDate:1}}];
 }
 
-export async function portfolioCredentials(owner:unknown,page:number,type?:Kind,selection?:PortfolioContent['credentials']){
+function credentialListing(owner:unknown,type?:Kind,selection?:PortfolioContent['credentials']){
   const ownerId=new mongoose.Types.ObjectId(String(owner));
   const [first,...rest]:Kind[]=type?[type]:['internship','lab','exam'];
-  const items=await stores[first].model.aggregate<Credential>([
+  return stores[first].model.aggregate<Credential>([
     ...source(first,ownerId,selection),
     ...rest.map(kind=>({$unionWith:{coll:stores[kind].model.collection.name,pipeline:source(kind,ownerId,selection)}})),
     {$set:{priority:{$let:{vars:{position:{$indexOfArray:[selection?.order??[],'$id']}},
       in:{$cond:[{$lt:['$$position',0]},1000,'$$position']}}}}},
-    {$sort:{priority:1,issueDate:-1,id:1}},{$skip:(page-1)*12},{$limit:13},
+    {$sort:{priority:1,issueDate:-1,id:1}},
     {$unset:'priority'},
   ]);
+}
+export async function portfolioCredentials(owner:unknown,page:number,type?:Kind,selection?:PortfolioContent['credentials']){
+  const items=await credentialListing(owner,type,selection).skip((page-1)*12).limit(13);
   return {items:items.slice(0,12),more:items.length>12};
+}
+export function portfolioExportCredentials(owner:unknown,selection:PortfolioContent['credentials']){
+  return credentialListing(owner,undefined,selection).cursor({batchSize:32});
 }
 export async function qualifyingInternship(owner:unknown,{excluded,required,completedAfter}:{
   excluded?:string;required?:string;completedAfter?:Date;

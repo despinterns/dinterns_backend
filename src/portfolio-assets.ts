@@ -57,6 +57,22 @@ export async function removeAccountPortfolio(owner:unknown){
 export const readPortfolioAsset=(asset:PortfolioAsset,kind:AssetKind)=>
   kind==='resume'?fetchPayoutPdf(asset.id):fetchSupportScreenshot(asset.id,asset.format);
 
+export async function portfolioPrintImage(asset?:PortfolioAsset){
+  if(!asset||!cloudStorageConfigured)return;
+  try{
+    const url=cloud.url(asset.id,{type:'authenticated',resource_type:'image',sign_url:true,
+      format:'png',transformation:[{fetch_format:'png'}]});
+    const response=await fetch(url,{redirect:'error',signal:AbortSignal.timeout(5000)});
+    if(!response.ok||response.headers.get('content-type')?.split(';')[0]!=='image/png'||
+      Number(response.headers.get('content-length'))>5*1024*1024){
+      await response.body?.cancel();
+      return;
+    }
+    const bytes=Buffer.from(await response.arrayBuffer());
+    return bytes.length<=5*1024*1024?bytes:undefined;
+  }catch{return undefined;}
+}
+
 export async function cleanPortfolioAssets(now:Date){
   const pending=await portfolioAssetJobs.find({deleteAfter:{$lte:now}}).sort({deleteAfter:1}).limit(20).lean();
   for(const job of pending){

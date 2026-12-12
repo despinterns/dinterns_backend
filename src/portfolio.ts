@@ -6,8 +6,9 @@ import {z} from 'zod';
 import {config} from './config.js';
 import {ensure,duplicate,noStore,notify,send} from './http.js';
 import {portfolioAssetJobs,portfolios,transaction,users} from './models.js';
-import {approvedProjects,credentialQuery,portfolioCredentials,qualifyingInternship} from './portfolio-credentials.js';
-import {cleanPortfolioAssets,parsePortfolioUpload,preparePortfolioAsset,queuePortfolioAsset,queuePortfolioAssets,readPortfolioAsset} from './portfolio-assets.js';
+import {approvedProjects,credentialQuery,portfolioCredentials,portfolioExportCredentials,qualifyingInternship} from './portfolio-credentials.js';
+import {portfolioPdf} from './portfolio-pdf.js';
+import {cleanPortfolioAssets,parsePortfolioUpload,portfolioPrintImage,preparePortfolioAsset,queuePortfolioAsset,queuePortfolioAssets,readPortfolioAsset} from './portfolio-assets.js';
 import {
   assetKind,credentialOverrideCap,dayMs,enforcePortfolioCap,freeDeadline,newPortfolio,portfolioAssetLimits,portfolioContent,
   portfolioPaidProduct,portfolioPlans,portfolioState,portfolioViolations,purgeDeadline,yearsAfter,
@@ -252,6 +253,36 @@ publicRouter.get('/:slug/credentials',async(req,res)=>{
   const credentials=row.content.sections.credentials?await portfolioCredentials(row.userId,page,type,row.content.credentials):{items:[],more:false};
   await ensureGuestRevision(req,row);
   send(res,credentials);
+});
+async function renderPortfolioExport(row:Row,owner:boolean){
+  const assetEligible=Boolean((row.assets?.avatar||row.assets?.banner)&&await qualifyingInternship(row.userId));
+  const visible=publicPortfolioFields(row,assetEligible);
+  const site=config.NODE_ENV==='development'?config.FRONTEND_URL:config.PUBLIC_SITE_URL;
+  const api=config.NODE_ENV==='development'?'http://localhost:'+config.PORT:site;
+  const [avatar,banner]=await Promise.all([
+    portfolioPrintImage(visible.avatar?row.assets.avatar:undefined),
+    portfolioPrintImage(visible.banner?row.assets.banner:undefined),
+  ]);
+  return portfolioPdf(visible,{
+    site,avatar,banner,
+    profileLink:owner?undefined:site+'/p/'+row.slug,
+    resumeLink:visible.resume?api+'/api'+(owner?'/student/portfolio/assets/resume':visible.resume):undefined,
+    certificates:row.content.sections.credentials?portfolioExportCredentials(row.userId,row.content.credentials):undefined,
+  });
+}
+const exportLimiter=rateLimit({windowMs:60_000,limit:12});
+publicRouter.get('/:slug/pdf',exportLimiter,async(req,res)=>{
+  const row=await guestRow(req);
+  const bytes=await renderPortfolioExport(row,false);
+  await ensureGuestRevision(req,row);
+  res.attachment('DInterns-Portfolio.pdf').send(bytes);
+});
+ownerRouter.get('/pdf',exportLimiter,async(req,res)=>{
+  const row=await requireRow(req);
+  const bytes=await renderPortfolioExport(row,true);
+  const current=await requireRow(req);
+  ensure(String(current._id)===String(row._id)&&current.revision===row.revision,409,'The portfolio changed. Download it again.');
+  res.attachment('DInterns-Portfolio.pdf').send(bytes);
 });
 async function ensureGuestRevision(req:Request,row:Row){
   const current=await guestRow(req);
