@@ -242,6 +242,7 @@ paymentRoutes.post('/portfolio/order',async(req,res)=>{
   noStore(res);
   ensure(await portfolioSiteVisible(),404,'Portfolio is unavailable');
   ensure(req.account.role==='student',409,'No Restriction is already included with your coordinator role');
+  ensure(portfolioPaidProduct.salesEnabled,503,'PayU portfolio checkout is unavailable');
   requirePayu();
   const userId=req.account._id;
   const profile=await portfolios.findOne({userId}).lean<PortfolioTerm&{_id:unknown;slug:string}>();

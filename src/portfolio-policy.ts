@@ -18,7 +18,10 @@ export const portfolioPlans={
 } as const;
 export type Tier=keyof typeof portfolioPlans;
 export const portfolioPaidProduct={
-  amountInPaise:3900,years:3,salesEnabled:payuConfigured&&config.PORTFOLIO_ENABLED,testMode:config.PAYU_ENV==='test',
+  amountInPaise:3900,years:3,
+  salesEnabled:payuConfigured&&config.PORTFOLIO_ENABLED&&
+    (config.PAYU_ENV==='live'||config.FRONTEND_URL!=='https://dinterns.online'),
+  testMode:config.PAYU_ENV==='test',
 } as const;
 export const dayMs=86400000;
 export const portfolioRecordCap=48*1024;

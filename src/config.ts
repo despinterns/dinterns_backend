@@ -40,7 +40,9 @@ const schema = z.object({
   COOKIE_DOMAIN: z.string().default(''),
   TRUST_PROXY_HOPS: z.coerce.number().int().nonnegative().default(0),
 }).transform(env=>{
-  const liveSite=env.NODE_ENV==='production'&&env.FRONTEND_URL==='https://dinterns.online'&&env.PUBLIC_SITE_URL===env.FRONTEND_URL;
+  const liveRender=process.env.RENDER_EXTERNAL_HOSTNAME==='dinterns-backend.onrender.com'&&process.env.IS_PULL_REQUEST!=='true';
+  const liveSite=env.FRONTEND_URL==='https://dinterns.online'&&
+    (liveRender||(env.NODE_ENV==='production'&&env.PUBLIC_SITE_URL===env.FRONTEND_URL));
   return {
     ...env,
     PORTFOLIO_ENABLED:env.PORTFOLIO_ENABLED===undefined?liveSite:env.PORTFOLIO_ENABLED==='true',
