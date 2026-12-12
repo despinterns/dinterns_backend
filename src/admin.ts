@@ -404,12 +404,28 @@ admin.patch('/settings',async(req,res)=>{
   });
   send(res,input);
 });
-function series(model:Model<Record<string,any>>,expression:string,format:string,filter:Record<string,unknown>={},sum:unknown=1){
-  return model.aggregate([{$match:filter},{$group:{_id:{$dateToString:{date:expression,format}},value:{$sum:sum}}},{$sort:{_id:-1}},{$limit:30},{$sort:{_id:1}}]);
+function series(model:Model<Record<string,any>>,expression:unknown,format:string,filter:Record<string,unknown>={},limit=30){
+  return model.aggregate([{$match:filter},{$group:{_id:{$dateToString:{date:expression,format,timezone:'Asia/Kolkata'}},value:{$sum:1}}},
+    {$sort:{_id:-1}},{$limit:limit},{$sort:{_id:1}}]);
 }
 
 type DashboardMode='live'|'test';
 const dashboardMode=z.enum(['live','test']).default('live');
+const dashboardMonth=z.union([z.literal('all'),z.string().regex(/^20\d{2}-(0[1-9]|1[0-2])$/,'Choose a valid reporting month')]).default('all');
+const indiaOffset=330*60_000;
+type DashboardRange={$gte:Date;$lt:Date};
+function reportingRange(month:string):DashboardRange|undefined{
+  if(month==='all')return;
+  const [year,number]=month.split('-').map(Number);
+  return {$gte:new Date(Date.UTC(year,number-1,1)-indiaOffset),$lt:new Date(Date.UTC(year,number,1)-indiaOffset)};
+}
+function inReportingMonth(range:DashboardRange|undefined,field:string,fallback?:string):Record<string,unknown>{
+  if(!range)return {};
+  if(!fallback)return {[field]:range};
+  const date={$ifNull:['$'+field,'$'+fallback]};
+  return {$expr:{$and:[{$gte:[date,range.$gte]},{$lt:[date,range.$lt]}]}};
+}
+const applicationDateExpression={$ifNull:['$applicationDate','$createdAt']};
 const activeInternshipFilter=()=>({
   internshipStatus:{$in:[stages.rules,stages.active,stages.reviewing,stages.revision]},
   $or:[{internshipStatus:stages.reviewing},{deadlineAt:null},{deadlineAt:{$gt:new Date()}}],
@@ -437,20 +453,21 @@ type DashboardCard=keyof typeof dashboardCards;
 const canViewDashboardDetails=(req:Request,card:DashboardCard)=>req.account.role==='admin'||Boolean(req.account.employeePages?.includes(dashboardCards[card][1]));
 type ChartRow={_id:string;value:number};
 type MonthStages=Array<PipelineStage.Match|PipelineStage.Group|PipelineStage.Sort|PipelineStage.Limit>;
-function monthlyDashboardSeries(dateField:string,sum:string|number):MonthStages{
+function dashboardDateSeries(dateField:string,sum:string|number,monthlySelection:boolean):MonthStages{
+  const format=monthlySelection?'%Y-%m-%d':'%Y-%m';
   return [
     {$match:{[dateField]:{$type:'date'}}},
-    {$group:{_id:{$dateToString:{date:'$'+dateField,format:'%Y-%m',timezone:'Asia/Kolkata'}},value:{$sum:sum}}},
-    {$sort:{_id:-1}},{$limit:30},{$sort:{_id:1}},
+    {$group:{_id:{$dateToString:{date:'$'+dateField,format,timezone:'Asia/Kolkata'}},value:{$sum:sum}}},
+    {$sort:{_id:-1}},{$limit:monthlySelection?31:30},{$sort:{_id:1}},
   ];
 }
-function dashboardPaymentRows(mode:DashboardMode,details=false):PipelineStage[]{
+function dashboardPaymentRows(mode:DashboardMode,details=false,range?:DashboardRange):PipelineStage[]{
   const testMode=mode==='test'?true:{$ne:true};
   const netPaise={$max:[0,{$subtract:['$amountInPaise',{$ifNull:['$refundAmount',0]}]}]};
   function source(kind:string,status:string|string[],unlocksCertificate:boolean):Array<PipelineStage.Match|PipelineStage.Project>{
     return [
-      {$match:{testMode,status:typeof status==='string'?status:{$in:status}}},
-      {$project:{verifiedAt:1,netPaise,charged:{$cond:[{$gt:['$amountInPaise',0]},1,0]},unlocked:{$literal:unlocksCertificate?1:0},
+      {$match:{testMode,status:typeof status==='string'?status:{$in:status},...inReportingMonth(range,'verifiedAt','createdAt')}},
+      {$project:{verifiedAt:range?{$ifNull:['$verifiedAt','$createdAt']}:1,netPaise,charged:{$cond:[{$gt:['$amountInPaise',0]},1,0]},unlocked:{$literal:unlocksCertificate?1:0},
         ...(details?{createdAt:1,userId:1,candidateName:1,status:1,amountInPaise:1,program:{$ifNull:['$domainName','$examName']},kind:{$literal:kind}}:{})}},
     ];
   }
@@ -462,55 +479,63 @@ function dashboardPaymentRows(mode:DashboardMode,details=false):PipelineStage[]{
     {$unionWith:{coll:portfolioPayments.collection.name,pipeline:source('No Restriction portfolio',['paid','needs_review'],false)}},
   ];
 }
-function dashboardPayments(mode:DashboardMode){
+function dashboardPayments(mode:DashboardMode,range?:DashboardRange){
   return payments.aggregate<{
     totals:{count:number;unlocked:number;paise:number}[];
     monthly:ChartRow[];
   }>([
-    ...dashboardPaymentRows(mode),
+    ...dashboardPaymentRows(mode,false,range),
     {$facet:{
       totals:[{$group:{_id:null,count:{$sum:'$charged'},unlocked:{$sum:'$unlocked'},paise:{$sum:'$netPaise'}}}],
-      monthly:[{$match:{charged:1}},...monthlyDashboardSeries('verifiedAt','$netPaise')],
+      monthly:[{$match:{charged:1}},...dashboardDateSeries('verifiedAt','$netPaise',!!range)],
     }},
   ]);
 }
-function dashboardCertificateRows(mode:DashboardMode,details=false):PipelineStage[]{
+function dashboardCertificateRows(mode:DashboardMode,details=false,range?:DashboardRange):PipelineStage[]{
   const testMode=mode==='test'?true:{$ne:true};
   const issuedAt={$ifNull:['$createdAt','$issueDate']};
+  const issueMonth=inReportingMonth(range,'createdAt','issueDate');
   const project=(kind:string,program:string)=>({$project:{issuedAt,...(details?{
     certificateId:1,candidateName:1,program:'$'+program,kind:{$literal:kind},
   }:{})}});
   return [
-    {$match:{status:'issued'}},
+    {$match:{status:'issued',...issueMonth}},
     {$lookup:{from:payments.collection.name,localField:'paymentId',foreignField:'_id',as:'payment'}},
     {$match:{'payment.testMode':testMode}},
     project('Internship','domainName'),
-    {$unionWith:{coll:examCertificates.collection.name,pipeline:[{$match:{status:'issued',testMode}},project('Skill exam','examName')]}},
+    {$unionWith:{coll:examCertificates.collection.name,pipeline:[{$match:{status:'issued',testMode,...issueMonth}},project('Skill exam','examName')]}},
   ];
 }
-function dashboardCertificates(mode:DashboardMode){
+function dashboardCertificates(mode:DashboardMode,range?:DashboardRange){
   return certificates.aggregate<{totals:{value:number}[];monthly:ChartRow[]}>([
-    ...dashboardCertificateRows(mode),
-    {$facet:{totals:[{$count:'value'}],monthly:monthlyDashboardSeries('issuedAt',1)}},
+    ...dashboardCertificateRows(mode,false,range),
+    {$facet:{totals:[{$count:'value'}],monthly:dashboardDateSeries('issuedAt',1,!!range)}},
   ]);
 }
 
 admin.get('/dashboard',async(req,res)=>{
   const mode=dashboardMode.parse(req.query.paymentMode);
+  const month=dashboardMonth.parse(req.query.month),range=reportingRange(month);
+  const created=inReportingMonth(range,'createdAt');
+  const applied=inReportingMonth(range,'applicationDate','createdAt');
+  const completed=inReportingMonth(range,'completedAt','updatedAt');
+  const admitted=inReportingMonth(range,'approvedAt','createdAt');
+  const submitted=inReportingMonth(range,'submittedAt','createdAt');
+  const format=range?'%Y-%m-%d':'%Y-%m';
   const [registered,allDomains,activeDomains,allApplications,pendingApplications,approvedApplications,rejectedApplications,activeInterns,pendingSubmissions,completedInternships,pendingSupport,ratings,
     registrations,applications,popularity,examPopularity,approval,paymentSummary,certificateSummary]=await Promise.all([
-    users.countDocuments(),domains.countDocuments(),domains.countDocuments({status:'active'}),enrollments.countDocuments(),
-    enrollments.countDocuments({applicationStatus:'pending'}),enrollments.countDocuments({applicationStatus:'approved'}),enrollments.countDocuments({applicationStatus:'rejected'}),
-    enrollments.countDocuments(activeInternshipFilter()),
-    submissions.countDocuments({status:'pending'}),enrollments.countDocuments({internshipStatus:stages.complete}),
-    tickets.countDocuments(pendingSupportFilter),reviews.aggregate([{$group:{_id:null,value:{$avg:'$rating'}}}]),
-    series(users,'$createdAt','%Y-%m-%d'),series(enrollments,'$createdAt','%Y-%m'),
-    domains.aggregate([...applicantCounts(),{$match:{applicantCount:{$gt:0}}},{$sort:{applicantCount:-1,domainName:1,_id:1}},{$limit:12},
+    users.countDocuments(created),domains.countDocuments(created),domains.countDocuments({status:'active',...created}),enrollments.countDocuments(applied),
+    enrollments.countDocuments({applicationStatus:'pending',...applied}),enrollments.countDocuments({applicationStatus:'approved',...applied}),
+    enrollments.countDocuments({applicationStatus:'rejected',...applied}),enrollments.countDocuments({...activeInternshipFilter(),...admitted}),
+    submissions.countDocuments({status:'pending',...submitted}),enrollments.countDocuments({internshipStatus:stages.complete,...completed}),
+    tickets.countDocuments({...pendingSupportFilter,...created}),reviews.aggregate([{$match:created},{$group:{_id:null,value:{$avg:'$rating'}}}]),
+    series(users,'$createdAt','%Y-%m-%d',created,range?31:30),series(enrollments,range?applicationDateExpression:'$createdAt',format,applied,range?31:30),
+    domains.aggregate([...applicantCounts(applied),{$match:{applicantCount:{$gt:0}}},{$sort:{applicantCount:-1,domainName:1,_id:1}},{$limit:12},
       {$project:{_id:'$domainCode',value:'$applicantCount'}}]),
-    examinations.aggregate([{$match:{status:'published'}},...examTakerCounts(),{$match:{examTakerCount:{$gt:0}}},{$sort:{examTakerCount:-1,name:1,_id:1}},{$limit:12},
+    examinations.aggregate([{$match:{status:'published'}},...examTakerCounts(inReportingMonth(range,'submittedAt')),{$match:{examTakerCount:{$gt:0}}},{$sort:{examTakerCount:-1,name:1,_id:1}},{$limit:12},
       {$project:{_id:1,label:'$name',value:'$examTakerCount'}}]),
-    enrollments.aggregate([{$group:{_id:'$applicationStatus',value:{$sum:1}}}]),
-    dashboardPayments(mode),dashboardCertificates(mode),
+    enrollments.aggregate([{$match:applied},{$group:{_id:'$applicationStatus',value:{$sum:1}}}]),
+    dashboardPayments(mode,range),dashboardCertificates(mode,range),
   ]);
   const [payment]=paymentSummary,[certificate]=certificateSummary;
   const totals=payment?.totals[0];
@@ -522,9 +547,10 @@ admin.get('/dashboard',async(req,res)=>{
     ['successful-payments',totals?.count??0],['revenue',(totals?.paise??0)/100],
     ['support',pendingSupport],['rating',ratings[0]?.value??0],
   ] as const;
-  send(res,{paymentMode:mode,stats:stats.map(([id,value])=>({id,label:dashboardCards[id][0],value,canView:canViewDashboardDetails(req,id)})),charts:{
-    'Daily registrations':registrations,'Monthly applications':applications,'Domain popularity':popularity,'Exam popularity':examPopularity,'Application decisions':approval,
-    'Certificates issued':certificate?.monthly??[],'Monthly revenue (₹)':(payment?.monthly??[]).map(row=>({...row,value:row.value/100})),
+  send(res,{paymentMode:mode,month,stats:stats.map(([id,value])=>({id,label:dashboardCards[id][0],value,canView:canViewDashboardDetails(req,id)})),charts:{
+    'Daily registrations':registrations,[range?'Daily applications':'Monthly applications']:applications,
+    'Domain popularity':popularity,'Exam popularity':examPopularity,'Application decisions':approval,
+    'Certificates issued':certificate?.monthly??[],[range?'Daily revenue (₹)':'Monthly revenue (₹)']:(payment?.monthly??[]).map(row=>({...row,value:row.value/100})),
   }});
 });
 
@@ -539,49 +565,53 @@ admin.get('/dashboard/:metric',async(req,res)=>{
   const metric=z.string().refine(value=>Object.hasOwn(dashboardCards,value),'Unknown overview metric').parse(req.params.metric) as DashboardCard;
   ensure(canViewDashboardDetails(req,metric),403,'You do not have permission to view these records');
   const mode=dashboardMode.parse(req.query.paymentMode);
+  const range=reportingRange(dashboardMonth.parse(req.query.month));
+  const created=inReportingMonth(range,'createdAt');
   const section=dashboardCards[metric][1];
   const rowLink=(id:unknown)=>'/admin/'+section+'?record='+id;
   const detail=(row:Record<string,any>,title:string,subtitle?:string,status?:string,date=row.createdAt,href=rowLink(row._id))=>
     ({id:row._id,title,subtitle,status,date,href});
 
   if(metric==='users'){
-    const rows=await recent(users,{},'fullName email accountStatus createdAt');
+    const rows=await recent(users,created,'fullName email accountStatus createdAt');
     return send(res,rows.map(row=>detail(row,row.fullName,row.email,row.accountStatus)));
   }
   if(metric==='domains'||metric==='active-domains'){
-    const rows=await recent(domains,metric==='active-domains'?{status:'active'}:{},'domainName domainCode category status createdAt');
+    const rows=await recent(domains,{...created,...(metric==='active-domains'?{status:'active'}:{})},'domainName domainCode category status createdAt');
     return send(res,rows.map(row=>detail(row,row.domainName,[row.domainCode,row.category].filter(Boolean).join(' · '),row.status)));
   }
   if(section==='applications'){
     const filter=metric==='active-interns'?activeInternshipFilter():applicationMetrics[metric as keyof typeof applicationMetrics];
-    const sort=metric==='active-interns'||metric==='approved-applications'?'approvedAt':metric==='completed-internships'?'updatedAt':'applicationDate';
+    const sort=metric==='active-interns'||(!range&&metric==='approved-applications')?'approvedAt':metric==='completed-internships'?'completedAt':'applicationDate';
+    const fallback=metric==='completed-internships'?'updatedAt':'createdAt';
     const rows=await enrollments.aggregate([
-      {$match:filter},{$sort:{[sort]:-1,_id:-1}},{$limit:recentLimit},
-      {$project:{domainName:1,studentInternshipId:1,'applicationDetails.fullName':1,progress:internshipProgress(),date:{$ifNull:['$'+sort,'$createdAt']}}},
+      {$match:{...filter,...inReportingMonth(range,sort,fallback)}},
+      {$set:{date:{$ifNull:['$'+sort,'$'+fallback]}}},{$sort:{date:-1,_id:-1}},{$limit:recentLimit},
+      {$project:{domainName:1,studentInternshipId:1,'applicationDetails.fullName':1,progress:internshipProgress(),date:1}},
     ]);
     return send(res,rows.map(row=>detail(row,row.applicationDetails?.fullName??'Student',
       [row.domainName,row.studentInternshipId].filter(Boolean).join(' · '),progressStages[row.progress as ProgressStage],row.date)));
   }
   if(metric==='pending-submissions'){
-    const rows=await recent(submissions,{status:'pending'},'certificateName enrollmentId submittedAt createdAt','submittedAt');
+    const rows=await recent(submissions,{status:'pending',...inReportingMonth(range,'submittedAt','createdAt')},'certificateName enrollmentId submittedAt createdAt','submittedAt');
     return send(res,(await withEnrollment(rows)).map(row=>detail(row,row.enrollment?.applicationDetails?.fullName??row.certificateName,
       row.enrollment?.domainName,'Awaiting review',row.submittedAt??row.createdAt)));
   }
   if(metric==='support'){
-    const rows=await recent(tickets,pendingSupportFilter,'subject ticketId studentName status createdAt');
+    const rows=await recent(tickets,{...pendingSupportFilter,...created},'subject ticketId studentName status createdAt');
     return send(res,rows.map(row=>detail(row,row.subject,[row.studentName,row.ticketId].filter(Boolean).join(' · '),row.status)));
   }
   if(metric==='rating'){
-    const rows=await recent(reviews,{rating:{$type:'number'}},'displayName domainName rating moderation createdAt');
+    const rows=await recent(reviews,{rating:{$type:'number'},...created},'displayName domainName rating moderation createdAt');
     return send(res,rows.map(row=>({...detail(row,row.displayName,row.domainName,row.moderation,row.createdAt,'/admin/reviews'),rating:row.rating})));
   }
   if(metric==='certificates-issued'){
-    const rows=await certificates.aggregate([...dashboardCertificateRows(mode,true),{$sort:{issuedAt:-1,_id:-1}},{$limit:recentLimit}]);
+    const rows=await certificates.aggregate([...dashboardCertificateRows(mode,true,range),{$sort:{issuedAt:-1,_id:-1}},{$limit:recentLimit}]);
     return send(res,rows.map(row=>detail(row,row.candidateName,[row.kind,row.program,row.certificateId].filter(Boolean).join(' · '),'Issued',row.issuedAt)));
   }
   const match=metric==='certificates-unlocked'?{unlocked:1}:{charged:1};
   const rows=await payments.aggregate([
-    ...dashboardPaymentRows(mode,true),{$match:match},{$set:{date:{$ifNull:['$verifiedAt','$createdAt']}}},
+    ...dashboardPaymentRows(mode,true,range),{$match:match},{$set:{date:{$ifNull:['$verifiedAt','$createdAt']}}},
     {$sort:{date:-1,_id:-1}},{$limit:recentLimit},
     {$lookup:{from:users.collection.name,localField:'userId',foreignField:'_id',pipeline:[{$project:{fullName:1}}],as:'payer'}},
   ]);

@@ -1618,3 +1618,39 @@ test('admins can change mail routing and register a compatible provider through 
     await models.mailRoutingSettings.deleteOne({_id:'main'});
   }
 });
+
+test('admin overview month filter shares IST boundaries across cards, charts and details',async()=>{
+  const previous=new Date('2004-02-29T18:29:59.999Z');
+  const selected=new Date('2004-02-29T18:30:00.000Z');
+  const next=new Date('2004-03-31T18:30:00.000Z');
+  const studentId=new mongoose.Types.ObjectId(),domainId=new mongoose.Types.ObjectId();
+  const monthIds=await models.enrollments.create([previous,selected,next].map((applicationDate,index)=>({
+    userId:studentId,domainId,applicationDate,approvedAt:next,applicationStatus:'approved',
+    studentInternshipId:'DI/MONTH/'+index,applicationDetails:{fullName:'Month Fixture '+index},
+  })));
+  const [live,testPayment]=await models.portfolioPayments.create([
+    {userId:studentId,amountInPaise:3900,refundAmount:900,status:'paid',testMode:false,verifiedAt:selected},
+    {userId:studentId,amountInPaise:3900,status:'paid',testMode:true,verifiedAt:selected},
+    {userId:studentId,amountInPaise:3900,status:'paid',testMode:false,verifiedAt:previous},
+    {userId:studentId,amountInPaise:3900,status:'paid',testMode:false,verifiedAt:next},
+  ]);
+  const base='/api/admin/dashboard';
+  const summary=(await admin.get(base+'?month=2004-03&paymentMode=live').expect(200)).body.data;
+  const counts=Object.fromEntries(summary.stats.map(({id,value}:{id:string;value:number})=>[id,value]));
+  assert.equal(counts.applications,1);
+  assert.equal(counts['approved-applications'],1);
+  assert.equal(counts['successful-payments'],1);
+  assert.equal(counts.revenue,30);
+  assert.deepEqual(summary.charts['Daily applications'],[{_id:'2004-03-01',value:1}]);
+  assert.deepEqual(summary.charts['Daily revenue (₹)'],[{_id:'2004-03-01',value:30}]);
+  const applications=(await admin.get(base+'/approved-applications?month=2004-03').expect(200)).body.data;
+  assert.deepEqual(applications.map(({id}:{id:string})=>id),[String(monthIds[1]._id)]);
+  const liveDetails=(await admin.get(base+'/successful-payments?month=2004-03').expect(200)).body.data;
+  assert.deepEqual(liveDetails.map(({id}:{id:string})=>id),[String(live._id)]);
+  const testDetails=(await admin.get(base+'/successful-payments?month=2004-03&paymentMode=test').expect(200)).body.data;
+  assert.deepEqual(testDetails.map(({id}:{id:string})=>id),[String(testPayment._id)]);
+  const all=(await admin.get(base+'?month=all').expect(200)).body.data;
+  assert.equal(all.month,'all');
+  assert.ok(all.stats.find(({id}:{id:string})=>id==='applications').value>counts.applications);
+  await admin.get(base+'?month=2004-13').expect(400);
+});

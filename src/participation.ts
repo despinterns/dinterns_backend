@@ -1,12 +1,12 @@
 import type {PipelineStage} from 'mongoose';
 import {enrollments,examAttempts} from './models.js';
 
-export function applicantCounts():PipelineStage[]{
-  return participationCount(enrollments.collection.name,'domainId','applicantCount',{});
+export function applicantCounts(filter:Record<string,unknown>={}):PipelineStage[]{
+  return participationCount(enrollments.collection.name,'domainId','applicantCount',filter);
 }
 
-export function examTakerCounts():PipelineStage[]{
-  return participationCount(examAttempts.collection.name,'examId','examTakerCount',{active:false,submittedAt:{$type:'date'}});
+export function examTakerCounts(filter:Record<string,unknown>={}):PipelineStage[]{
+  return participationCount(examAttempts.collection.name,'examId','examTakerCount',{active:false,submittedAt:{$type:'date'},...filter});
 }
 
 function participationCount(collection:string,foreignField:string,countField:string,extraFilter:Record<string,unknown>):PipelineStage[]{
