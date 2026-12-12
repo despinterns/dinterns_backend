@@ -7,10 +7,10 @@ const schema = z.object({
   MONGODB_URI: z.string().min(1),
   MONGODB_URI2: z.string().trim().pipe(z.string().regex(/^mongodb(?:\+srv)?:\/\//).or(z.literal(''))).default(''),
   LAB_RUNNER_ENABLED: z.enum(['true','false']).default('false').transform(value=>value==='true'),
-  PORTFOLIO_ENABLED: z.enum(['true','false']).default('false').transform(value=>value==='true'),
+  PORTFOLIO_ENABLED: z.enum(['true','false']).optional(),
   PORTFOLIO_PURGE_MODE: z.enum(['dry-run','enabled']).default('dry-run'),
   PORTFOLIO_INTERNSHIP_REAPPLICATION: z.enum(['disabled','new-completion']).default('disabled'),
-  PORTFOLIO_DB_BUDGET_BYTES: z.coerce.number().int().min(0).default(0),
+  PORTFOLIO_DB_BUDGET_BYTES: z.coerce.number().int().min(0).optional(),
   JWT_SECRET: z.string().min(32),
   JWT_REFRESH_SECRET: z.string().min(32),
   JWT_ACCESS_EXPIRY: z.coerce.number().int().min(60).default(900),
@@ -39,6 +39,13 @@ const schema = z.object({
   CERTIFICATE_FEE_PAISE: z.coerce.number().int().refine(value => value === 9900).default(9900),
   COOKIE_DOMAIN: z.string().default(''),
   TRUST_PROXY_HOPS: z.coerce.number().int().nonnegative().default(0),
+}).transform(env=>{
+  const liveSite=env.NODE_ENV==='production'&&env.FRONTEND_URL==='https://dinterns.online'&&env.PUBLIC_SITE_URL===env.FRONTEND_URL;
+  return {
+    ...env,
+    PORTFOLIO_ENABLED:env.PORTFOLIO_ENABLED===undefined?liveSite:env.PORTFOLIO_ENABLED==='true',
+    PORTFOLIO_DB_BUDGET_BYTES:env.PORTFOLIO_DB_BUDGET_BYTES??(liveSite?100_000_000:0),
+  };
 }).superRefine((env, ctx) => {
   if(env.NODE_ENV==='production'&&env.PORTFOLIO_ENABLED&&!env.PORTFOLIO_DB_BUDGET_BYTES)ctx.addIssue({code:'custom',path:['PORTFOLIO_DB_BUDGET_BYTES'],message:'Set a measured database budget before enabling portfolios'});
   if (env.JWT_SECRET === env.JWT_REFRESH_SECRET) ctx.addIssue({code:'custom',path:['JWT_REFRESH_SECRET'],message:'Use distinct JWT secrets'});

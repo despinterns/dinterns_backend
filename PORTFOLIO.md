@@ -2,7 +2,7 @@
 
 ## Staging and rollback
 
-- The frontend and backend changes belong to the local `feature/student-portfolio` branches. Use an isolated replica-set MongoDB database and a staging Cloudinary account. Set `PORTFOLIO_ENABLED=true` on the staging backend and keep `PORTFOLIO_PURGE_MODE=dry-run`. The frontend reads the backend feature flag and exposes **Student Dashboard → Portfolio**.
+- Production on `dinterns.online` defaults to Portfolio enabled with the requested 100 MB overall database budget. For staging, use an isolated replica-set MongoDB database and a staging Cloudinary account, and set `PORTFOLIO_ENABLED=true` with a budget appropriate to that environment. Automatic Free-plan purge defaults to dry-run. The frontend reads the backend feature flag and exposes **Student Dashboard → Portfolio**.
 - Model initialization creates `student_portfolios`, `portfolio_asset_jobs`, and `portfolio_payments` in DB1. Portfolios have unique owner and slug indexes and a partial deadline index for Free profiles. Asset jobs hold transient Cloudinary cleanup entries. Portfolio payments have unique PayU order and payment IDs and allow one open checkout per portfolio per payment environment.
 - To roll back access, set `PORTFOLIO_ENABLED=false`. The sidebar link and new checkouts close. Keep the collections and authenticated assets so access can be restored. PayU callbacks can still reconcile orders already created. Re-enable in staging to process queued orphan uploads.
 - Public pages and asset endpoints use independent read-time visibility checks, no-store responses, and unlisted random slugs. The standalone HTML excludes the existing analytics tag. If someone downloads a PDF while they have access, their copy stays with them.
@@ -25,7 +25,7 @@ The synthetic staging test used 300 profiles in a disposable MongoDB 7.0 replica
 
 For a conservative estimate, add roughly 369 index bytes per profile to the measured BSON averages. With a 100 MB total budget, a 90% write threshold and 60 MB already in use, the remaining 30 MB would fit approximately 3,560 Free, 2,310 Internship, or 1,450 No Restriction profiles with this fixture mix per tier. For a mixed population, divide available headroom by a weighted per-profile average. Repeat the sizing test on provider staging before using those figures for capacity planning.
 
-Actual provider quota and current production DB usage were unavailable. Use the provider's configured quota and current data/index footprint to choose `PORTFOLIO_DB_BUDGET_BYTES`. Production refuses to enable the feature without a budget. The worker logs an alert from 85% usage. New activations and uploads stop at 90% based on the primary database's logical data plus index sizes. Existing profiles, restoration, cleanup and certificate verification remain available. Configure a provider or log alert that routes the capacity event to the team before rollout.
+The 100 MB default is the requested operating budget for the whole primary database. Override it through `PORTFOLIO_DB_BUDGET_BYTES` when the provider quota requires a different value. The backend checks current data and index sizes before activations or uploads, logs an alert at 85%, and pauses those writes at 90%. Existing profiles, restoration, cleanup and certificate verification remain available.
 
 ## Verification and demo
 

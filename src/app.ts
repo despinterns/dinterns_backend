@@ -26,7 +26,7 @@ import {adminLabs,labCatalogue,labPreview,labTools,studentLabs} from './labs.js'
 import {labCertificateId,labDurationFields,legacyVerifiedLabMinutes,saveVerifiedLabMinutes} from './lab-certificates.js';
 import {internshipBundleFee} from './promos.js';
 import {ownerPortfolio,portfolioEnabled,publicPortfolio} from './portfolio.js';
-import {portfolioVisibility} from './portfolio-policy.js';
+import {portfolioPaidProduct,portfolioVisibility} from './portfolio-policy.js';
 
 export function createApp(){
   const app=express();
@@ -103,8 +103,9 @@ export function createApp(){
   app.get('/api/settings/public',async(_req,res)=>{
     noStore(res);
     const row=await settings.findOne({key:'main'}).lean();
+    const portfoliosVisible=portfolioVisibility(row?.showPortfolios);
     send(res,{policyVersion,rulesVersion,fee:config.CERTIFICATE_FEE_PAISE,internshipBundleFee,examCertificateFee,paymentsConfigured,promoCodesEnabled:true,reviewTime:row?.reviewTime||'',
-      portfolioEnabled:portfolioVisibility(row?.showPortfolios)});
+      portfolioEnabled:portfoliosVisible,portfolioCheckoutEnabled:portfoliosVisible&&portfolioPaidProduct.salesEnabled});
   });
   app.use('/api/student/examinations',auth,role('student','coordinator'),studentExams);
   app.use('/api/student/virtual-labs',auth,role('student','coordinator'),studentLabs);
