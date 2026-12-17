@@ -9,7 +9,7 @@ const addresses={
 } as const;
 export type MailSender=keyof typeof addresses;
 export type MailContent={lines:string[];name?:string;code?:string;href?:string;action?:string;headers?:Record<string,string>;threadMessage?:string};
-type Mail={sender:MailSender;to:string;subject:string;mail:MailContent};
+type Mail={formattedBody?:string;sender:MailSender;to:string;subject:string;mail:MailContent};
 type DeliveryResult={ok:boolean;status?:number;messageId?:string};
 
 const html=(value:string)=>value.replace(/[&<>"']/g,char=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]!));
@@ -23,7 +23,7 @@ function render(email:Mail){
   const {subject,mail,sender,to}=email;
   const url=mail.href?new URL(mail.href,config.PUBLIC_SITE_URL).href:'';
   const greeting=mail.name?'Hi '+mail.name+',':'Hi,';
-  const content=mail.lines.map(line=>'<p style="margin:0 0 16px">'+html(line).replace(/\r?\n/g,'<br>')+'</p>').join('');
+  const content=email.formattedBody??mail.lines.map(line=>'<p style="margin:0 0 16px">'+html(line).replace(/\r?\n/g,'<br>')+'</p>').join('');
   const code=mail.code?'<p style="margin:22px 0;background:#eef4ff;border:1px solid #dbe8ff;border-radius:12px;padding:16px;text-align:center;font-size:28px;font-weight:700;letter-spacing:7px;color:#1749ae">'+html(mail.code)+'</p>':'';
   const button=url&&mail.action?'<p style="margin:24px 0 0"><a href="'+html(url)+'" style="display:inline-block;background:#2563eb;color:#fff;text-decoration:none;border-radius:8px;padding:12px 20px;font-weight:bold">'+html(mail.action)+'</a></p>':'';
   return {

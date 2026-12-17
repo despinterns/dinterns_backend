@@ -1348,7 +1348,7 @@ test('admin direct mail looks up recipient activities, suggests editable text an
   const supportCount=await models.supportMailMessages.countDocuments();
   const previousFetch=globalThis.fetch;
   const sentKeys:string[]=[];
-  const batches:Array<{key:string;emails:Array<{from:string;to:string[];text:string}>}>=[];
+  const batches:Array<{key:string;emails:Array<{from:string;to:string[];text:string;html:string}>}>=[];
   globalThis.fetch=async(url,options)=>{
     if(String(url)==='https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent'){
       const body=JSON.parse(String(options?.body));
@@ -1384,7 +1384,7 @@ test('admin direct mail looks up recipient activities, suggests editable text an
     assert.equal(draft.subject,'Internship follow-up');
     await write(admin.post(path+'/draft')).send({email:address,activity,purpose:'Check quota'}).expect(429);
     assert.equal(sentKeys.length,0);
-    const email={email:address,activity,subject:draft.subject,message:'Thanks for completing <Python>.',requestId:'f73b17bc-2797-4af2-a8ea-46509fb8cb93'};
+    const email={email:address,activity,subject:draft.subject,message:'Thanks for completing <Python>. **Well done** *student*!\n[View work](https://dinterns.online/student) https://example.com/a?b=1&c=2. [bad](javascript:alert(1))',requestId:'f73b17bc-2797-4af2-a8ea-46509fb8cb93'};
     await write(admin.post(path)).send({...email,activity:{type:'internship',id:String(foreign._id)}}).expect(404);
     await write(admin.post(path)).send(email).expect(200).expect(({body})=>assert.equal(body.data.sent,true));
     await write(admin.post(path)).send(email).expect(200);
@@ -1396,6 +1396,11 @@ test('admin direct mail looks up recipient activities, suggests editable text an
     assert.deepEqual(mail.to,[address]);
     assert.ok(mail.text.includes('Hi '+target.row.fullName));
     assert.ok(mail.html.includes('&lt;Python&gt;'));
+    assert.ok(mail.html.includes('<strong>Well done</strong> <em>student</em>!<br>'));
+    assert.ok(mail.html.includes('href="https://example.com/a?b=1&amp;c=2"'));
+    assert.ok(mail.html.includes('href="https://dinterns.online/student"'));
+    assert.ok(!mail.html.includes('href="javascript:'));
+    assert.ok(mail.text.includes('Well done student!\nView work (https://dinterns.online/student)'));
     const recipients=[{email:address,activity},{email:unrelated.row.email,activity:{type:'internship',id:String(foreign._id)}}];
     const {subject,message,requestId}=email;
     const batch={recipients,subject,message,requestId};
@@ -1408,6 +1413,7 @@ test('admin direct mail looks up recipient activities, suggests editable text an
     await write(admin.post(path+'/batch')).send(batch).expect(200);
     assert.deepEqual(batches[0].emails.map(item=>item.to),[[address],[unrelated.row.email]]);
     assert.ok(batches[0].emails.every(item=>item.from==='DInterns <info@dinterns.online>'));
+    assert.ok(batches[0].emails.every(item=>item.html.includes('<strong>Well done</strong>')&&item.html.includes('<em>student</em>')&&item.html.includes('href="https://dinterns.online/student"')));
     assert.equal(batches[0].key,batches[1].key);
     assert.equal(await models.emailOutbox.countDocuments(),outboxCount);
     assert.equal(await models.supportMailMessages.countDocuments(),supportCount);

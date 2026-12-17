@@ -1,3 +1,4 @@
+import {formatAdminMessage} from './admin-mail-format.js';
 import {Router} from 'express';
 import {Types,type PipelineStage} from 'mongoose';
 import {z} from 'zod';
@@ -213,8 +214,9 @@ adminSendMail.post('/',async(req,res)=>{
   ensure(await mailRouteAvailable('info'),503,'Email sending is not configured');
   const user=await recipient(input.email);
   if(input.activity)await activityFor(user._id,input.activity);
-  const result=await sendMail({sender:'info',to:user.email,subject:input.subject,mail:{
-    name:user.fullName,lines:input.message.split(/\r?\n\s*\r?\n/),
+  const {lines,formattedBody}=formatAdminMessage(input.message);
+  const result=await sendMail({sender:'info',formattedBody,to:user.email,subject:input.subject,mail:{
+    name:user.fullName,lines,
   }},'admin-mail/'+req.account._id+'/'+input.requestId);
   confirmDelivery(result);
   send(res,{sent:true});
@@ -224,9 +226,9 @@ adminSendMail.post('/batch',async(req,res)=>{
   const input=draftFields.extend({recipients:contexts,requestId:z.uuid()}).strict().parse(req.body);
   ensure(await mailRouteAvailable('info'),503,'Email sending is not configured');
   const recipients=await resolveContexts(input.recipients);
-  const lines=input.message.split(/\r?\n\s*\r?\n/);
+  const {lines,formattedBody}=formatAdminMessage(input.message);
   const result=await sendMailBatch(recipients.map(({user})=>({
-    sender:'info',to:user.email,subject:input.subject,mail:{name:user.fullName,lines},
+    sender:'info',formattedBody,to:user.email,subject:input.subject,mail:{name:user.fullName,lines},
   })),'admin-mail-batch/'+req.account._id+'/'+input.requestId);
   confirmDelivery(result,true);
   send(res,{sent:true,count:recipients.length});
