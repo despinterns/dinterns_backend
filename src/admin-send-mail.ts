@@ -24,7 +24,7 @@ const draftFields=z.object({
 });
 const templateFields=draftFields.extend({name:string(1,80)}).strict();
 const recipientFilters=z.object({
-  q:string(0,100).default(''),page:z.coerce.number().int().min(1).max(10000).default(1),
+  all:z.literal('1').optional(),q:string(0,100).default(''),page:z.coerce.number().int().min(1).max(10000).default(1),
   from:date.optional(),to:date.optional(),domain:oid.optional(),
   progress:z.string().refine(value=>Object.hasOwn(progressStages,value),'Invalid internship progress').optional(),
 }).strict();
@@ -39,7 +39,7 @@ adminSendMail.get('/options',async(_req,res)=>{
 });
 
 adminSendMail.get('/recipients',async(req,res)=>{
-  const {q,page,from,to,domain,progress}=recipientFilters.parse(req.query);
+  const {all,q,page,from,to,domain,progress}=recipientFilters.parse(req.query);
   ensure(!from||!to||from<=to,400,'The signup start date must be before the end date');
   const filter:Record<string,unknown>={email:{$regex:/^[^\s@]+@[^\s@]+\.[^\s@]+$/}};
   if(q){
@@ -60,6 +60,11 @@ adminSendMail.get('/recipients',async(req,res)=>{
     ];
     pipeline.push({$lookup:{from:enrollments.collection.name,localField:'_id',foreignField:'userId',pipeline:matching,as:'matched'}},
       {$match:{'matched.0':{$exists:true}}});
+  }
+  if(all){
+    const rows=await users.aggregate<{email:string}>([...pipeline,{$project:{_id:0,email:1}}]);
+    send(res,rows.map(row=>row.email));
+    return;
   }
   const [result]=await users.aggregate<{items:{email:string;fullName:string}[];count:{total:number}[]}>([
     ...pipeline,{$facet:{
@@ -127,10 +132,15 @@ async function activityFor(userId:unknown,selection:z.infer<typeof activity>){
   return examInfo(row);
 }
 
-async function resolveContext(input:z.infer<typeof contextFields>){
-  const user=await recipient(input.email);
+async function resolveContexts(inputs:z.infer<typeof contextFields>[]){
+  const rows=await users.find({email:{$in:inputs.map(item=>item.email)}}).select('email fullName').lean();
+  const byEmail=new Map(rows.map(user=>[user.email,user]));
+  return Promise.all(inputs.map(async input=>{
+  const user=byEmail.get(input.email);
+  ensure(user,404,'A selected account no longer exists. Refresh your selection.');
   const related=input.activity?await activityFor(user._id,input.activity):null;
   return {user,activity:related&&{type:input.activity?.type,title:related.title,status:related.status}};
+  }));
 }
 
 adminSendMail.post('/recipient',async(req,res)=>{
@@ -155,7 +165,7 @@ adminSendMail.post('/draft',async(req,res)=>{
   const input=z.union([body.extend(contextFields.shape).strict(),body.extend({recipients:contexts}).strict()]).parse(req.body);
   ensure(config.GEMINI_API_KEY,503,'AI drafts are unavailable. Write your email manually.');
   const selection='recipients' in input?input.recipients:[input];
-  const recipients=await Promise.all(selection.map(resolveContext));
+  const recipients=await resolveContexts(selection);
   const firstActivity=recipients[0].activity;
   const sharedActivity=recipients.every(({activity:related})=>JSON.stringify(related)===JSON.stringify(firstActivity))?firstActivity:null;
   const recipientDetails=recipients.flatMap(({user})=>[user.fullName,user.email]).filter(Boolean)
@@ -213,7 +223,7 @@ adminSendMail.post('/',async(req,res)=>{
 adminSendMail.post('/batch',async(req,res)=>{
   const input=draftFields.extend({recipients:contexts,requestId:z.uuid()}).strict().parse(req.body);
   ensure(await mailRouteAvailable('info'),503,'Email sending is not configured');
-  const recipients=await Promise.all(input.recipients.map(resolveContext));
+  const recipients=await resolveContexts(input.recipients);
   const lines=input.message.split(/\r?\n\s*\r?\n/);
   const result=await sendMailBatch(recipients.map(({user})=>({
     sender:'info',to:user.email,subject:input.subject,mail:{name:user.fullName,lines},

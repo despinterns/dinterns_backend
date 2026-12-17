@@ -204,8 +204,10 @@ export const settings = collection('platform_settings',{key:{type:String,unique:
 export const coordinatorApplications=collection('coordinator_applications',{
   userId:{type:Id,unique:true},fullName:String,email:String,mobileNumber:String,college:String,collegeKey:String,city:String,
   branch:String,year:String,motivation:String,status:{type:String,index:true},feedback:String,reviewedBy:Id,reviewedAt:Date,
-  inviteCode:{type:String,unique:true,sparse:true},revision:Number,upiId:String,policyAcceptedAt:Date,telegramClickedAt:Date,
+  termEndsAt:Date,reapplyUntil:Date,inviteCode:{type:String,unique:true,sparse:true},revision:Number,upiId:String,policyAcceptedAt:Date,telegramClickedAt:Date,
 });
+coordinatorApplications.schema.index({status:1,termEndsAt:1});
+coordinatorApplications.schema.index({status:1,reapplyUntil:1});
 coordinatorApplications.schema.index({collegeKey:1},{unique:true,partialFilterExpression:{status:'approved'}});
 
 export const referrals=collection('coordinator_referrals',{

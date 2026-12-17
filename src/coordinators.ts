@@ -4,7 +4,7 @@ import {Router} from 'express';
 import {z} from 'zod';
 import {config,payuConfigured} from './config.js';
 import {coordinatorApplications,coordinatorPayouts,portfolios,referralRewards,referrals,transaction,users,notifications} from './models.js';
-import {freeDeadline,portfolioState,portfolioViolations,type PortfolioContent,type PortfolioTerm} from './portfolio-policy.js';
+import {yearsAfter,freeDeadline,portfolioState,portfolioViolations,type PortfolioContent,type PortfolioTerm} from './portfolio-policy.js';
 import {audit,duplicate,ensure,escaped,key,notify,send,string} from './http.js';
 import {commissionAmounts,readCommissionSettings,type CommissionProduct} from './coordinator-commission.js';
 
@@ -22,9 +22,53 @@ const nextMonth=(month:string)=>{
   const [year,index]=month.split('-').map(Number);
   return new Date(Date.UTC(year,index,1)-indiaOffset);
 };
+const graceMs=72*3600_000;
+const activeTerm=()=>({status:'approved',$or:[{termEndsAt:{$gt:new Date()}},{termEndsAt:null}]});
+function termEnd(start:Date){
+  return new Date(yearsAfter(new Date(start.getTime()+indiaOffset),1).getTime()-indiaOffset);
+}
+async function releaseRole(row:Record<string,any>,now:Date){
+    await users.updateOne({_id:row.userId,role:'coordinator'},{$set:{role:'student'}});
+    const portfolio=await portfolios.findOne({userId:row.userId}).lean<PortfolioTerm&{content:PortfolioContent}>();
+    if(portfolio){
+      const {tier}=portfolioState(portfolio,now);
+      const exceedsLimits=portfolioViolations(portfolio.content,tier).length>0;
+      await portfolios.updateOne({userId:row.userId},{$inc:{revision:1},$set:{
+        ...(tier==='free'?{lastOwnerAt:now,freeDeadline:freeDeadline(now)}:{}),
+        ...(exceedsLimits?{published:false}:{}),
+      },$unset:{freeNotifiedFor:1}});
+    }
+}
+export async function sweepCoordinators(now=new Date()){
+  // Older approvals predate explicit deadlines. Anchor them to their original decision.
+  const legacy=await coordinatorApplications.find({$or:[
+    {status:'approved',termEndsAt:null},{status:'removed',reapplyUntil:null}
+  ]}).select('status reviewedAt createdAt').limit(250).lean();
+  for(const row of legacy){
+    const start=row.reviewedAt??row.createdAt;
+    if(!start)continue;
+    const field=row.status==='approved'?'termEndsAt':'reapplyUntil';
+    await coordinatorApplications.updateOne({_id:row._id,status:row.status,[field]:null,reviewedAt:row.reviewedAt??null},
+      {$set:{[field]:field==='termEndsAt'?termEnd(start):new Date(start.getTime()+graceMs)}},{timestamps:false});
+  }
+  const due={$or:[{status:'approved',termEndsAt:{$lte:now}},{status:'removed',reapplyUntil:{$lte:now}}]};
+  const rows=await coordinatorApplications.find(due).select('_id').limit(100).lean();
+  for(const item of rows)await transaction(async()=>{
+    const row=await coordinatorApplications.findOneAndUpdate({_id:item._id,...due},{$inc:{revision:1}},{timestamps:false});
+    if(!row)return;
+    await releaseRole(row,now);
+    await referrals.deleteMany({coordinatorId:row.userId});
+    const balance=await summary(row.userId,indianMonth(now),false);
+    if(balance.payablePaise>0){
+      // Keep only the fields needed to settle unpaid live commissions.
+      await coordinatorApplications.replaceOne({_id:row._id},{userId:row.userId,fullName:row.fullName,upiId:row.upiId,status:'settlement',revision:0});
+    }else await coordinatorApplications.deleteOne({_id:row._id});
+    await notify(row.userId,'Coordinator term ended','Your coordinator profile has expired. Your student account remains active.','/college-coordinator');
+  });
+}
 export async function attributeReferral(code:string|undefined,userId:unknown){
   if(!code)return;
-  const coordinator=await coordinatorApplications.findOne({inviteCode:code,status:'approved'}).select('userId');
+  const coordinator=await coordinatorApplications.findOneAndUpdate({inviteCode:code,...activeTerm()},{$inc:{revision:1}},{timestamps:false}).select('userId');
   ensure(coordinator&&await users.exists({_id:coordinator.userId,role:'coordinator',accountStatus:'active'}),400,'This coordinator invitation is unavailable. Open the sign-up page directly to continue without it.');
   await referrals.create({userId,coordinatorId:coordinator.userId,revision:0});
 }
@@ -37,7 +81,7 @@ export async function creditReferral(payment:Record<string,any>,product:Commissi
   if(!rule)return;
   const {commissionPaise,receivingPaise}=commissionAmounts(rule,payment.amountInPaise-(payment.refundAmount??0));
   if(commissionPaise<=0)return;
-  const coordinator=await coordinatorApplications.updateOne({userId:referral.coordinatorId,status:'approved'},{$inc:{revision:1}},{timestamps:false});
+  const coordinator=await coordinatorApplications.updateOne({userId:referral.coordinatorId,...activeTerm()},{$inc:{revision:1}},{timestamps:false});
   if(!coordinator.matchedCount)return;
   await referralRewards.create({coordinatorId:referral.coordinatorId,userId:payment.userId,paymentId:payment._id,product,
     amountPaise:commissionPaise,earnedAt:new Date(),testMode:payment.testMode??testMode(),active:true,
@@ -55,19 +99,25 @@ const application=z.object({
   policyAccepted:z.literal(true,{error:'Accept the College Coordinator Policy to submit your application'}),
 }).strict();
 export const coordinatorApply=Router();
-coordinatorApply.get('/',async(req,res)=>send(res,await coordinatorApplications.findOne({userId:req.account._id})
-  .select('college city branch year motivation status feedback reviewedAt policyAcceptedAt').lean()));
+coordinatorApply.get('/',async(req,res)=>send(res,await coordinatorApplications.findOne({userId:req.account._id,status:{$ne:'settlement'}})
+  .select('college city branch year motivation status feedback reviewedAt policyAcceptedAt termEndsAt reapplyUntil').lean()));
 coordinatorApply.post('/',async(req,res)=>{
-  ensure(req.account.role==='student',403,'A student account is required to apply');
+
   const {college,city,branch,year,motivation}=application.parse(req.body);
   const collegeKey=college.normalize('NFKC').toLowerCase().replace(/\s+/g,' ');
   const applicant=req.account;
   try{
     await transaction(async()=>{
+      const existing=await coordinatorApplications.findOne({userId:applicant._id}).select('status userId reapplyUntil').lean();
+      const now=new Date();
+      if(existing?.status==='removed'){
+        ensure(existing.reapplyUntil>now,409,'The reapply window has ended. Refresh after the expired profile is cleared.');
+        await releaseRole(existing,now);
+      }else ensure(applicant.role==='student'&&existing?.status!=='approved',403,'A student account is required to apply');
       const row=await coordinatorApplications.findOneAndUpdate({userId:applicant._id,status:{$ne:'approved'}},{$set:{
         college,city,branch,year,motivation,collegeKey,policyAcceptedAt:new Date(),
         fullName:applicant.fullName,email:applicant.email,mobileNumber:applicant.mobileNumber,status:'pending',
-      },$unset:{feedback:1,reviewedAt:1,reviewedBy:1},$setOnInsert:{revision:0}},{upsert:true,new:true});
+      },$unset:{termEndsAt:1,reapplyUntil:1,feedback:1,reviewedAt:1,reviewedBy:1},$setOnInsert:{revision:0}},{upsert:true,new:true});
       ensure(row,409,'Coordinator approval has already been granted');
     });
   }catch(error){if(duplicate(error,'userId'))ensure(false,409,'Coordinator approval has already been granted');throw error;}
@@ -75,27 +125,34 @@ coordinatorApply.post('/',async(req,res)=>{
 });
 type FinancialRow={month:string;earnedPaise:number;reversedPaise:number;paidPaise:number;payablePaise:number;qualified:number};
 async function summary(id:any,month:string,isTest:boolean):Promise<FinancialRow>{
+  return (await summaries([id],month,isTest))(id);
+}
+async function summaries(ids:any[],month:string,isTest:boolean){
   const start=new Date(Date.parse(month+'-01T00:00:00Z')-indiaOffset);
   const end=nextMonth(month);
   const rewards=await referralRewards.aggregate([
-      {$match:{coordinatorId:id,testMode:isTest,earnedAt:{$lt:end}}},
-      {$group:{_id:null,earned:{$sum:{$cond:[{$gte:['$earnedAt',start]},'$amountPaise',0]}},
+      {$match:{coordinatorId:{$in:ids},testMode:isTest,earnedAt:{$lt:end}}},
+      {$group:{_id:'$coordinatorId',earned:{$sum:{$cond:[{$gte:['$earnedAt',start]},'$amountPaise',0]}},
         reversed:{$sum:{$cond:[{$and:[{$gte:['$reversedAt',start]},{$lt:['$reversedAt',end]}]},'$amountPaise',0]}},
         net:{$sum:{$cond:[{$and:[{$ne:[{$ifNull:['$reversedAt',null]},null]},{$lt:['$reversedAt',end]}]},0,'$amountPaise']}},
         qualified:{$sum:{$cond:['$active',1,0]}}}},
   ]);
   const transfers=await coordinatorPayouts.aggregate([
-      {$match:{coordinatorId:id,testMode:isTest}},
-      {$group:{_id:null,total:{$sum:'$amountPaise'},selected:{$sum:{$cond:[{$eq:['$month',month]},'$amountPaise',0]}}}},
+      {$match:{coordinatorId:{$in:ids},testMode:isTest}},
+      {$group:{_id:'$coordinatorId',total:{$sum:'$amountPaise'},selected:{$sum:{$cond:[{$eq:['$month',month]},'$amountPaise',0]}}}},
   ]);
-  const reward=rewards[0],paid=transfers[0];
+  const credits=new Map(rewards.map(row=>[String(row._id),row]));
+  const debits=new Map(transfers.map(row=>[String(row._id),row]));
+  return (id:unknown)=>{
+  const reward=credits.get(String(id)),paid=debits.get(String(id));
   return {month,earnedPaise:reward?.earned??0,reversedPaise:reward?.reversed??0,paidPaise:paid?.selected??0,
     payablePaise:Math.max(0,(reward?.net??0)-(paid?.total??0)),qualified:reward?.qualified??0};
+  };
 }
 export const coordinatorDashboard=Router();
 coordinatorDashboard.post('/telegram-click',async(req,res)=>{
   z.object({}).strict().parse(req.body??{});
-  const result=await coordinatorApplications.updateOne({userId:req.account._id,status:'approved'},
+  const result=await coordinatorApplications.updateOne({userId:req.account._id,...activeTerm()},
     [{$set:{telegramClickedAt:{$ifNull:['$telegramClickedAt',new Date()]}}}],{timestamps:false});
   ensure(result.matchedCount,404,'Coordinator profile is unavailable');
   send(res,{recorded:true});
@@ -103,7 +160,7 @@ coordinatorDashboard.post('/telegram-click',async(req,res)=>{
 coordinatorDashboard.patch('/upi',async(req,res)=>{
   const input=z.object({upiId}).strict().parse(req.body);
   const profile=await coordinatorApplications.findOneAndUpdate({
-    userId:req.account._id,status:'approved',telegramClickedAt:{$type:'date'},
+    userId:req.account._id,...activeTerm(),telegramClickedAt:{$type:'date'},
   },{$set:input});
   ensure(profile,409,'Click Join Coordinator Telegram to unlock UPI setup');
   send(res,input);
@@ -111,8 +168,13 @@ coordinatorDashboard.patch('/upi',async(req,res)=>{
 coordinatorDashboard.get('/',async(req,res)=>{
   const month=monthSchema.parse(req.query.month??indianMonth());
   ensure(month<=indianMonth(),400,'Choose the current month or an earlier month');
-  const profile=await coordinatorApplications.findOne({userId:req.account._id,status:'approved'}).lean();
-  ensure(profile,404,'Coordinator profile is unavailable');
+  const profile=await coordinatorApplications.findOne({userId:req.account._id,...activeTerm()}).lean();
+  if(!profile){
+    const suspended=await coordinatorApplications.findOne({userId:req.account._id,status:'removed',reapplyUntil:{$gt:new Date()}}).select('reapplyUntil feedback').lean();
+    ensure(suspended,403,'Your coordinator term has ended.');
+    send(res,suspended);
+    return;
+  }
   const isTest=testMode(),coordinatorId=profile.userId;
   const [financials,signups,rewards,history,commission]=await Promise.all([
     summary(coordinatorId,month,isTest),referrals.countDocuments({coordinatorId}),
@@ -122,24 +184,31 @@ coordinatorDashboard.get('/',async(req,res)=>{
   ]);
   const currentMonth=indianMonth();
   const balance=month===currentMonth?financials.payablePaise:(await summary(coordinatorId,currentMonth,isTest)).payablePaise;
-  send(res,{college:profile.college,inviteCode:profile.inviteCode,upiId:profile.upiId,signups,rewards,financials,balancePaise:balance,history,commission,testMode:isTest,currentMonth,
+  send(res,{termEndsAt:profile.termEndsAt,college:profile.college,inviteCode:profile.inviteCode,upiId:profile.upiId,signups,rewards,financials,balancePaise:balance,history,commission,testMode:isTest,currentMonth,
     telegramUrl:coordinatorTelegramUrl,payoutUnlocked:Boolean(profile.telegramClickedAt)});
 });
 export const adminCoordinators=Router();
 adminCoordinators.get('/',async(req,res)=>{
   const input=z.object({page:z.coerce.number().int().min(1).max(10000).default(1),q:string(0,100).default(''),
-    status:z.enum(['pending','approved','rejected','removed']).optional(),month:monthSchema.default(indianMonth())}).parse(req.query);
+    status:z.enum(['pending','approved','rejected','removed','settlement']).optional(),month:monthSchema.default(indianMonth())}).parse(req.query);
   ensure(input.month<=indianMonth(),400,'Choose the current month or an earlier month');
-  const filter={...(input.status?{status:input.status}:{}),...(input.q?{$or:['fullName','college','email'].map(field=>({[field]:new RegExp(escaped(input.q),'i')}))}:{})};
+  const filter={...(input.status?{status:input.status}:{status:{$ne:'settlement'}}),...(input.q?{$or:['fullName','college','email'].map(field=>({[field]:new RegExp(escaped(input.q),'i')}))}:{})};
   const limit=15,isTest=testMode();
   const [rows,total]=await Promise.all([
     coordinatorApplications.find(filter).sort({createdAt:-1,_id:-1}).skip((input.page-1)*limit).limit(limit).lean(),
     coordinatorApplications.countDocuments(filter),
   ]);
-  const items=await Promise.all(rows.map(async row=>['approved','removed'].includes(row.status)?{
-    ...row,signups:await referrals.countDocuments({coordinatorId:row.userId}),
-    financials:await summary(row.userId,indianMonth(),isTest),
-  }:row));
+  const ids=rows.filter(row=>['approved','removed','settlement'].includes(row.status)).map(row=>row.userId);
+  const items=[...rows];
+  if(ids.length){
+    const [counts,financials]=await Promise.all([
+      referrals.aggregate([{$match:{coordinatorId:{$in:ids}}},{$group:{_id:'$coordinatorId',count:{$sum:1}}}]),
+      summaries(ids,indianMonth(),isTest),
+    ]);
+    const signups=new Map(counts.map(row=>[String(row._id),row.count]));
+    for(const row of items)if(['approved','removed','settlement'].includes(row.status))
+      Object.assign(row,{signups:signups.get(String(row.userId))??0,financials:financials(row.userId)});
+  }
   send(res,{items,total,page:input.page,limit,month:input.month,currentMonth:indianMonth(),testMode:isTest});
 });
 adminCoordinators.get('/:id/referrals',async(req,res)=>{
@@ -159,21 +228,10 @@ adminCoordinators.get('/:id/referrals',async(req,res)=>{
 adminCoordinators.post('/:id/remove',async(req,res)=>{
   const {reason}=z.object({reason:string(3,1000)}).strict().parse(req.body);
   await transaction(async()=>{
-    const row=await coordinatorApplications.findOneAndUpdate({_id:key(req),status:'approved'},
-      {$set:{status:'removed',feedback:reason,reviewedBy:req.account._id,reviewedAt:new Date()},$unset:{inviteCode:1},$inc:{revision:1}});
+    const row=await coordinatorApplications.findOneAndUpdate({_id:key(req),...activeTerm()},
+      {$set:{status:'removed',reapplyUntil:new Date(Date.now()+graceMs),feedback:reason,reviewedBy:req.account._id,reviewedAt:new Date()},$unset:{inviteCode:1,termEndsAt:1},$inc:{revision:1}});
     ensure(row,409,'This coordinator is no longer active');
-    await users.updateOne({_id:row.userId,role:'coordinator'},{$set:{role:'student'}});
-    const portfolio=await portfolios.findOne({userId:row.userId}).lean<PortfolioTerm&{content:PortfolioContent}>();
-    if(portfolio){
-      const now=new Date();
-      const {tier}=portfolioState(portfolio,now);
-      const exceedsLimits=portfolioViolations(portfolio.content,tier).length>0;
-      await portfolios.updateOne({userId:row.userId},{$inc:{revision:1},$set:{
-        ...(tier==='free'?{lastOwnerAt:now,freeDeadline:freeDeadline(now)}:{}),
-        ...(exceedsLimits?{published:false}:{}),
-      },$unset:{freeNotifiedFor:1}});
-    }
-    await notify(row.userId,'Coordinator role removed',reason,'/college-coordinator');
+    await notify(row.userId,'Coordinator access paused',reason+' Reapply within 72 hours to request a new term.','/college-coordinator');
     await audit(req.account._id,'coordinator.remove',row._id,{reason});
   });
   send(res,{removed:true});
@@ -195,6 +253,7 @@ adminCoordinators.post('/:id/review',async(req,res)=>{
       row.feedback=input.feedback;
       row.reviewedBy=req.account._id;
       row.reviewedAt=new Date();
+      if(input.decision==='approved')row.termEndsAt=termEnd(row.reviewedAt);
       await row.save();
       await notify(row.userId,'Coordinator application '+input.decision,input.feedback||'Open your coordinator dashboard to get your invitation link.',
         input.decision==='approved'?'/coordinator':'/college-coordinator');
@@ -207,9 +266,9 @@ adminCoordinators.post('/:id/review',async(req,res)=>{
   send(res,{status:input.decision});
 });
 adminCoordinators.get('/:id/payout-qr',async(req,res)=>{
-  const row=await coordinatorApplications.findOne({_id:key(req),status:{$in:['approved','removed']}}).select('userId fullName upiId status telegramClickedAt').lean();
+  const row=await coordinatorApplications.findOne({_id:key(req),status:{$in:['approved','removed','settlement']}}).select('userId fullName upiId status telegramClickedAt').lean();
   ensure(row?.upiId,409,'The approved coordinator must save a UPI ID first');
-  ensure(row.status==='removed'||row.telegramClickedAt,409,telegramRequired);
+  ensure(row.status!=='approved'||row.telegramClickedAt,409,telegramRequired);
   const isTest=testMode();
   const {payablePaise:amountPaise}=await summary(row.userId,indianMonth(),isTest);
   ensure(amountPaise>0,409,'The coordinator has no balance to pay');
@@ -221,7 +280,7 @@ adminCoordinators.get('/:id/payout-qr',async(req,res)=>{
   send(res,{qr,upiId:row.upiId,amountPaise,testMode:isTest});
 });
 adminCoordinators.get('/:id/payouts',async(req,res)=>{
-  const row=await coordinatorApplications.findOne({_id:key(req),status:{$in:['approved','removed']}}).select('userId');
+  const row=await coordinatorApplications.findOne({_id:key(req),status:{$in:['approved','removed','settlement']}}).select('userId');
   ensure(row,404,'Approved coordinator not found');
   const reports=await coordinatorPayouts.find({coordinatorId:row.userId,testMode:testMode()})
     .select('month reference amountPaise createdAt upiId recipientName college emailStatus').sort({createdAt:-1}).limit(100).lean();
@@ -233,9 +292,9 @@ adminCoordinators.post('/:id/payout',async(req,res)=>{
   const isTest=testMode();
   try{
     await transaction(async()=>{
-      const row=await coordinatorApplications.findOneAndUpdate({_id:key(req),status:{$in:['approved','removed']}},{$inc:{revision:1}},{timestamps:false});
+      const row=await coordinatorApplications.findOneAndUpdate({_id:key(req),status:{$in:['approved','removed','settlement']}},{$inc:{revision:1}},{timestamps:false});
       ensure(row,404,'Approved coordinator not found');
-      ensure(row.status==='removed'||row.telegramClickedAt,409,telegramRequired);
+      ensure(row.status!=='approved'||row.telegramClickedAt,409,telegramRequired);
       ensure(row.upiId&&row.upiId===input.upiId,409,'The coordinator must save a UPI ID. Refresh to confirm the current UPI ID.');
       const financials=await summary(row.userId,month,isTest);
       ensure(input.amountPaise<=financials.payablePaise,409,'The balance is below this transfer amount. Refresh the payout report.');
@@ -244,8 +303,10 @@ adminCoordinators.post('/:id/payout',async(req,res)=>{
         recipientName:row.fullName,college:row.college,recordedBy:req.account._id,
         ...(!isTest&&recipient?.email?{emailTo:recipient.email,emailStatus:'pending',emailNextAt:new Date(),emailAttempts:0}:{}),
       });
+      if(row.status==='settlement'&&!isTest&&input.amountPaise===financials.payablePaise)
+        await coordinatorApplications.deleteOne({_id:row._id,status:'settlement'});
       const amount=new Intl.NumberFormat('en-IN',{style:'currency',currency:'INR'}).format(input.amountPaise/100);
-      await notifications.create({userId:row.userId,popup:true,href:row.status==='removed'?'/college-coordinator':'/coordinator',
+      await notifications.create({userId:row.userId,popup:true,href:row.status!=='approved'?'/college-coordinator':'/coordinator',
         title:isTest?'Test payout recorded':'Coordinator payout received',
         body:amount+' payout recorded. Transfer reference: '+input.reference,
       });

@@ -1273,6 +1273,8 @@ test('admin direct mail looks up recipient activities, suggests editable text an
   await models.users.collection.updateOne({_id:target.row._id},{$set:{createdAt:new Date('2026-01-01T19:00:00Z')}});
 
   await target.agent.get(path+'/recipients').expect(403);
+  const all=(await admin.get(path+'/recipients').query({all:1,q:address}).expect(200)).body.data;
+  assert.deepEqual(all,[address]);
   const list=(await admin.get(path+'/recipients').query({q:address.toUpperCase(),from:'2026-01-02',to:'2026-01-02',
     domain:String(python._id),progress:'completed'}).expect(200)).body.data;
   assert.equal(list.total,1);
@@ -1468,10 +1470,40 @@ test('coordinator credits each purchase once and removal preserves accrued commi
   assert.deepEqual(Object.fromEntries(rewards.map(row=>[row.product,row.amountPaise])),{internship:1485,skill:225});
   const path='/api/admin/coordinators/'+coordinatorApplicationId;
   await write(admin.post(path+'/remove')).send({reason:'Coordinator assignment ended.'}).expect(200);
-  await coordinator.get('/api/coordinator').expect(403);
+  const paused=(await coordinator.get('/api/coordinator').expect(200)).body.data;
+  assert.ok(Date.parse(paused.reapplyUntil)>Date.now()+71*3600_000);
+  assert.equal(paused.inviteCode,undefined);
   await models.transaction(()=>creditReferral({...skill,_id:new mongoose.Types.ObjectId()},'skill'));
   assert.equal(await models.referralRewards.countDocuments({userId:person.row._id,active:true}),2);
   assert.equal((await admin.get(path+'/referrals').expect(200)).body.data.items[0].student.email,person.row.email);
+  const previous=(await coordinator.get('/api/coordinator-application')).body.data;
+  const {college,city,branch,year}=previous;
+  await write(coordinator.post('/api/coordinator-application')).send({college,city,branch,year,policyAccepted:true}).expect(201);
+  const {sweepCoordinators}=await import('../src/coordinators.js');
+  await sweepCoordinators(new Date(paused.reapplyUntil));
+  assert.equal((await coordinator.get('/api/coordinator-application')).body.data.status,'pending');
+  await write(admin.post(path+'/review')).send({decision:'approved'}).expect(200);
+  const term=(await coordinator.get('/api/coordinator')).body.data;
+  assert.ok(Date.parse(term.termEndsAt)>Date.now()+364*86400000);
+  await sweepCoordinators(new Date(term.termEndsAt));
+  assert.equal((await coordinator.get('/api/auth/me')).body.data.role,'student');
+  assert.equal(await models.coordinatorApplications.exists({_id:coordinatorApplicationId}),null);
+
+});
+
+test('expired coordinator profiles preserve unpaid live balances for settlement only',async()=>{
+  const userId=new mongoose.Types.ObjectId(),now=new Date();
+  await models.coordinatorApplications.create({userId,status:'approved',college:'Former college',collegeKey:'former',fullName:'Former',upiId:'former@bank',termEndsAt:now});
+  await models.referrals.create({userId:new mongoose.Types.ObjectId(),coordinatorId:userId});
+  await models.referralRewards.create({userId:new mongoose.Types.ObjectId(),paymentId:new mongoose.Types.ObjectId(),coordinatorId:userId,testMode:false,active:true,amountPaise:450,earnedAt:now});
+  const {sweepCoordinators}=await import('../src/coordinators.js');
+  await sweepCoordinators(now);
+  const saved=await models.coordinatorApplications.findOne({userId}).lean();
+  assert.equal(saved?.status,'settlement');
+  assert.equal(saved?.college,undefined);
+  assert.equal(await models.referrals.countDocuments({coordinatorId:userId}),0);
+  assert.equal((await admin.get('/api/admin/coordinators?q=Former').expect(200)).body.data.total,0);
+  assert.equal((await admin.get('/api/admin/coordinators?status=settlement&q=Former').expect(200)).body.data.total,1);
 });
 
 test('admins can delete a submitted internship, invalidate its certificate, and retain live receipts',async()=>{

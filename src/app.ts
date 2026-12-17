@@ -102,7 +102,7 @@ export function createApp(){
   app.use('/api/coordinator-policy',publicCommission);
   app.get('/api/settings/public',async(_req,res)=>{
     noStore(res);
-    const row=await settings.findOne({key:'main'}).lean();
+    const row=await settings.findOne({key:'main'}).select('showPortfolios reviewTime').lean();
     const portfoliosVisible=portfolioVisibility(row?.showPortfolios);
     send(res,{policyVersion,rulesVersion,fee:config.CERTIFICATE_FEE_PAISE,internshipBundleFee,examCertificateFee,paymentsConfigured,promoCodesEnabled:true,reviewTime:row?.reviewTime||'',
       portfolioEnabled:portfoliosVisible,portfolioCheckoutEnabled:portfoliosVisible&&portfolioPaidProduct.salesEnabled});

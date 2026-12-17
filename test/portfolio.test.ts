@@ -267,6 +267,12 @@ test('approved coordinators automatically use No Restriction and keep their port
   assert.equal(await m.notifications.countDocuments(notices),noticeCount);
   assert.equal((await m.portfolios.findOne({userId:otherId}).lean())?.paidUntil,undefined);
   await mutation(admin.post(review+'/remove')).send({reason:'Coordinator term completed'}).expect(200);
+  const {sweepCoordinators}=await import('../src/coordinators.js');
+  const deadline=(await another.get('/api/coordinator').expect(200)).body.data.reapplyUntil;
+  await sweepCoordinators(new Date(Date.parse(deadline)-1));
+  assert.equal((await another.get('/api/auth/me')).body.data.role,'coordinator');
+  await sweepCoordinators(new Date(deadline));
+  assert.equal((await another.get('/api/auth/me')).body.data.role,'student');
   await api.get(guest).expect(404);
   const reverted=(await another.get(path).expect(200)).body.data.profile;
   assert.equal(reverted.state.tier,'free');

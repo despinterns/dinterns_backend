@@ -1,3 +1,4 @@
+import {sweepCoordinators} from './coordinators.js';
 import mongoose from 'mongoose';
 import {finishAttempt} from './exams.js';
 import {emailOutbox,examAttempts,labDeletionJobs,notifications,supportMailMessages,transaction} from './models.js';
@@ -80,6 +81,8 @@ export function startInternshipWorker(){
   async function run(){
     if(running)return;
     running=true;
+    try{await sweepCoordinators();}
+    catch{console.error('Coordinator lifecycle sweep failed');}
     try{await runInternshipSweep(new Date(),checkoutStillAuthorized);}
     catch{console.error('DInterns internship lifecycle sweep failed');}
     finally{running=false;}
