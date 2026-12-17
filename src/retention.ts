@@ -1,7 +1,7 @@
 import {sweepCoordinators} from './coordinators.js';
 import mongoose from 'mongoose';
 import {finishAttempt} from './exams.js';
-import {emailOutbox,examAttempts,labDeletionJobs,notifications,supportMailMessages,transaction} from './models.js';
+import {audits,conversations,emailOutbox,examAttempts,labDeletionJobs,messages,notifications,supportMailMessages,supportScreenshots,tickets,transaction} from './models.js';
 import {config} from './config.js';
 import {labStorage} from './lab-storage.js';
 import {runInternshipSweep} from './internship-lifecycle.js';
@@ -50,13 +50,42 @@ async function cleanDeletedLabAccounts(){
   await students.deleteMany({_id:{$in:ids}});
   await labDeletionJobs.deleteMany({_id:{$in:ids}});
 }
+export async function cleanClosedTickets(now:Date){
+  const cutoff=before(now,60);
+  // Existing tickets don't have closedAt. Their last update is a conservative fallback.
+  const due={status:'Closed',$or:[{closedAt:{$lte:cutoff}},{closedAt:null,updatedAt:{$lte:cutoff}}]};
+  const batch=await tickets.find(due).select('_id').sort({closedAt:1,updatedAt:1}).limit(batchSize).lean();
+  if(!batch.length)return;
+  await transaction(async()=>{
+    const filter={...due,_id:{$in:batch.map(row=>row._id)}};
+    const rows=await tickets.find(filter).select('ticketId').lean();
+    if(!rows.length)return;
+    const ids=rows.map(row=>row._id);
+    const linked={ticketId:{$in:ids}};
+    const chats=await conversations.distinct('_id',linked);
+    const hrefs=ids.map(id=>'/student/support?record='+id);
+    await tickets.deleteMany(filter);
+    await messages.deleteMany({conversationId:{$in:chats}});
+    await conversations.deleteMany(linked);
+    await notifications.deleteMany({href:{$in:hrefs}});
+    await emailOutbox.deleteMany({category:{$in:['support','contact']},
+      subject:{$in:rows.map(row=>'Reply to DInterns ticket '+row.ticketId)}});
+    await audits.deleteMany({targetId:{$in:[...ids,...chats].map(String)}});
+    // Keep the deletion job until Cloudinary confirms removal, including on retries.
+    await supportScreenshots.updateMany(linked,{$set:{deleteAfter:now,deleting:true}});
+  });
+}
+async function cleanSupport(now:Date){
+  try{await cleanClosedTickets(now);}
+  finally{await cleanSupportScreenshots(now);}
+}
 export async function runRetentionSweep(now=new Date()){
   const results=await Promise.allSettled([
     cleanEmailBatch(before(now,30)),cleanExamBatch(before(now,90)),cleanObsoleteRecoveryCodes(before(now,30)),
     // Apply the shorter read retention alongside the existing MongoDB TTL index.
     notifications.deleteMany({readAt:{$lte:before(now,15)}}),
     notifications.deleteMany({readAt:null,createdAt:{$lte:before(now,30)}}),
-    cleanDeletedLabAccounts(),cleanSupportScreenshots(now),
+    cleanDeletedLabAccounts(),cleanSupport(now),
   ]);
   const errors=results.flatMap(result=>result.status==='rejected'?[result.reason]:[]);
   if(errors.length)throw new AggregateError(errors,'Data retention sweep failed');

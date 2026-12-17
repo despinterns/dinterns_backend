@@ -151,12 +151,17 @@ adminCommunication.post('/support/tickets/:id/reply',async(req,res)=>send(res,aw
 adminCommunication.patch('/support/tickets/:id/status',async(req,res)=>{
   const input=z.object({status:z.enum(ticketStatuses),priority:z.enum(['Low','Normal','High','Urgent'])}).strict().parse(req.body);
   await transaction(async()=>{
-    const row=await tickets.findByIdAndUpdate(key(req),{$set:input});
+    const row=await tickets.findById(key(req));
     ensure(row,404,'Ticket not found');
-    const terminal=(status:string)=>status==='Closed'||status==='Resolved';
-    if(terminal(row.status)!==terminal(input.status)){
-      await supportScreenshots.updateMany({ticketId:row._id,deleting:{$ne:true}},terminal(input.status)
-        ?{$set:{deleteAfter:screenshotExpiry(new Date())}}
+    const now=new Date();
+    const closedAt=input.status==='Closed'
+      ?(row.status==='Closed'?row.closedAt??row.updatedAt??now:now):undefined;
+    await tickets.updateOne({_id:row._id},closedAt
+      ?{$set:{...input,closedAt}}:{$set:input,$unset:{closedAt:1}});
+    if(row.status!==input.status){
+      // Closed attachments are queued atomically when the ticket is purged.
+      await supportScreenshots.updateMany({ticketId:row._id,deleting:{$ne:true}},input.status==='Resolved'
+        ?{$set:{deleteAfter:screenshotExpiry(now)}}
         :{$unset:{deleteAfter:1}});
     }
     if(row.userId)await notify(row.userId,'Support ticket updated',input.status,'/student/support?record='+row._id);

@@ -175,8 +175,9 @@ export const siteReviews=collection('site_reviews',{
 siteReviews.schema.index({consent:1,moderation:1,createdAt:-1});
 export const tickets = collection('support_tickets',{
   ticketId:{type:String,unique:true},userId:{type:Id,index:true},studentName:String,email:String,phone:String,enrollmentId:Id,studentInternshipId:String,
-  category:String,subject:String,description:String,status:{type:String,index:true},priority:String,
+  category:String,subject:String,description:String,status:{type:String,index:true},priority:String,closedAt:Date,
 });
+tickets.schema.index({status:1,closedAt:1,updatedAt:1});
 export const supportScreenshots=collection('support_screenshots',{
   ticketId:Id,format:String,deleteAfter:Date,deleteLease:Date,deleting:Boolean,
 });
@@ -199,7 +200,7 @@ export const audits = collection('audit_logs',{actorId:Id,action:String,targetId
 audits.schema.index({action:1,targetId:1,createdAt:1});
 export const adminSectionReads=collection('admin_section_reads',{adminId:Id,section:String,seenThrough:Date});
 adminSectionReads.schema.index({adminId:1,section:1},{unique:true});
-export const settings = collection('platform_settings',{key:{type:String,unique:true},signatory:String,reviewTime:String,referralRewardPaise:Number,showPublicReviews:Boolean,showPortfolios:Boolean,
+export const settings = collection('platform_settings',{key:{type:String,unique:true},signatory:String,siteVersion:String,reviewTime:String,referralRewardPaise:Number,showPublicReviews:Boolean,showPortfolios:Boolean,
   showProgramReviews:Boolean,showReviewCount:Boolean,virtualLabsMaintenance:Boolean,coordinatorCommission:Mixed,adminActivitySince:Date});
 export const coordinatorApplications=collection('coordinator_applications',{
   userId:{type:Id,unique:true},fullName:String,email:String,mobileNumber:String,college:String,collegeKey:String,city:String,

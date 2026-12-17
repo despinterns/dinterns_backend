@@ -209,6 +209,13 @@ test('verified signup, automatic login, policy acceptance, role checks and email
   await signup(2,201,invited.inviteCode);
   const joined=(await coordinator.get('/api/coordinator').expect(200)).body.data;
   assert.equal(joined.signups,1);
+  assert.ok(Date.parse(joined.termStartsAt)<Date.parse(joined.termEndsAt));
+  const mine=(await coordinator.get('/api/coordinator/referrals').expect(200).expect('Cache-Control',/no-store/)).body.data;
+  assert.equal(mine.total,1);
+  assert.deepEqual(mine.items[0].internships,[]);
+  assert.equal(mine.items[0].student.email,account(2).email);
+  assert.deepEqual(Object.keys(mine.items[0].student).sort(),['email','fullName']);
+  await coordinator.get('/api/coordinator/referrals?coordinatorId=other').expect(400);
   const attributed=(await admin.get('/api/admin/coordinators/'+coordinatorApplicationId+'/referrals').expect(200)).body.data;
   assert.equal(attributed.total,1);
   assert.equal(attributed.items[0].student.email,account(2).email);
@@ -216,6 +223,7 @@ test('verified signup, automatic login, policy acceptance, role checks and email
   await write(student.post('/api/auth/login')).send(authInput(2)).expect(200);
   await write(other.post('/api/auth/login')).send(authInput(3)).expect(200);
   await student.get('/api/admin/users').expect(403);
+  await student.get('/api/coordinator/referrals').expect(403);
   await write(admin.post('/api/admin/domains')).attach('tasks',Buffer.from('A text file'),'tasks.txt').expect(415);
   await write(admin.post('/api/admin/domains'))
     .field('domainName','Test Domain').field('domainCode','TD').field('category','Testing').field('description','A valid domain description')
@@ -375,6 +383,8 @@ test('student and admin lifecycle, protected documents, verified payments and ce
     assert.equal((await student.get('/api/student/dashboard').expect(200)).body.data.stats.completed,0);
     const rewardBefore=(await coordinator.get('/api/coordinator').expect(200)).body.data;
     assert.equal(rewardBefore.rewards,1);
+    const stages=(await coordinator.get('/api/coordinator/referrals').expect(200)).body.data.items[0].internships;
+    assert.ok(stages.some((row:{domainName:string;stage:string})=>row.domainName&&row.stage));
     assert.equal(rewardBefore.financials.earnedPaise,990);
     assert.equal(await models.referralRewards.countDocuments(),1);
     const payoutPath='/api/admin/coordinators/'+coordinatorApplicationId+'/payout';
@@ -521,7 +531,13 @@ test('student and admin lifecycle, protected documents, verified payments and ce
     await api.get('/api/reviews/public').expect(200).expect(({body})=>assert.equal(body.data.total,1));
     const reviewVisibility={signatory:'DInterns Coordinator',showPublicReviews:false};
     await write(student.patch('/api/admin/settings')).send(reviewVisibility).expect(403);
+    await write(admin.patch('/api/admin/settings')).send({...reviewVisibility,siteVersion:'<script>'}).expect(400);
+    await write(admin.patch('/api/admin/settings')).send({...reviewVisibility,siteVersion:'v1.2.3'}).expect(200);
     await write(admin.patch('/api/admin/settings')).send(reviewVisibility).expect(200);
+    assert.equal((await api.get('/api/settings/public').expect(200)).body.data.siteVersion,'1.2.3');
+    assert.equal((await admin.get('/api/admin/settings').expect(200)).body.data.siteVersion,'1.2.3');
+    await write(admin.patch('/api/admin/settings')).send({...reviewVisibility,siteVersion:''}).expect(200);
+    assert.equal((await api.get('/api/settings/public').expect(200)).body.data.siteVersion,'');
     await api.get('/api/reviews/public').expect(200,{data:{visible:false,items:[],average:0,total:0,page:1,limit:9}});
     await api.get('/api/reviews/public?kind=program').expect(200).expect(({body})=>assert.equal(body.data.total,1));
     await write(admin.patch('/api/admin/settings')).send({...reviewVisibility,showPublicReviews:true,showProgramReviews:false}).expect(200);
@@ -724,7 +740,7 @@ test('public contact requests reach the support inbox and accept staff email rep
   assert.ok(reply?.text.includes(data.ticketId));
 });
 
-test('support screenshots stay private and are deleted manually or two months after closure',async t=>{
+test('closed tickets and related data expire after 60 days with retryable screenshot removal',async t=>{
   const {cleanSupportScreenshots,screenshotExpiry}=await import('../src/support-screenshots.js');
   const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/ZesAAAAASUVORK5CYII=','base64');
   const assets=new Set<string>();
@@ -783,17 +799,41 @@ test('support screenshots stay private and are deleted manually or two months af
     assert.equal(assets.size,1);
 
     const status=(value:string)=>write(admin.patch(path+'/status')).send({status:value,priority:'Normal'}).expect(200);
+    const {cleanClosedTickets}=await import('../src/retention.js');
+    const lifetime=60*86400000;
+    await write(admin.post(path+'/reply')).send({content:'Please check your settings.'}).expect(201);
     await status('Closed');
+    const initial=(await models.tickets.findById(ticket._id).orFail()).closedAt;
     await status('Open');
+    await cleanClosedTickets(new Date(initial.getTime()+lifetime));
+    assert.equal((await models.tickets.findById(ticket._id).orFail()).closedAt,undefined);
     assert.equal((await models.supportScreenshots.findById(second))?.deleteAfter,undefined);
     await status('Closed');
-    const expiry=(await models.supportScreenshots.findById(second).orFail()).deleteAfter as Date;
-    await cleanSupportScreenshots(new Date(expiry.getTime()-1));
+    const closedAt=(await models.tickets.findById(ticket._id).orFail()).closedAt;
+    assert.ok(closedAt>initial);
+    await status('Closed');
+    const expiry=new Date(closedAt.getTime()+lifetime);
+    const href='/student/support?record='+ticket._id;
+    const notice=await models.notifications.create({href,title:'Support ticket updated'});
+    const subject='Reply to DInterns ticket '+ticket.ticketId;
+    assert.ok(await models.emailOutbox.exists({subject}));
+    await cleanClosedTickets(new Date(expiry.getTime()-1));
+    assert.ok(await models.tickets.exists({_id:ticket._id}));
     assert.ok(await models.supportScreenshots.exists({_id:second}));
+    await cleanClosedTickets(expiry);
+    await admin.get(path).expect(404);
+    assert.equal(await models.conversations.exists({ticketId:ticket._id}),null);
+    assert.equal(await models.messages.exists({conversationId:detail.conversationId}),null);
+    assert.equal(await models.notifications.exists({_id:notice._id}),null);
+    assert.equal(await models.emailOutbox.exists({subject}),null);
+    assert.equal(await models.audits.exists({targetId:String(ticket._id)}),null);
+    failDeletion=true;
+    await assert.rejects(cleanSupportScreenshots(expiry));
+    assert.ok(await models.supportScreenshots.exists({_id:second}));
+    failDeletion=false;
     await cleanSupportScreenshots(expiry);
     assert.equal(await models.supportScreenshots.exists({_id:second}),null);
     assert.equal(assets.size,0);
-    assert.equal((await admin.get(path).expect(200)).body.data.screenshots.length,0);
     assert.equal(screenshotExpiry(new Date('2026-12-31T13:00:00Z')).toISOString(),'2027-02-28T13:00:00.000Z');
 
     await write(student.post('/api/support/tickets')).field('category','Other').field('subject','Student screenshot')
@@ -1473,6 +1513,7 @@ test('coordinator credits each purchase once and removal preserves accrued commi
   const paused=(await coordinator.get('/api/coordinator').expect(200)).body.data;
   assert.ok(Date.parse(paused.reapplyUntil)>Date.now()+71*3600_000);
   assert.equal(paused.inviteCode,undefined);
+  await coordinator.get('/api/coordinator/referrals').expect(403);
   await models.transaction(()=>creditReferral({...skill,_id:new mongoose.Types.ObjectId()},'skill'));
   assert.equal(await models.referralRewards.countDocuments({userId:person.row._id,active:true}),2);
   assert.equal((await admin.get(path+'/referrals').expect(200)).body.data.items[0].student.email,person.row.email);

@@ -3,9 +3,10 @@ import QRCode from 'qrcode';
 import {Router} from 'express';
 import {z} from 'zod';
 import {config,payuConfigured} from './config.js';
-import {coordinatorApplications,coordinatorPayouts,portfolios,referralRewards,referrals,transaction,users,notifications} from './models.js';
+import {coordinatorApplications,coordinatorPayouts,portfolios,referralRewards,referrals,transaction,users,notifications,enrollments,examAttempts,labCertificates} from './models.js';
+import {internshipProgress,progressStages,type ProgressStage} from './admin-internship-progress.js';
 import {yearsAfter,freeDeadline,portfolioState,portfolioViolations,type PortfolioContent,type PortfolioTerm} from './portfolio-policy.js';
-import {audit,duplicate,ensure,escaped,key,notify,send,string} from './http.js';
+import {audit,duplicate,ensure,escaped,key,noStore,notify,send,string} from './http.js';
 import {commissionAmounts,readCommissionSettings,type CommissionProduct} from './coordinator-commission.js';
 
 export const inviteCode=z.string().regex(/^[a-f\d]{32}$/,'This coordinator invitation link is invalid');
@@ -165,7 +166,32 @@ coordinatorDashboard.patch('/upi',async(req,res)=>{
   ensure(profile,409,'Click Join Coordinator Telegram to unlock UPI setup');
   send(res,input);
 });
+coordinatorDashboard.get('/referrals',async(req,res)=>{
+  noStore(res);
+  const {page}=z.object({page:z.coerce.number().int().positive().max(10000).default(1)}).strict().parse(req.query);
+  const coordinatorId=req.account._id;
+  ensure(await coordinatorApplications.exists({userId:coordinatorId,...activeTerm()}),403,'Your coordinator term is not active.');
+  const limit=10;
+  const [items,total]=await Promise.all([
+    referrals.aggregate([
+      {$match:{coordinatorId}},{$sort:{createdAt:-1,_id:-1}},{$skip:(page-1)*limit},{$limit:limit},
+      {$lookup:{from:users.collection.name,localField:'userId',foreignField:'_id',as:'student',
+        pipeline:[{$project:{_id:0,fullName:1,email:1}}]}},
+      {$lookup:{from:enrollments.collection.name,localField:'userId',foreignField:'userId',as:'internships',
+        pipeline:[{$sort:{createdAt:-1}},{$project:{_id:0,domainName:1,stage:internshipProgress()}}]}},
+      {$lookup:{from:examAttempts.collection.name,localField:'userId',foreignField:'userId',as:'exams',
+        pipeline:[{$sort:{createdAt:-1}},{$limit:1},{$project:{_id:0,examName:1,submitted:{$ne:[{$ifNull:['$submittedAt',null]},null]}}}]}},
+      {$lookup:{from:labCertificates.collection.name,localField:'userId',foreignField:'userId',as:'labs',
+        pipeline:[{$match:{status:'issued',testMode:testMode()}},{$project:{_id:0,domainName:1}}]}},
+      {$project:{_id:0,createdAt:1,student:{$first:'$student'},internships:1,exam:{$first:'$exams'},labs:1}},
+    ]),
+    referrals.countDocuments({coordinatorId}),
+  ]);
+  for(const item of items)for(const entry of item.internships)entry.stage=progressStages[entry.stage as ProgressStage];
+  send(res,{items,total,page,limit});
+});
 coordinatorDashboard.get('/',async(req,res)=>{
+  noStore(res);
   const month=monthSchema.parse(req.query.month??indianMonth());
   ensure(month<=indianMonth(),400,'Choose the current month or an earlier month');
   const profile=await coordinatorApplications.findOne({userId:req.account._id,...activeTerm()}).lean();
@@ -184,7 +210,8 @@ coordinatorDashboard.get('/',async(req,res)=>{
   ]);
   const currentMonth=indianMonth();
   const balance=month===currentMonth?financials.payablePaise:(await summary(coordinatorId,currentMonth,isTest)).payablePaise;
-  send(res,{termEndsAt:profile.termEndsAt,college:profile.college,inviteCode:profile.inviteCode,upiId:profile.upiId,signups,rewards,financials,balancePaise:balance,history,commission,testMode:isTest,currentMonth,
+  const termStartsAt=profile.reviewedAt??profile.createdAt;
+  send(res,{termStartsAt,termEndsAt:profile.termEndsAt??termEnd(termStartsAt),college:profile.college,inviteCode:profile.inviteCode,upiId:profile.upiId,signups,rewards,financials,balancePaise:balance,history,commission,testMode:isTest,currentMonth,
     telegramUrl:coordinatorTelegramUrl,payoutUnlocked:Boolean(profile.telegramClickedAt)});
 });
 export const adminCoordinators=Router();
