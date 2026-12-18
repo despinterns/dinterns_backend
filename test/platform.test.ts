@@ -191,13 +191,24 @@ test('verified signup, automatic login, policy acceptance, role checks and email
   await admin.get('/api/admin/dashboard').expect(200);
   await write(coordinator.post('/api/auth/login')).send(authInput(4)).expect(200);
   await coordinator.get('/api/coordinator').expect(403);
-  const college={college:'Example Institute',city:'Delhi',branch:'Computer Science',year:'Third year',motivation:'Help students find projects'};
+  const assessment={linkedinProfile:'https://www.linkedin.com/in/test-student/',monthlySignups:35,weeklyHours:5,
+    promotionPlan:'Run a demo with our coding club and ask for feedback.',
+    outreachSample:'Join our campus workshop to learn about internships.'};
+  const college={...assessment,college:'Example Institute',city:'Delhi',branch:'Computer Science',year:'Third year',motivation:'Help students find projects'};
+  for(const invalid of [{linkedinProfile:'https://linkedin.com.example.org/in/test'},{monthlySignups:-1},{monthlySignups:1.5},
+    {weeklyHours:169},{promotionPlan:' '},{outreachSample:undefined},{motivation:''}]){
+    await write(coordinator.post('/api/coordinator-application')).send({...college,policyAccepted:true,...invalid}).expect(400);
+  }
   await write(coordinator.post('/api/coordinator-application')).send(college).expect(400);
   await write(coordinator.post('/api/coordinator-application')).send({...college,policyAccepted:false}).expect(400);
   await write(coordinator.post('/api/coordinator-application')).send({...college,policyAccepted:true}).expect(201);
   const application=(await coordinator.get('/api/coordinator-application').expect(200)).body.data;
   assert.ok(Number.isFinite(Date.parse(application.policyAcceptedAt)));
   const pending=(await admin.get('/api/admin/coordinators?status=pending').expect(200)).body.data;
+  for(const [key,answer] of Object.entries(assessment)){
+    assert.equal(application[key],answer);
+    assert.equal(pending.items[0][key],answer);
+  }
   coordinatorApplicationId=pending.items[0]._id;
   await write(coordinator.post('/api/admin/coordinators/'+coordinatorApplicationId+'/review')).send({decision:'approved'}).expect(403);
   await write(admin.post('/api/admin/coordinators/'+coordinatorApplicationId+'/review')).send({decision:'approved'}).expect(200);
@@ -1524,8 +1535,9 @@ test('coordinator credits each purchase once and removal preserves accrued commi
   assert.equal(await models.referralRewards.countDocuments({userId:person.row._id,active:true}),2);
   assert.equal((await admin.get(path+'/referrals').expect(200)).body.data.items[0].student.email,person.row.email);
   const previous=(await coordinator.get('/api/coordinator-application')).body.data;
-  const {college,city,branch,year}=previous;
-  await write(coordinator.post('/api/coordinator-application')).send({college,city,branch,year,policyAccepted:true}).expect(201);
+  const {college,city,branch,year,motivation,linkedinProfile,promotionPlan,monthlySignups,weeklyHours,outreachSample}=previous;
+  await write(coordinator.post('/api/coordinator-application')).send({college,city,branch,year,policyAccepted:true}).expect(400);
+  await write(coordinator.post('/api/coordinator-application')).send({college,city,branch,year,motivation,linkedinProfile,promotionPlan,monthlySignups,weeklyHours,outreachSample,policyAccepted:true}).expect(201);
   const {sweepCoordinators}=await import('../src/coordinators.js');
   await sweepCoordinators(new Date(paused.reapplyUntil));
   assert.equal((await coordinator.get('/api/coordinator-application')).body.data.status,'pending');

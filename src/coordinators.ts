@@ -99,24 +99,42 @@ const application=z.object({
   college:string(3,150),city:string(2,100),branch:string(2,100),year:string(1,40),motivation:string(0,1000).default(''),
   policyAccepted:z.literal(true,{error:'Accept the College Coordinator Policy to submit your application'}),
 }).strict();
+const coordinatorAssessment=application.extend({
+  motivation:string(20,1000),
+  linkedinProfile:string(1,300).refine(value=>{
+    try{
+      const url=new URL(value);
+      return url.protocol==='https:'&&!url.username&&!url.password&&!url.port&&
+        /^(?:www\.|[a-z]{2}\.)?linkedin\.com$/.test(url.hostname)&&/^\/in\/[a-z0-9_%-]+\/?$/i.test(url.pathname);
+    }catch{return false;}
+  },'Enter an HTTPS LinkedIn profile URL such as https://www.linkedin.com/in/your-name'),
+  promotionPlan:string(30,1200),
+  monthlySignups:z.number().int().nonnegative().safe(),
+  weeklyHours:z.number().int().min(1).max(168),
+  outreachSample:string(20,600),
+  leadershipExperience:string(0,800).default(''),
+});
 export const coordinatorApply=Router();
 coordinatorApply.get('/',async(req,res)=>send(res,await coordinatorApplications.findOne({userId:req.account._id,status:{$ne:'settlement'}})
-  .select('college city branch year motivation status feedback reviewedAt policyAcceptedAt termEndsAt reapplyUntil').lean()));
+  .select('college city branch year motivation linkedinProfile promotionPlan monthlySignups weeklyHours outreachSample leadershipExperience status feedback reviewedAt policyAcceptedAt termEndsAt reapplyUntil').lean()));
 coordinatorApply.post('/',async(req,res)=>{
 
-  const {college,city,branch,year,motivation}=application.parse(req.body);
-  const collegeKey=college.normalize('NFKC').toLowerCase().replace(/\s+/g,' ');
+
   const applicant=req.account;
   try{
     await transaction(async()=>{
-      const existing=await coordinatorApplications.findOne({userId:applicant._id}).select('status userId reapplyUntil').lean();
+      const existing=await coordinatorApplications.findOne({userId:applicant._id}).select('status userId reapplyUntil monthlySignups').lean();
+      // An existing pending application may still use the previous form.
+      const legacy=existing?.status==='pending'&&existing.monthlySignups==null&&req.body?.monthlySignups===undefined;
+      const {policyAccepted,...answers}=(legacy?application:coordinatorAssessment).parse(req.body);
+      const collegeKey=answers.college.normalize('NFKC').toLowerCase().replace(/\s+/g,' ');
       const now=new Date();
       if(existing?.status==='removed'){
         ensure(existing.reapplyUntil>now,409,'The reapply window has ended. Refresh after the expired profile is cleared.');
         await releaseRole(existing,now);
       }else ensure(applicant.role==='student'&&existing?.status!=='approved',403,'A student account is required to apply');
       const row=await coordinatorApplications.findOneAndUpdate({userId:applicant._id,status:{$ne:'approved'}},{$set:{
-        college,city,branch,year,motivation,collegeKey,policyAcceptedAt:new Date(),
+        ...answers,collegeKey,policyAcceptedAt:now,
         fullName:applicant.fullName,email:applicant.email,mobileNumber:applicant.mobileNumber,status:'pending',
       },$unset:{termEndsAt:1,reapplyUntil:1,feedback:1,reviewedAt:1,reviewedBy:1},$setOnInsert:{revision:0}},{upsert:true,new:true});
       ensure(row,409,'Coordinator approval has already been granted');

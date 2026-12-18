@@ -204,7 +204,8 @@ export const settings = collection('platform_settings',{key:{type:String,unique:
   showProgramReviews:Boolean,showReviewCount:Boolean,virtualLabsMaintenance:Boolean,coordinatorCommission:Mixed,adminActivitySince:Date});
 export const coordinatorApplications=collection('coordinator_applications',{
   userId:{type:Id,unique:true},fullName:String,email:String,mobileNumber:String,college:String,collegeKey:String,city:String,
-  branch:String,year:String,motivation:String,status:{type:String,index:true},feedback:String,reviewedBy:Id,reviewedAt:Date,
+  branch:String,year:String,motivation:String,linkedinProfile:String,promotionPlan:String,monthlySignups:Number,
+  weeklyHours:Number,outreachSample:String,leadershipExperience:String,status:{type:String,index:true},feedback:String,reviewedBy:Id,reviewedAt:Date,
   termEndsAt:Date,reapplyUntil:Date,inviteCode:{type:String,unique:true,sparse:true},revision:Number,upiId:String,policyAcceptedAt:Date,telegramClickedAt:Date,
 });
 coordinatorApplications.schema.index({status:1,termEndsAt:1});
