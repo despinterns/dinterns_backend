@@ -1,6 +1,26 @@
-import {brevoCompatible,emailRetryWindow,paymentAmount,sendMail} from './email.js';
+import {brevoCompatible,emailRetryWindow,paymentAmount,sendMail,type MailContent} from './email.js';
 import {enabledMailProviders,resolveMailRoute} from './mail-routing.js';
 import {coordinatorPayouts} from './models.js';
+
+type ReceiptInput={
+  name:string;role:'Employee'|'Co-founder'|'College Coordinator';amount:number;reference:string;
+  month:string;recordedAt:Date|string;label?:string;
+};
+export function payoutReceipt(input:ReceiptInput){
+  const month=new Date(input.month+'-01').toLocaleDateString('en-IN',{month:'long',year:'numeric',timeZone:'Asia/Kolkata'});
+  const date=new Date(input.recordedAt).toLocaleString('en-IN',{dateStyle:'medium',timeStyle:'short',timeZone:'Asia/Kolkata'});
+  const amount=paymentAmount(input.amount);
+  const href=input.role==='Employee'?'/employee/overview':input.role==='College Coordinator'?'/coordinator':undefined;
+  const details:[string,string][]=[['Amount paid',amount],['Role',input.role]];
+  if(input.label&&input.label!==input.role)details.push(['Allocation',input.label]);
+  details.push(['Payout month',month],['Recorded on',date+' IST'],['Payment method','UPI'],['Transaction ID',input.reference]);
+  const mail:MailContent={
+    name:input.name,lines:['DInterns has recorded a UPI payment of '+amount+' to you. Please keep this receipt for your records.'],
+    details,note:'If the credit is missing or any detail looks incorrect, contact support@dinterns.online with the transaction ID above.',
+    ...(href?{href,action:'View payout history'}:{}),
+  };
+  return {subject:'DInterns payout receipt for '+month,mail};
+}
 
 export async function deliverNextPayoutEmail(){
   if(!enabledMailProviders.length)return;
@@ -20,10 +40,9 @@ export async function deliverNextPayoutEmail(){
     await coordinatorPayouts.updateOne(lease,{$set:{emailStatus:'failed'}});
     return;
   }
-  const result=await sendMail({sender:'payments',to:payout.emailTo,subject:'Your DInterns coordinator payout',mail:{
-    name:payout.recipientName,lines:['Your coordinator payout of '+paymentAmount(payout.amountPaise)+' has been recorded.',
-      'Transfer reference: '+payout.reference],href:'/coordinator',action:'View Payout',
-  }},'coordinator-payout/'+payout._id,provider);
+  const receipt=payoutReceipt({name:payout.recipientName,role:'College Coordinator',amount:payout.amountPaise,
+    month:payout.month,reference:payout.reference,recordedAt:payout.createdAt});
+  const result=await sendMail({sender:'payments',to:payout.emailTo,...receipt},'coordinator-payout/'+payout._id,provider);
   if(result?.ok){
     await coordinatorPayouts.updateOne(lease,{$set:{emailStatus:'sent'}});
     return;

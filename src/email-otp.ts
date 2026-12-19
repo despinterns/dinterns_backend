@@ -5,7 +5,7 @@ import {duplicate,ensure,equal,hmac} from './http.js';
 import {sendMail} from './email.js';
 import {getMailProvider,resolveMailRoute} from './mail-routing.js';
 
-type Purpose='signup'|'reset';
+type Purpose='signup'|'reset'|'profile-reset';
 const otpDigest=(purpose:Purpose,email:string,code:string)=>hmac(config.JWT_REFRESH_SECRET,'email-otp:'+purpose+':'+email+':'+code);
 const invalid='Invalid or expired email code. Request a new code and try again.';
 
@@ -19,7 +19,9 @@ export async function issueEmailOtp(purpose:Purpose,email:string,binding?:string
     row=await emailOtps.findOneAndUpdate({email,purpose,sentAt:{$lte:new Date(now.getTime()-60_000)}},{$set:{
       email,purpose,digest,attempts:0,sentAt:now,expiresAt:new Date(now.getTime()+600_000),binding:binding??'',
     },$unset:{usedAt:1}},{upsert:true,new:true});
-  }catch(error){if(!duplicate(error,'email'))throw error;return;}
+  }catch(error){if(!duplicate(error,'email'))throw error;
+    ensure(purpose!=='profile-reset',429,'Please wait a minute before requesting another code.');
+    return;}
   const signup=purpose==='signup';
   const response=await sendMail({sender:'verify',to:email,subject:signup?'Verify your DInterns email':'Reset your DInterns password',
     mail:{code,lines:[signup?'Enter this code on the DInterns registration page to create your account.':'Enter this code on the DInterns password reset page.',
@@ -27,7 +29,7 @@ export async function issueEmailOtp(purpose:Purpose,email:string,binding?:string
   if(!response.ok){
     await emailOtps.deleteOne({_id:row._id,digest});
     console.warn('Email provider declined OTP delivery',response.status??'unavailable');
-    if(signup)ensure(false,503,'The email code could not be sent. Please try again.');
+    if(signup||purpose==='profile-reset')ensure(false,503,'The email code could not be sent. Please try again.');
   }
 }
 export async function checkEmailOtp(purpose:Purpose,email:string,code:string,binding=''){

@@ -20,7 +20,7 @@ const stores={
 };
 
 type CredentialStage=PipelineStage.Match|PipelineStage.Lookup|PipelineStage.Project;
-function source(kind:Kind,userId:mongoose.Types.ObjectId,selection?:PortfolioContent['credentials']):CredentialStage[]{
+function source(kind:Kind,userId:mongoose.Types.ObjectId,selection?:PortfolioContent['credentials'],ownerView=false):CredentialStage[]{
   const {payment,title}=stores[kind];
   const mode=paymentTestMode(),modeFilter=mode?{testMode:true}:{testMode:{$in:[false,null]}};
   const scopes:CredentialStage[]=[
@@ -37,7 +37,20 @@ function source(kind:Kind,userId:mongoose.Types.ObjectId,selection?:PortfolioCon
     {$lookup:{from:reviews.collection.name,localField:'userId',foreignField:'userId',pipeline:[{$match:legacySiteReview},{$limit:1},{$project:{_id:1}}],as:'legacyReviews'}},
     {$match:{$or:[{requiresSiteReview:{$ne:true}},{'reviews.0':{$exists:true}},{'legacyReviews.0':{$exists:true}}]}},
   );
-  return [...scopes,{$project:{_id:0,id:'$certificateId',name:'$'+title,type:{$literal:kind},issueDate:1}}];
+  const ref={internship:'$enrollmentId',lab:'$attemptId',exam:'$examId'}[kind];
+  return [...scopes,{$project:{_id:0,id:'$certificateId',name:'$'+title,type:{$literal:kind},issueDate:1,...(ownerView?{ref}:{})}}];
+}
+
+// Owner-only download references must never be projected into public portfolios.
+export async function dashboardCredentials(owner:unknown){
+  const userId=new mongoose.Types.ObjectId(String(owner));
+  const pipeline=(kind:Kind)=>source(kind,userId,undefined,true);
+  return certificates.aggregate<Credential&{ref:mongoose.Types.ObjectId}>([
+    ...pipeline('internship'),
+    {$unionWith:{coll:examCertificates.collection.name,pipeline:pipeline('exam')}},
+    {$unionWith:{coll:labCertificates.collection.name,pipeline:pipeline('lab')}},
+    {$sort:{issueDate:-1,id:1}},
+  ]);
 }
 
 function credentialListing(owner:unknown,type?:Kind,selection?:PortfolioContent['credentials']){

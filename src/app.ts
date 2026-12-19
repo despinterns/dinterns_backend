@@ -1,3 +1,6 @@
+import {factorRoutes} from './admin-factor.js';
+import {operations,maintenanceGate} from './operations.js';
+import {linkedin,linkedinEnabled} from './linkedin.js';
 import express from 'express';
 import cookieParser from 'cookie-parser';
 import cors from 'cors';
@@ -19,7 +22,7 @@ import {publicCommission} from './coordinator-commission.js';
 import {enrollmentCode,HttpError,noStore,send} from './http.js';
 import {adminExams,examCatalogue,examCertificateFee,studentExams} from './exams.js';
 import {adminSupportMails,resendWebhook} from './support-mails.js';
-import {adminPageAccess,manageEmployees} from './employees.js';
+import {adminPageAccess,manageEmployees,myTasks} from './employees.js';
 import {companyPayouts,employeePayout,payoutAccess} from './company-payouts.js';
 import {adminBroadcasts,emailPreferences} from './broadcasts.js';
 import {adminLabs,labCatalogue,labPreview,labTools,studentLabs} from './labs.js';
@@ -62,6 +65,8 @@ export function createApp(){
   });
   app.use(['/api/student/virtual-labs','/api/admin/virtual-labs'],express.json({limit:'640kb'}));
   app.use(express.json({limit:'64kb'}),cookieParser());
+  app.use('/api',maintenanceGate);
+  app.use('/api/linkedin',auth,role('student','coordinator'),linkedin);
   app.use('/api/lab-preview',labPreview);
   app.use('/api/lab-tools',auth,role('student','coordinator','admin'),labTools);
   app.use('/api/virtual-labs',labCatalogue);
@@ -102,9 +107,10 @@ export function createApp(){
   app.use('/api/coordinator-policy',publicCommission);
   app.get('/api/settings/public',async(_req,res)=>{
     noStore(res);
-    const row=await settings.findOne({key:'main'}).select('showPortfolios reviewTime siteVersion').lean();
+    const row=await settings.findOne({key:'main'}).select('showPortfolios reviewTime siteVersion maintenance virtualLabsMaintenance').lean();
     const portfoliosVisible=portfolioVisibility(row?.showPortfolios);
-    send(res,{siteVersion:row?.siteVersion||'',policyVersion,rulesVersion,fee:config.CERTIFICATE_FEE_PAISE,internshipBundleFee,examCertificateFee,paymentsConfigured,promoCodesEnabled:true,reviewTime:row?.reviewTime||'',
+    const checkoutAvailable=paymentsConfigured&&!row?.maintenance?.some((feature:string)=>['site','payments'].includes(feature));
+    send(res,{linkedinEnabled,maintenance:[...(row?.maintenance??[]),...(row?.virtualLabsMaintenance?['labs']:[])],siteVersion:row?.siteVersion||'',policyVersion,rulesVersion,fee:config.CERTIFICATE_FEE_PAISE,internshipBundleFee,examCertificateFee,paymentsConfigured:checkoutAvailable,promoCodesEnabled:true,reviewTime:row?.reviewTime||'',
       portfolioEnabled:portfoliosVisible,portfolioCheckoutEnabled:portfoliosVisible&&portfolioPaidProduct.salesEnabled});
   });
   app.use('/api/student/examinations',auth,role('student','coordinator'),studentExams);
@@ -113,14 +119,17 @@ export function createApp(){
   app.use('/api/student',auth,role('student','coordinator'),student);
   app.use('/api/coordinator-application',auth,role('student','coordinator'),coordinatorApply);
   app.use('/api/coordinator',auth,role('coordinator'),coordinatorDashboard);
+  app.use('/api/employee/tasks',auth,role('employee'),myTasks);
   app.use('/api/employee/payout',auth,role('employee'),employeePayout);
   app.use('/api/email-preferences',auth,emailPreferences);
   app.use('/api/admin',auth,adminPageAccess);
+  app.use('/api/admin/operations',role('admin'),operations);
+  app.use('/api/admin/security',role('admin'),factorRoutes);
   app.use('/api/admin/broadcast',adminBroadcasts);
   app.use('/api/admin/examinations',adminExams);
   app.use('/api/admin/virtual-labs',role('admin'),adminLabs);
   app.use('/api/admin/support-mails',adminSupportMails);
-  app.use('/api/admin/employees',manageEmployees);
+  app.use('/api/admin/employees',role('admin'),manageEmployees);
   app.use('/api/admin/payout-access',payoutAccess);
   app.use('/api/admin/company-payouts',companyPayouts);
   app.use('/api/admin',admin);

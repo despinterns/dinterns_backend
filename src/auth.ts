@@ -1,3 +1,4 @@
+import {checkFactor} from './admin-factor.js';
 import {randomBytes,createHash} from 'node:crypto';
 import {Router,type Request,type Response,type NextFunction,type CookieOptions} from 'express';
 import {rateLimit} from 'express-rate-limit';
@@ -5,7 +6,7 @@ import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import {z} from 'zod';
 import {config,policyVersion,production} from './config.js';
-import {users,sessions,policies,usedChallenges,transaction} from './models.js';
+import {users,sessions,policies,usedChallenges,transaction,emailOtps} from './models.js';
 import {audit,candidateName,duplicate,email,ensure,equal,hmac,mobile,noStore,password,send,string} from './http.js';
 
 import {attributeReferral,inviteCode} from './coordinators.js';
@@ -118,7 +119,7 @@ authentication.post('/signup',limited,async(req,res)=>{
 function loginFilter(identifier:string){
   return identifier.includes('@')?{email:email.parse(identifier)}:{mobileNumber:mobile.parse(identifier)};
 }
-const loginInput=z.object({identifier:string(3,254),password:z.string().min(1).max(100),remember:z.boolean().default(false)}).strict();
+const loginInput=z.object({factor:z.string().trim().regex(/^(?:[0-9]{6}|[a-f0-9]{32})$/).optional(),identifier:string(3,254),password:z.string().min(1).max(100),remember:z.boolean().default(false)}).strict();
 const findLoginUser=(filter:ReturnType<typeof loginFilter>)=>users.findOne(filter).select('+passwordHash').exec();
 type LoginAttempt={input:z.infer<typeof loginInput>;user:Awaited<ReturnType<typeof findLoginUser>>};
 authentication.post('/login',limitLoginTraffic,async(req,res,next)=>{
@@ -135,10 +136,12 @@ authentication.post('/login',limitLoginTraffic,async(req,res,next)=>{
   const match=await bcrypt.compare(input.password,user?.passwordHash||fakeHash);
   ensure(match&&user&&user.accountStatus==='active',401,'Invalid credentials or unavailable account');
   const session=await transaction(async()=>{
+    if(user.role==='admin'&&!await checkFactor(String(user._id),input.factor))return null;
     const entry=await createSession({_id:user._id,sessionVersion:user.sessionVersion},input.remember);
     if(user.role==='admin') await audit(user._id,'admin.login',user._id);
     return entry;
   });
+  if(!session)return send(res,{factorRequired:true});
   signIn(res,user as unknown as Account,session._id,input.remember);
 });
 authentication.get('/me',auth,(req,res)=>send(res,accountView(req.account)));
@@ -174,6 +177,39 @@ authentication.post('/password-reset',limited,async(req,res)=>{
   const user=await users.findOne({email:input.email,accountStatus:'active'}).select('_id sessionVersion').lean();
   const verification=await checkEmailOtp('reset',input.email,input.code,user?resetBinding({_id:user._id,sessionVersion:user.sessionVersion}):'unknown');
   ensure(user,400,'Invalid or expired email code. Request a new code and try again.');
+  await finishReset(res,{_id:user._id,sessionVersion:user.sessionVersion},input,verification);
+});
+
+// Exchange the email code for a short-lived, single-use grant tied to this login.
+const profileBinding=(req:Request)=>resetBinding(req.account)+':'+req.sessionId;
+const grantDigest=(req:Request,token:string)=>hmac(config.JWT_REFRESH_SECRET,'profile-reset:'+profileBinding(req)+':'+token);
+authentication.post('/change-password/otp',limited,auth,async(req,res)=>{
+  noStore(res);
+  z.object({}).strict().parse(req.body??{});
+  await issueEmailOtp('profile-reset',req.account.email,profileBinding(req));
+  send(res,{accepted:true});
+});
+authentication.post('/change-password/verify',limited,auth,async(req,res)=>{
+  noStore(res);
+  const {code}=z.object({code:otp}).strict().parse(req.body);
+  const row=await checkEmailOtp('profile-reset',req.account.email,code,profileBinding(req));
+  const token=randomBytes(32).toString('hex');
+  const grant=await emailOtps.updateOne({...row,usedAt:{$exists:false},expiresAt:{$gt:new Date()}},
+    {$set:{digest:grantDigest(req,token),binding:'verified',expiresAt:new Date(Date.now()+300000)}});
+  ensure(grant.modifiedCount,400,'Code already used or expired. Request a new code.');
+  send(res,{token});
+});
+authentication.post('/change-password/reset',limited,auth,async(req,res)=>{
+  noStore(res);
+  const {token,password:next}=z.object({token:z.string().regex(/^[a-f0-9]{64}$/),password}).strict().parse(req.body);
+  const digest=grantDigest(req,token);
+  const grant=await emailOtps.findOne({email:req.account.email,purpose:'profile-reset',digest,binding:'verified',
+    expiresAt:{$gt:new Date()},usedAt:{$exists:false}}).select('_id').lean();
+  ensure(grant,400,'Verification expired. Please request a new code.');
+  await finishReset(res,req.account,{email:req.account.email,password:next},{_id:grant._id,digest});
+});
+
+async function finishReset(res:Response,user:{_id:unknown;sessionVersion:number},input:{email:string;password:string},verification:{_id:unknown;digest:string}){
   const hash=await bcrypt.hash(input.password,costs);
   await transaction(async()=>{
     await consumeEmailOtp(verification);
@@ -184,4 +220,4 @@ authentication.post('/password-reset',limited,async(req,res)=>{
   });
   res.clearCookie(access,cookie).clearCookie(refresh,cookie);
   noStore(res);send(res,{reset:true});
-});
+}

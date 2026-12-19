@@ -8,7 +8,7 @@ const addresses={
   verify:'verifyotp',info:'info',internships:'internships',certificates:'certificates',support:'support',contact:'contact',payments:'payments',
 } as const;
 export type MailSender=keyof typeof addresses;
-export type MailContent={lines:string[];name?:string;code?:string;href?:string;action?:string;headers?:Record<string,string>;threadMessage?:string};
+export type MailContent={lines:string[];details?:[string,string][];note?:string;name?:string;code?:string;href?:string;action?:string;headers?:Record<string,string>;threadMessage?:string};
 type Mail={formattedBody?:string;sender:MailSender;to:string;subject:string;mail:MailContent};
 type DeliveryResult={ok:boolean;status?:number;messageId?:string};
 
@@ -24,13 +24,17 @@ function render(email:Mail){
   const url=mail.href?new URL(mail.href,config.PUBLIC_SITE_URL).href:'';
   const greeting=mail.name?'Hi '+mail.name+',':'Hi,';
   const content=email.formattedBody??mail.lines.map(line=>'<p style="margin:0 0 16px">'+html(line).replace(/\r?\n/g,'<br>')+'</p>').join('');
+  const details=mail.details?.length?'<table width="100%" cellspacing="0" cellpadding="0" style="table-layout:fixed;border:1px solid #dbe7ff;border-radius:12px;background:#f5f9ff">'+
+    mail.details.map(([label,value])=>'<tr><th scope="row" align="left" width="40%" style="padding:10px 12px;color:#50617b;font-size:14px;font-weight:normal">'+html(label)+
+      '</th><td align="right" style="padding:10px 12px;font-weight:bold;color:#14366d;overflow-wrap:anywhere;word-break:break-word">'+html(value)+'</td></tr>').join('')+'</table>':'';
+  const note=mail.note?'<p style="font-size:14px;color:#50617b;margin:18px 0 0">'+html(mail.note)+'</p>':'';
   const code=mail.code?'<p style="margin:22px 0;background:#eef4ff;border:1px solid #dbe8ff;border-radius:12px;padding:16px;text-align:center;font-size:28px;font-weight:700;letter-spacing:7px;color:#1749ae">'+html(mail.code)+'</p>':'';
   const button=url&&mail.action?'<p style="margin:24px 0 0"><a href="'+html(url)+'" style="display:inline-block;background:#2563eb;color:#fff;text-decoration:none;border-radius:8px;padding:12px 20px;font-weight:bold">'+html(mail.action)+'</a></p>':'';
   return {
     from:names[sender]+' <'+addresses[sender]+'@dinterns.online>',to:[to],subject,
     headers:mail.headers,tags:mail.threadMessage?[{name:'support_message',value:mail.threadMessage}]:undefined,
-    text:[greeting,...mail.lines,mail.code,url].filter(Boolean).join('\n\n'),
-    html:'<!doctype html><html lang="en"><body style="margin:0;background:#f3f6fb;color:#152543;font:16px/1.55 Arial,sans-serif"><table role="presentation" width="100%" cellspacing="0" cellpadding="0"><tr><td align="center" style="padding:28px 12px"><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:600px;background:#fff;border:1px solid #dce5f3;border-radius:14px"><tr><td style="padding:22px 26px;border-bottom:1px solid #e1e9f6"><img src="'+logo+'" width="44" height="44" alt="DInterns logo" style="vertical-align:middle;margin-right:10px"><strong style="font-size:21px;color:#142a54">DInterns</strong></td></tr><tr><td style="padding:26px"><h1 style="font-size:24px;line-height:1.25;margin:0 0 18px">'+html(subject)+'</h1><p style="margin:0 0 12px">'+html(greeting)+'</p>'+content+code+button+'</td></tr><tr><td style="padding:16px 26px;border-top:1px solid #e1e9f6;color:#526380;font-size:13px">DInterns · <a style="color:#1749ae" href="'+html(config.PUBLIC_SITE_URL)+'">dinterns.online</a></td></tr></table></td></tr></table></body></html>',
+    text:[greeting,...mail.lines,...(mail.details??[]).map(([k,v])=>k+': '+v),mail.note,mail.code,url].filter(Boolean).join('\n\n'),
+    html:'<!doctype html><html lang="en"><body style="margin:0;background:#f3f6fb;color:#152543;font:16px/1.55 Arial,sans-serif"><table role="presentation" width="100%" cellspacing="0" cellpadding="0"><tr><td align="center" style="padding:28px 12px"><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:600px;background:#fff;border:1px solid #dce5f3;border-radius:14px"><tr><td style="padding:22px 26px;border-bottom:1px solid #e1e9f6"><img src="'+logo+'" width="44" height="44" alt="DInterns logo" style="vertical-align:middle;margin-right:10px"><strong style="font-size:21px;color:#142a54">DInterns</strong></td></tr><tr><td style="padding:26px"><h1 style="font-size:24px;line-height:1.25;margin:0 0 18px">'+html(subject)+'</h1><p style="margin:0 0 12px">'+html(greeting)+'</p>'+content+details+note+code+button+'</td></tr><tr><td style="padding:16px 26px;border-top:1px solid #e1e9f6;color:#526380;font-size:13px">DInterns · <a style="color:#1749ae" href="'+html(config.PUBLIC_SITE_URL)+'">dinterns.online</a></td></tr></table></td></tr></table></body></html>',
   };
 }
 type Provider=NonNullable<ReturnType<typeof getMailProvider>>;

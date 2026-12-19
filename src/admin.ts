@@ -1,3 +1,4 @@
+import {resetMaintenance} from './operations.js';
 import {Router,type Request,type Response} from 'express';
 import type {Model,PipelineStage} from 'mongoose';
 import {z} from 'zod';
@@ -222,7 +223,11 @@ async function userCounts(rows:Record<string,any>[]){
   const lookup=new Map(stats.map(row=>[String(row._id),row]));
   return rows.map(row=>({...row,stats:lookup.get(String(row._id))??{applied:0,completed:0}}));
 }
-admin.get('/users',(req,res)=>listing(req,res,users,filters(req,['fullName','email','mobileNumber'],'accountStatus'),userCounts));
+admin.get('/users',(req,res)=>{
+  const options=filters(req,['fullName','email','mobileNumber'],'accountStatus');
+  options.filter.employeeRemovedAt=null;
+  return listing(req,res,users,options,userCounts);
+});
 admin.delete('/users/:id',deleteUserAccount);
 admin.get('/users/:id',async(req,res)=>{
   const user=await users.findById(key(req)).lean();ensure(user,404,'Account not found');
@@ -236,7 +241,7 @@ admin.get('/users/:id',async(req,res)=>{
 admin.patch('/users/:id/status',async(req,res)=>{
   const {accountStatus}=z.object({accountStatus:z.enum(['active','suspended'])}).strict().parse(req.body);
   await transaction(async()=>{
-    const target=await users.findOneAndUpdate({_id:key(req),role:{$in:['student','coordinator','employee']}},{$set:{accountStatus},$inc:{sessionVersion:1}});
+    const target=await users.findOneAndUpdate({_id:key(req),role:{$in:['student','coordinator','employee']},employeeRemovedAt:null},{$set:{accountStatus},$inc:{sessionVersion:1}});
     ensure(target,404,'Account not found');
     await sessions.deleteMany({userId:target._id});
     await audit(req.account._id,'user.'+accountStatus,target._id);
@@ -392,6 +397,7 @@ admin.patch('/settings/virtual-labs-maintenance',async(req,res)=>{
     await settings.updateOne({key:'main'},{$set:{virtualLabsMaintenance:input.enabled}},{upsert:true});
     await audit(req.account._id,'platform.virtual_labs_maintenance','main',{enabled:input.enabled});
   });
+  resetMaintenance();
   noStore(res);
   send(res,input);
 });

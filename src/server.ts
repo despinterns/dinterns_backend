@@ -1,3 +1,4 @@
+import {cleanRemovedEmployees} from './account-deletion.js';
 import mongoose from 'mongoose';
 import {createApp} from './app.js';
 import {config} from './config.js';
@@ -12,6 +13,7 @@ async function main(){
   await mongoose.connect(config.MONGODB_URI,{serverSelectionTimeoutMS:12000,maxPoolSize:20});
   await Promise.all(models.map(model=>model.init()));
   await preparePayoutIndexes();
+  await cleanRemovedEmployees();
   await initializeAdminActivity();
   const stopPayoutEmailWorker=startPayoutEmailWorker();
   const stopEmailWorker=startEmailWorker();

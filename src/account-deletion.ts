@@ -3,11 +3,41 @@ import {z} from 'zod';
 import {email,ensure,key,send} from './http.js';
 import {removeAccountPortfolio} from './portfolio-assets.js';
 import {
+  linkedinStates,employeeTasks,employeePayoutHistory,companyPayoutSettings,adminSectionReads,
   users,sessions,emailOtps,emailOutbox,policies,enrollments,submissions,evaluations,offerLetters,
   certificates,certificateVersions,payments,certificateDatePayments,examAttempts,examPayments,examCertificates,paymentEvents,labPayments,labCertificates,labDeletionJobs,portfolioPayments,
   reviews,siteReviews,tickets,supportScreenshots,conversations,messages,notifications,supportMailThreads,supportMailMessages,
   coordinatorApplications,coordinatorPayouts,referrals,referralRewards,audits,promos,promoRedemptions,transaction,
 } from './models.js';
+
+// Called inside the same transaction as the account lookup. Never match by phone or email alone.
+export async function eraseEmployee(id:string,actorId?:unknown,legacy=false){
+  const account=await users.findOneAndDelete({_id:id,role:'employee',
+    ...(legacy?{accountStatus:'suspended',employeeRemovedAt:{$type:'date'}}:{})});
+  if(legacy&&!account)return;
+  ensure(account,404,'Employee not found');
+  const tasks=await employeeTasks.distinct('_id',{employeeId:id});
+  await employeeTasks.deleteMany({employeeId:id});
+  await employeePayoutHistory.deleteOne({_id:id});
+  await adminSectionReads.deleteMany({adminId:id});
+  await sessions.deleteMany({userId:id});
+  await notifications.deleteMany({userId:id});
+  await policies.deleteMany({userId:id});
+  await emailOtps.deleteMany({email:account.email});
+  await emailOutbox.deleteMany({to:account.email});
+  await promos.updateMany({userIds:id},{$pull:{userIds:id}});
+  // Vacate future allocations without changing percentages or rewriting shared financial records.
+  await companyPayoutSettings.updateMany({'allocations.userId':id},
+    {$unset:{'allocations.$[slot].userId':1},$inc:{revision:1}},{arrayFilters:[{'slot.userId':id}]});
+  await audits.deleteMany({$or:[{actorId:id},{targetId:{$in:[id,...tasks.map(String)]}},
+    {action:{$in:['employee.task_assign','employee.task_review']},'metadata.employeeId':id}]});
+  await audits.create({actorId,action:'employee.delete',targetId:'deleted-account'});
+}
+
+export async function cleanRemovedEmployees(){
+  const removed=users.find({role:'employee',accountStatus:'suspended',employeeRemovedAt:{$type:'date'}}).select('_id').lean().cursor();
+  for await(const row of removed)await transaction(()=>eraseEmployee(String(row._id),undefined,true));
+}
 
 export async function deleteUserAccount(req:Request,res:Response){
   const id=key(req);
@@ -17,6 +47,7 @@ export async function deleteUserAccount(req:Request,res:Response){
     ensure(account,404,'Account not found');
     ensure(account.role!=='admin',403,'Administrator accounts cannot be deleted from this screen');
     ensure(account.email===confirmEmail,400,'Enter the email address shown on the account to confirm deletion');
+    if(account.role==='employee')return eraseEmployee(id,req.account._id);
     await users.deleteOne({_id:id,role:{$ne:'admin'}});
     await removeAccountPortfolio(id);
 
@@ -54,6 +85,7 @@ export async function deleteUserAccount(req:Request,res:Response){
     const promoIds=await promoRedemptions.distinct('promoId',owner);
 
     await sessions.deleteMany(owner);
+    await linkedinStates.deleteMany(owner);
     await emailOtps.deleteMany({email:account.email});
     await emailOutbox.deleteMany({$or:[{to:account.email},{_id:{$in:mailOutboxIds}}]});
     await policies.deleteMany(owner);

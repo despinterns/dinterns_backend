@@ -1,3 +1,4 @@
+import {indiaDate,nextPayDate} from './company-payout-report.js';
 import {randomBytes} from 'node:crypto';
 import QRCode from 'qrcode';
 import {Router} from 'express';
@@ -8,6 +9,16 @@ import {internshipProgress,progressStages,type ProgressStage} from './admin-inte
 import {yearsAfter,freeDeadline,portfolioState,portfolioViolations,type PortfolioContent,type PortfolioTerm} from './portfolio-policy.js';
 import {audit,duplicate,ensure,escaped,key,noStore,notify,send,string} from './http.js';
 import {commissionAmounts,readCommissionSettings,type CommissionProduct} from './coordinator-commission.js';
+
+async function coordinatorPaySchedule(){
+  const {payoutDay}=await readCommissionSettings();
+  const today=indiaDate(),payOn=nextPayDate(payoutDay,today);
+  return {payOn,canPay:payOn===today};
+}
+async function requireCoordinatorPayDay(){
+  const {payOn,canPay}=await coordinatorPaySchedule();
+  ensure(canPay,409,'Coordinator payouts open only on '+payOn+' (IST)');
+}
 
 export const inviteCode=z.string().regex(/^[a-f\d]{32}$/,'This coordinator invitation link is invalid');
 export const rewardPaise=z.number().int().min(0).max(100_000_000);
@@ -254,7 +265,7 @@ adminCoordinators.get('/',async(req,res)=>{
     for(const row of items)if(['approved','removed','settlement'].includes(row.status))
       Object.assign(row,{signups:signups.get(String(row.userId))??0,financials:financials(row.userId)});
   }
-  send(res,{items,total,page:input.page,limit,month:input.month,currentMonth:indianMonth(),testMode:isTest});
+  send(res,{items,total,page:input.page,limit,month:input.month,currentMonth:indianMonth(),testMode:isTest,...await coordinatorPaySchedule()});
 });
 adminCoordinators.get('/:id/referrals',async(req,res)=>{
   const page=z.coerce.number().int().min(1).max(10000).default(1).parse(req.query.page);
@@ -311,6 +322,7 @@ adminCoordinators.post('/:id/review',async(req,res)=>{
   send(res,{status:input.decision});
 });
 adminCoordinators.get('/:id/payout-qr',async(req,res)=>{
+  await requireCoordinatorPayDay();
   const row=await coordinatorApplications.findOne({_id:key(req),status:{$in:['approved','removed','settlement']}}).select('userId fullName upiId status telegramClickedAt').lean();
   ensure(row?.upiId,409,'The approved coordinator must save a UPI ID first');
   ensure(row.status!=='approved'||row.telegramClickedAt,409,telegramRequired);
@@ -332,6 +344,7 @@ adminCoordinators.get('/:id/payouts',async(req,res)=>{
   send(res,reports);
 });
 adminCoordinators.post('/:id/payout',async(req,res)=>{
+  await requireCoordinatorPayDay();
   const input=z.object({reference:string(3,100),amountPaise:rewardPaise.positive(),upiId}).strict().parse(req.body);
   const month=indianMonth();
   const isTest=testMode();

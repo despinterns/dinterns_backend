@@ -1,3 +1,9 @@
+import {httpsLink} from './portfolio-policy.js';
+import {dashboardCredentials} from './portfolio-credentials.js';
+import {createHash} from 'node:crypto';
+import QRCode from 'qrcode';
+import {examAttempts,examCertificates} from './models.js';
+import {paymentTestMode} from './coordinators.js';
 import {randomInt} from 'node:crypto';
 import {Router,type Request} from 'express';
 import {z} from 'zod';
@@ -11,7 +17,7 @@ import {changeCertificateName,reviseCertificate,shiftCalendarMonth,studentNameEd
 import {fetchTask} from './storage.js';
 import {queueMail} from './email.js';
 import {hasSiteReview,programReviewForm} from './review-workflow.js';
-import {deleteRejectedApplication,deleteSubmittedInternship,expiredInternship,indiaDay,internshipDeadline,internshipIdFingerprint,openDeadline,refreshInternship,stages,tracking} from './internship-lifecycle.js';
+import {expiringStages,deleteRejectedApplication,deleteSubmittedInternship,expiredInternship,indiaDay,internshipDeadline,internshipIdFingerprint,openDeadline,refreshInternship,stages,tracking} from './internship-lifecycle.js';
 
 export {stages,tracking};
 const openFilter={status:'active'};
@@ -57,13 +63,70 @@ student.get('/dashboard',async(req,res)=>{
   const [stats,recent]=await Promise.all([studentStats(req.account._id),enrollments.find({userId:req.account._id}).sort({updatedAt:-1}).limit(5).lean()]);
   send(res,{stats,recent});
 });
+const studentCode=(id:unknown)=>'DI-'+createHash('sha256').update('student:'+String(id)).digest('hex').slice(0,16).toUpperCase();
+student.get('/dashboard/card',async(req,res)=>{
+  noStore(res);
+  const code=studentCode(req.account._id);
+  send(res,{qr:await QRCode.toDataURL(code,{width:240,margin:3})});
+});
+const socialProfile=(host:RegExp,path:RegExp,label:string)=>z.union([
+  z.literal(''),httpsLink.pipe(z.string().refine(link=>{
+    const url=new URL(link);
+    return !url.port&&host.test(url.hostname)&&path.test(url.pathname);
+  },'Enter a valid '+label+' profile URL')),
+]);
+const profileFields=z.object({
+  college:z.string().trim().max(150),course:z.string().trim().max(100),
+  courseYear:z.string().trim().max(40),branch:z.string().trim().max(100),
+  github:socialProfile(/^(www\.)?github\.com$/, /^\/[a-z0-9-]{1,39}\/?$/i,'GitHub'),
+  linkedin:socialProfile(/^([a-z]{2}\.|www\.)?linkedin\.com$/, /^\/in\/[^/]+\/?$/,'LinkedIn'),
+  website:z.union([z.literal(''),httpsLink]),
+}).strict();
+const privateProfile=(userId:unknown)=>users.findById(userId).select('studentDetails').lean();
+function profileView(account:Account,owner:Record<string,any>|null,latest?:Record<string,any>){
+  const details=owner?.studentDetails??{};
+  const education={college:details.college??latest?.college??'',course:details.course??latest?.course??'',
+    courseYear:details.courseYear??latest?.courseYear??'',branch:details.branch??''};
+  const fields=[account.fullName,account.email,account.mobileNumber,account.emailVerified,...Object.values(education),details.github||details.linkedin||details.website];
+  return {...education,github:details.github??'',linkedin:details.linkedin??'',website:details.website??'',
+    completion:Math.round(100*fields.filter(Boolean).length/fields.length)};
+}
+student.get('/dashboard/learning',async(req,res)=>{
+  noStore(res);
+  const userId=req.account._id;
+  const [rows,credentials,exams,work,reviewed,reviewExams,owner]=await Promise.all([
+    enrollments.find({userId}).select('domainId domainName applicationStatus applicationDate approvedAt applicationDetails.college applicationDetails.course applicationDetails.courseYear createdAt internshipStatus rulesAcceptedAt offerLetterAccessedAt taskDocumentAccessedAt latestSubmissionId submissionStatus certificatePaymentStatus certificateStatus reviewSubmitted completedAt deadlineAt reapplyUntil updatedAt').sort({updatedAt:-1}).lean(),
+    dashboardCredentials(userId),
+    examAttempts.find({userId}).select('examId examName active startedAt submittedAt deadline passed').sort({createdAt:-1}).lean(),
+    submissions.find({userId}).select('enrollmentId status submittedAt reviewedAt performance').lean(),
+    hasSiteReview(userId),
+    examCertificates.find({userId,status:'issued',requiresSiteReview:true,testMode:paymentTestMode()}).select('examId examName -_id').lean(),
+    privateProfile(userId),
+  ]);
+  const now=new Date();
+  const learning=rows.map(({applicationDetails,...row})=>{
+    const expired=expiredInternship(row,now);
+    const reapplyUntil=expired?(row.reapplyUntil??new Date(+row.deadlineAt+3*86400000)):undefined;
+    return {...row,expired,reapplyUntil,canReapply:Boolean(reapplyUntil&&reapplyUntil>now),
+      timed:!expired&&expiringStages.some(stage=>stage===row.internshipStatus)};
+  });
+  const latest=rows.reduce<typeof rows[number]|undefined>((prev,row)=>!prev||row.createdAt>prev.createdAt?row:prev,undefined);
+  const profile=profileView(req.account,owner,latest?.applicationDetails);
+  send(res,{rows:learning,credentials,exams,work,reviewed,reviewExams:reviewed?[]:reviewExams,
+    college:profile.college,profileCompletion:profile.completion,studentCode:studentCode(userId)});
+});
 student.get('/profile',async(req,res)=>{
-  const [stats,ids]=await Promise.all([studentStats(req.account._id),enrollments.find({userId:req.account._id}).select('studentInternshipId domainName').sort({createdAt:-1}).lean()]);
-  send(res,{...accountView(req.account),stats,ids});
+  noStore(res);
+  const [stats,history,owner]=await Promise.all([studentStats(req.account._id),
+    enrollments.find({userId:req.account._id}).select('studentInternshipId domainName applicationDetails.college applicationDetails.course applicationDetails.courseYear').sort({createdAt:-1}).lean(),
+    privateProfile(req.account._id)]);
+  const ids=history.map(({_id,studentInternshipId,domainName})=>({_id,studentInternshipId,domainName}));
+  send(res,{...accountView(req.account),...profileView(req.account,owner,history[0]?.applicationDetails),stats,ids});
 });
 student.patch('/profile',async(req,res)=>{
-  const input=z.object({fullName:candidateName,email:email.optional(),currentPassword:z.string().max(100).optional()}).strict().parse(req.body);
+  const input=z.object({fullName:candidateName,details:profileFields.optional(),email:email.optional(),currentPassword:z.string().max(100).optional()}).strict().parse(req.body);
   const update:Record<string,unknown>={fullName:input.fullName};
+  if(input.details)update.studentDetails=input.details;
   const user=await users.findById(req.account._id).select('+passwordHash');
   ensure(user,404,'Account unavailable');
   if(input.email&&input.email!==user.email){

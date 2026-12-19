@@ -1,12 +1,15 @@
+import {readCommissionSettings} from './coordinator-commission.js';
 import {Router,type Request,type Response} from 'express';
 import {randomUUID} from 'node:crypto';
 import {rateLimit} from 'express-rate-limit';
 import bcrypt from 'bcryptjs';
 import QRCode from 'qrcode';
 import {z} from 'zod';
-import {audit,duplicate,ensure,oid,send,string} from './http.js';
-import {companyPayoutArchives,companyPayoutMonths,companyPayoutSettings,transaction,users} from './models.js';
-import {adjacentPayoutMonth,buildPayoutReport,distributionReport,indiaDate,payoutDate,payoutDefaults,payoutMonth,payoutSettingsInput,payoutWindow,type PayoutReport,type Transfer} from './company-payout-report.js';
+import {queueAddressMail} from './email.js';
+import {payoutReceipt} from './payout-email.js';
+import {audit,duplicate,ensure,oid,send,string,email} from './http.js';
+import {companyPayoutArchives,companyPayoutMonths,companyPayoutSettings,employeePayoutHistory,transaction,users} from './models.js';
+import {adjacentPayoutMonth,buildPayoutReport,distributionReport,indiaDate,monthlyPayDate,nextPayDate,payoutDefaults,payoutMonth,payoutSettingsInput,type PayoutReport,type Transfer} from './company-payout-report.js';
 import {excelType,payoutPdf,payoutPdfName,payoutWorkbook,workbookName} from './company-payout-archive.js';
 import {cloudStorageConfigured,fetchPayoutPdf,removePayoutPdf,uploadPayoutPdf} from './storage.js';
 import {servePdf} from './documents.js';
@@ -91,7 +94,8 @@ async function readPayout(month:string){
 
 async function payoutSchedule(){
   const currentMonth=thisMonth();
-  const [setup,oldestDraft]=await Promise.all([
+  const [{payoutDay},setup,oldestDraft]=await Promise.all([
+    readCommissionSettings(),
     companyPayoutSettings.findById(settingsId).select('createdAt').lean(),
     companyPayoutMonths.findOne().sort({_id:1}).select('_id').lean(),
   ]);
@@ -100,13 +104,14 @@ async function payoutSchedule(){
   let activeMonth=draftMonth<firstMonth?draftMonth:firstMonth;
   const archived=new Set(await companyPayoutArchives.distinct('_id',{_id:{$gte:activeMonth,$lt:currentMonth}}));
   while(activeMonth<currentMonth&&archived.has(activeMonth))activeMonth=adjacentPayoutMonth(activeMonth,1);
-  return {activeMonth,currentMonth,payOn:payoutDate(activeMonth)};
+  return {activeMonth,currentMonth,payoutDay,payOn:nextPayDate(payoutDay,indiaDate(),activeMonth)};
 }
 
-async function requirePayoutMonth(month:string){
-  const {activeMonth}=await payoutSchedule();
+async function requirePayoutMonth(month:string,archive=false){
+  const {activeMonth,payOn,payoutDay}=await payoutSchedule();
   ensure(month===activeMonth,409,'Finish and archive the active payout month before processing the next one');
-  ensure(payoutWindow(month),409,'Payouts open on '+payoutDate(month)+' (IST)');
+  const first=monthlyPayDate(adjacentPayoutMonth(month,1),payoutDay);
+  ensure(archive?indiaDate()>=first:indiaDate()===payOn,409,'Payouts open on '+(archive?first:payOn)+' (IST)');
 }
 
 function outstanding(report:PayoutReport,transfers=report.transfers){
@@ -130,9 +135,10 @@ companyPayouts.get('/months/:month',async(req,res)=>{
   const [view,totals,schedule]=await Promise.all([
     readPayout(month),companyPayoutArchives.aggregate([{$group:{_id:null,reserve:{$sum:'$report.reserve'}}}]),payoutSchedule(),
   ]);
-  const ready=payoutWindow(month)&&month===schedule.activeMonth&&view.status!=='archived';
-  send(res,{...view,...schedule,payOn:payoutDate(month),archivedReserve:totals[0]?.reserve??0,
-    canPay:ready&&view.status!=='archiving',canClose:ready&&!outstanding(view.report).length,archiveConfigured:cloudStorageConfigured});
+  const today=indiaDate(),payOn=nextPayDate(schedule.payoutDay,today,month);
+  const ready=month===schedule.activeMonth&&view.status!=='archived'&&today>=monthlyPayDate(adjacentPayoutMonth(month,1),schedule.payoutDay);
+  send(res,{...view,...schedule,payOn,archivedReserve:totals[0]?.reserve??0,
+    canPay:ready&&today===payOn&&view.status!=='archiving',canClose:ready&&!outstanding(view.report).length,archiveConfigured:cloudStorageConfigured});
 });
 
 function payableRow(report:PayoutReport,rowId:string){
@@ -154,11 +160,35 @@ companyPayouts.post('/months/:month/pay/:allocation/prepare',async(req,res)=>{
   const data=new URLSearchParams({pa:row.upiId,pn:row.recipient??row.label,am:(row.amount/100).toFixed(2),cu:'INR',tn:'DInterns payout '+month});
   const upiUrl='upi://pay?'+data.toString().replaceAll('+','%20');
   const qr=await QRCode.toDataURL(upiUrl,{width:230,margin:4});
-  send(res,{amount:row.amount,upiId:row.upiId,recipient:row.recipient??row.label,qr,upiUrl});
+  const needsReceiptEmail=row.kind==='founder'||(row.kind==='employee'&&(!row.userId||!await users.exists({_id:row.userId,role:'employee'})));
+  send(res,{amount:row.amount,upiId:row.upiId,recipient:row.recipient??row.label,qr,upiUrl,needsReceiptEmail});
 });
+const historyLimit=7;
+type Receipt=Pick<Transfer,'reference'|'amount'|'recordedAt'>&{month:string};
+async function recentPayments(employeeId:string):Promise<Receipt[]>{
+  const saved=await employeePayoutHistory.findById(employeeId).lean();
+  if(saved)return saved.entries;
+  // Older accounts have only the company ledger. Match allocation IDs within each month.
+  const receipts:Receipt[]=[];
+  for(const ledger of [companyPayoutMonths,companyPayoutArchives]){
+    const records=await ledger.find({'report.rows.userId':employeeId})
+      .select('report.rows.id report.rows.kind report.rows.userId transfers report.transfers').lean();
+    for(const record of records){
+      const ids=new Set(record.report.rows.filter((row:PayoutReport['rows'][number])=>
+        row.kind==='employee'&&row.userId===employeeId).map((row:{id:string})=>row.id));
+      for(const transfer of record.transfers??record.report.transfers??[]){
+        if(!ids.has(transfer.allocationId))continue;
+        const {reference,amount,recordedAt}=transfer;
+        receipts.push({month:String(record._id),reference,amount,recordedAt});
+      }
+    }
+  }
+  return receipts.sort((a,b)=>b.recordedAt.localeCompare(a.recordedAt)).slice(0,historyLimit);
+}
+
 companyPayouts.post('/months/:month/pay/:allocation',async(req,res)=>{
   const month=requestedMonth(req.params.month),allocationId=z.string().uuid().parse(req.params.allocation);
-  const {reference,amount}=z.object({reference:string(3,100).transform(value=>value.toUpperCase()),amount:z.number().int().positive()}).strict().parse(req.body);
+  const {reference,amount,receiptEmail}=z.object({receiptEmail:email.optional(),reference:string(3,100).transform(value=>value.toUpperCase()),amount:z.number().int().positive()}).strict().parse(req.body);
   await requirePayoutMonth(month);
   await transaction(async()=>{
     const locked=await companyPayoutMonths.findById(month);
@@ -167,7 +197,20 @@ companyPayouts.post('/months/:month/pay/:allocation',async(req,res)=>{
     ensure(row.amount===amount,409,'The payout amount changed. Reopen the payout');
     ensure(!locked.transfers.some((item:Transfer)=>item.allocationId===allocationId||item.reference===reference)&&
       !await companyPayoutArchives.exists({'report.transfers.reference':reference}),409,'That payout or transfer reference is already recorded');
-    await companyPayoutMonths.updateOne({_id:month},{$push:{transfers:{allocationId,reference,amount,recordedAt:new Date().toISOString()}},$inc:{revision:1}});
+    const recordedAt=new Date().toISOString();
+    const employee=row.kind==='employee'&&row.userId?
+      await users.findOne({_id:row.userId,role:'employee'}).select('email fullName').lean():null;
+    if(employee&&row.userId){
+      const previous=await recentPayments(row.userId);
+      const entries=[{month,reference,amount,recordedAt},...previous].slice(0,historyLimit);
+      await employeePayoutHistory.updateOne({_id:row.userId},{$set:{entries}},{upsert:true});
+    }
+    await companyPayoutMonths.updateOne({_id:month},{$push:{transfers:{allocationId,reference,amount,recordedAt}},$inc:{revision:1}});
+    const to=row.kind==='founder'?(receiptEmail??row.receiptEmail):employee?.email??receiptEmail;
+    ensure(to,400,'A recipient email is required for the payout receipt');
+    const receipt=payoutReceipt({name:employee?.fullName??row.label,role:row.kind==='employee'?'Employee':'Co-founder',
+      label:employee?row.label:undefined,amount,reference,month,recordedAt});
+    await queueAddressMail(to,'payments',receipt.subject,receipt.mail,'companyPayouts');
     await audit(req.account._id,'payout.record',month,{allocationId,amount,reference});
   });
   send(res,{recorded:true});
@@ -248,7 +291,7 @@ companyPayouts.post('/months/:month/close',async(req,res)=>{
     ensure(finished.pdfAssetId,409,'Archive the PDF for this month from Payment History');
     return servePdf(req,res,await fetchPayoutPdf(finished.pdfAssetId),payoutPdfName(month));
   }
-  await requirePayoutMonth(month);
+  await requirePayoutMonth(month,true);
   ensure(!outstanding((await readPayout(month)).report).length,409,'Record all payable transfers before archiving this month');
   ensure(cloudStorageConfigured,503,'Configure Cloudinary on the backend to archive payout PDFs');
   const row=await transaction(async()=>{
@@ -277,6 +320,7 @@ companyPayouts.post('/months/:month/close',async(req,res)=>{
 });
 
 export const employeePayout=Router();
+employeePayout.get('/history',async(req,res)=>send(res,await recentPayments(String(req.account._id))));
 employeePayout.get('/',async(req,res)=>{
   const month=requestedMonth(req.query.month),view=await readPayout(month);
   const rows=view.report.rows.filter(row=>row.kind==='employee'&&row.userId===String(req.account._id)).map(row=>({
@@ -284,7 +328,8 @@ employeePayout.get('/',async(req,res)=>{
     paid:view.report.transfers.find(transfer=>transfer.allocationId===row.id),
   }));
   const employee=await users.findById(req.account._id).select('employeeUpiId').lean();
-  send(res,{month,currentMonth:thisMonth(),status:view.status,rows,upiId:employee?.employeeUpiId});
+  const {payoutDay}=await readCommissionSettings();
+  send(res,{month,currentMonth:thisMonth(),payOn:nextPayDate(payoutDay,indiaDate(),month),status:view.status,rows,upiId:employee?.employeeUpiId});
 });
 employeePayout.patch('/upi',async(req,res)=>{
   const {upiId}=z.object({upiId:upiAddress}).strict().parse(req.body);

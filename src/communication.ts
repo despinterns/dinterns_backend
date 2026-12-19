@@ -24,6 +24,14 @@ function conversationAccess(req:Request){return canSupport(req.account)?{}:{user
 export const notificationRoutes=Router();
 notificationRoutes.get('/',async(req,res)=>{
   const page=pageNo(req),filter={userId:req.account._id};
+  // A closed bell only needs a cursor and a badge, never the inbox bodies.
+  if(req.query.summary==='1'){
+    const [items,unread]=await Promise.all([
+      notifications.find(filter).sort({createdAt:-1,_id:-1}).limit(1).select('_id createdAt readAt popup').lean(),
+      notifications.countDocuments({...filter,readAt:{$exists:false}}),
+    ]);
+    return send(res,{items,unread});
+  }
   const [items,unread,total]=await Promise.all([
     notifications.find(filter).sort({createdAt:-1,_id:-1}).skip((page-1)*20).limit(20).lean(),
     notifications.countDocuments({...filter,readAt:{$exists:false}}),notifications.countDocuments(filter),

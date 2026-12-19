@@ -12,13 +12,13 @@ import supertest from 'supertest';
 const origin='http://localhost:5173';
 const password='PayoutFixture!123';
 Object.assign(process.env,{
-  NODE_ENV:'test',FRONTEND_URL:origin,MONGODB_URI:'mongodb://127.0.0.1:27017/dinterns',
+  NODE_ENV:'test',RESEND_API_KEY:'test-only',BREVO_API_KEY:'',FRONTEND_URL:origin,MONGODB_URI:'mongodb://127.0.0.1:27017/dinterns',
   JWT_SECRET:'test-company-payout-access-at-least-32',JWT_REFRESH_SECRET:'test-company-payout-refresh-at-least-32',
   CLOUDINARY_CLOUD_NAME:'test-payout-cloud',CLOUDINARY_API_KEY:'test-key',CLOUDINARY_API_SECRET:'test-secret',
 });
 const {createApp}=await import('../src/app.js');
 const models=await import('../src/models.js');
-const {indiaDate,monthBounds,payoutWindow}=await import('../src/company-payout-report.js');
+const {indiaDate,monthBounds,nextPayDate}=await import('../src/company-payout-report.js');
 let mongo:MongoMemoryReplSet|undefined;
 before(async()=>{
   if(!process.env.TEST_MONGODB_URI)mongo=await MongoMemoryReplSet.create({replSet:{count:1,storageEngine:'wiredTiger'},binary:{version:'7.0.24'}});
@@ -30,13 +30,13 @@ after(async()=>{
   await mongo?.stop();
 });
 
-test('payouts open on the third of the following month in IST and allow late recording',()=>{
-  assert.equal(payoutWindow('2026-11',indiaDate(new Date('2026-11-30T18:29:59Z'))),false);
-  assert.equal(payoutWindow('2026-11','2026-12-01'),false);
-  assert.equal(payoutWindow('2026-11',indiaDate(new Date('2026-12-02T18:29:59Z'))),false);
-  assert.equal(payoutWindow('2026-11',indiaDate(new Date('2026-12-02T18:30:00Z'))),true);
-  assert.equal(payoutWindow('2026-11','2026-12-04'),true);
-  assert.equal(payoutWindow('2026-11','2026-12-05'),true);
+test('configured IST day, shorter months, missed payouts and current sales month',()=>{
+  assert.equal(nextPayDate(3,indiaDate(new Date('2026-12-02T18:29:59Z'))),'2026-12-03');
+  assert.equal(nextPayDate(3,indiaDate(new Date('2026-12-02T18:30:00Z'))),'2026-12-03');
+  assert.equal(nextPayDate(3,'2026-12-04','2026-11'),'2027-01-03');
+  assert.equal(nextPayDate(3,'2026-12-03','2026-12'),'2027-01-03');
+  assert.equal(nextPayDate(31,'2027-02-28'),'2027-02-28');
+  assert.equal(nextPayDate(31,'2028-02-01'),'2028-02-29');
 });
 
 test('payout access, staff permissions, allocations and private PDF history work end to end',async t=>{
@@ -115,7 +115,14 @@ test('payout access, staff permissions, allocations and private PDF history work
   await models.audits.create({action:'payment.refund',targetId:String(previous._id),metadata:{refundAmount:200},createdAt:previousDate});
   const current=indiaDate(nextMonth).slice(0,7);
   await models.examPayments.create({...meta,amountInPaise:2900,verifiedAt:nextMonth});
-  await manager.get(base+'/schedule').expect(200).expect({data:{activeMonth:month,currentMonth:current,payOn:current+'-03'}});
+  const dayPath='/api/admin/coordinator-commission';
+  const changeDay=(payoutDay:number)=>write(otherAdmin.patch(dayPath)).send({payoutDay,rows:[]}).expect(200);
+  await write(employee.patch(dayPath)).send({payoutDay:3,rows:[]}).expect(403);
+  await changeDay(4);
+  await manager.get(path).expect(200).expect(({body})=>assert.equal(body.data.canPay,false));
+  await write(manager.post(path+'/pay/'+settings.allocations[3].id+'/prepare')).expect(409);
+  await changeDay(3);
+  await manager.get(base+'/schedule').expect(200).expect({data:{activeMonth:month,currentMonth:current,payoutDay:3,payOn:current+'-03'}});
   await manager.get(base+'/months/'+current).expect(200).expect(({body})=>{
     assert.equal(body.data.report.gross,2900);
     assert.equal(body.data.activeMonth,month);
@@ -136,8 +143,15 @@ test('payout access, staff permissions, allocations and private PDF history work
   assert.equal(employeeReport.rows.length,1);
   assert.equal(employeeReport.rows[0].amount,report.rows[3].amount);
   assert.equal(employeeReport.revenue,undefined);
+  const staffHistory='/api/employee/payout/history';
+  await employee.get(staffHistory).expect(200).expect(({body})=>assert.deepEqual(body.data,[]));
+  const old=Array.from({length:7},(_,i)=>({month:'2020-0'+(7-i),reference:'old'+i,amount:500,recordedAt:new Date(2020,6-i,5).toISOString()}));
+  await models.employeePayoutHistory.create({_id:worker._id,entries:old});
   const pay=path+'/pay/'+report.rows[3].id;
   const prepared=(await write(manager.post(pay+'/prepare')).expect(200)).body.data;
+  await changeDay(4);
+  await write(manager.post(pay)).send({reference:'CLOSED',amount:prepared.amount}).expect(409);
+  await changeDay(3);
   assert.ok(prepared.qr.startsWith('data:image/png;base64,'));
   assert.equal(prepared.upiId,'worker@bank');
   const upi=new URL(prepared.upiUrl);
@@ -149,7 +163,51 @@ test('payout access, staff permissions, allocations and private PDF history work
   await write(manager.post(path+'/close')).send({confirmMonth:month}).expect(409);
   const founder=path+'/pay/'+report.rows[0].id;
   const founderPayout=(await write(manager.post(founder+'/prepare')).expect(200)).body.data;
-  await write(manager.post(founder)).send({reference:'100200301',amount:founderPayout.amount}).expect(200);
+  await write(manager.post(founder)).send({reference:'100200301',amount:founderPayout.amount}).expect(400);
+  await write(manager.post(founder)).send({reference:'100200301',amount:founderPayout.amount,receiptEmail:'founder@example.com'}).expect(200);
+  const queued=await models.emailOutbox.find({category:'companyPayouts'}).lean();
+  assert.equal(queued.length,2);
+  const {paymentAmount,sendMail}=await import('../src/email.js');
+  const {deliverNextPayoutEmail}=await import('../src/payout-email.js');
+  const sent:{to:string[];from:string;html:string;text:string}[]=[];
+  const originalFetch=globalThis.fetch;
+  try{
+    globalThis.fetch=async(_url,init)=>{
+      sent.push(JSON.parse(String(init?.body)));
+      return new Response('{}',{status:200});
+    };
+    for(const row of queued){
+      assert.equal(row.status,'pending');
+      assert.equal(row.sender,'payments');
+      await sendMail({to:row.to,subject:row.subject,sender:'payments',mail:row.mail},String(row._id),'resend');
+    }
+    await models.coordinatorPayouts.updateOne({reference:'COORDINATOR-FIXTURE'},{$set:{
+      emailTo:'coord@example.com',recipientName:'Test Coordinator',emailStatus:'pending',emailAttempts:0,emailNextAt:new Date()
+    }});
+    await deliverNextPayoutEmail();
+    await deliverNextPayoutEmail();
+    assert.equal(sent.length,3);
+    for(const [address,role,ref,amount] of [
+      ['employee@example.com','Employee','100200300',prepared.amount],
+      ['founder@example.com','Co-founder','100200301',founderPayout.amount],
+      ['coord@example.com','College Coordinator','COORDINATOR-FIXTURE',200],
+    ] as const){
+      const message=sent.find(item=>item.to[0]===address)!;
+      assert.ok(message.from.includes('payments@dinterns.online'));
+      for(const text of [message.html,message.text]){
+        for(const part of [role,ref,paymentAmount(amount),'IST','Transaction ID'])assert.ok(text.includes(part),part);
+        assert.ok(!text.includes('@bank'));
+      }
+    }
+  }finally{globalThis.fetch=originalFetch;}
+  const saved=await models.employeePayoutHistory.findById(worker._id).lean();
+  assert.equal(saved!.entries.length,7);
+  assert.deepEqual(saved!.entries.slice(1),old.slice(0,6));
+  await employee.get(staffHistory).expect(200).expect(({body})=>{
+    assert.deepEqual(body.data,saved!.entries);
+    assert.equal(body.data[0].reference,'100200300');
+    assert.equal(body.data[0].amount,prepared.amount);
+  });
   await write(manager.post(base+'/transfer-manager')).send({adminId:String(second._id)}).expect(200);
   await manager.get(path).expect(403);
   await otherAdmin.get(path).expect(200);
@@ -215,6 +273,11 @@ test('payout access, staff permissions, allocations and private PDF history work
     assert.equal(archived.archivedReserve,report.reserve);
     assert.equal(archived.canPay,false);
     await otherAdmin.get(base+'/schedule').expect(200).expect(({body})=>assert.equal(body.data.activeMonth,current));
+    await models.employeePayoutHistory.deleteOne({_id:worker._id});
+    await employee.get(staffHistory).expect(200).expect(({body})=>{
+      assert.equal(body.data.length,1);
+      assert.equal(body.data[0].reference,'100200300');
+    });
     const personal=(await employee.get('/api/employee/payout?month='+month).expect(200)).body.data;
     assert.equal(personal.rows[0].paid.reference,'100200300');
     const legacyMonth='2020-01';
@@ -257,6 +320,49 @@ test('payout access, staff permissions, allocations and private PDF history work
     assert.equal(await models.audits.countDocuments({action:'payout.pdf_delete',targetId:month}),1);
     await otherAdmin.get(base+'/schedule').expect(200).expect(({body})=>assert.equal(body.data.activeMonth,current));
   }finally{globalThis.fetch=realFetch;}
+  const member=workers+'/'+worker._id, tasks=member+'/tasks';
+  const task=(await write(manager.post(tasks)).send({title:'Check reports',brief:'Review sales',due:'2099-01-01',priority:'High'}).expect(201)).body.data.id;
+  const own='/api/employee/tasks/'+task;
+  await employee.get('/api/employee/tasks').expect(200).expect(({body})=>assert.equal(body.data[0]._id,task));
+  await write(employee.patch(own)).send({status:'Submitted',submission:'done'}).expect(409);
+  await write(employee.patch(own)).send({status:'In progress'}).expect(200);
+  await write(employee.patch(own)).send({status:'Submitted',submission:'done'}).expect(200);
+  await write(employee.patch(tasks+'/'+task)).send({status:'Completed'}).expect(403);
+  await write(manager.patch(tasks+'/'+task)).send({status:'Completed'}).expect(200);
   await write(employee.post('/api/auth/change-password')).send({currentPassword:password,password:'DifferentPassword!123'}).expect(200);
   await employee.get('/api/auth/me').expect(401);
+  const login=(password:string)=>write(employee.post('/api/auth/login')).send({identifier:'employee@example.com',password});
+  await login('DifferentPassword!123').expect(200);
+  await write(employee.post(member+'/reset-password')).send({password}).expect(403);
+  await write(employee.delete(member)).expect(403);
+  await write(manager.delete(workers+'/'+second._id)).expect(404);
+  await write(manager.post(workers+'/'+second._id+'/reset-password')).send({password}).expect(404);
+  await write(manager.post(member+'/reset-password')).send({password}).expect(200);
+  await employee.get('/api/auth/me').expect(401);
+  await login('DifferentPassword!123').expect(401);
+  await login(password).expect(200);
+  await models.employeePayoutHistory.create({_id:worker._id,entries:old});
+  await write(manager.delete(member)).expect(200);
+  assert.equal(await models.users.exists({_id:worker._id}),null);
+  assert.equal(await models.employeeTasks.countDocuments({employeeId:worker._id}),0);
+  assert.equal(await models.employeePayoutHistory.findById(worker._id),null);
+  assert.equal(await models.companyPayoutSettings.exists({'allocations.userId':worker._id}),null);
+  await employee.get('/api/auth/me').expect(401);
+  await login(password).expect(401);
+  await write(manager.patch('/api/admin/users/'+worker._id+'/status')).send({accountStatus:'active'}).expect(404);
+  await manager.get(workers).expect(200).expect(({body})=>assert.equal(body.data.length,0));
+  const input={fullName:'New Employee',email:'employee@example.com',mobileNumber:'9810000003',password,pages:[]};
+  const fresh=(await write(manager.post(workers)).send(input).expect(201)).body.data;
+  assert.notEqual(fresh._id,worker._id);
+  await write(manager.post(workers)).send(input).expect(409);
+  await models.users.updateOne({_id:fresh._id},{$set:{accountStatus:'suspended'}});
+  const {cleanRemovedEmployees}=await import('../src/account-deletion.js');
+  await cleanRemovedEmployees();
+  assert.ok(await models.users.exists({_id:fresh._id}));
+  await models.users.updateOne({_id:fresh._id},{$set:{employeeRemovedAt:new Date()}});
+  await cleanRemovedEmployees();
+  assert.equal(await models.users.exists({_id:fresh._id}),null);
+  const replacement=(await write(manager.post(workers)).send(input).expect(201)).body.data;
+  await write(manager.delete('/api/admin/users/'+replacement._id)).send({confirmEmail:input.email}).expect(200);
+  assert.equal(await models.users.exists({_id:replacement._id}),null);
 });

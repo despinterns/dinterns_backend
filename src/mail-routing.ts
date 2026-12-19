@@ -12,6 +12,7 @@ export const mailCategories={
   internships:'Internship approvals, offer letters and reminders',
   certificates:'Certificates and certificate updates',
   payments:'Payment confirmations',
+  companyPayouts:'Employee and co-founder payouts',
   coordinatorPayouts:'Coordinator payouts',
   info:'Admin Send Mail',
 } as const;

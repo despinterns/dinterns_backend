@@ -59,6 +59,7 @@ export function portfolioState(row:PortfolioTerm,now:Date){
 const optional=(max:number)=>string(0,max);
 export const credentialId=z.string().regex(/^DI\/(?:[A-Z0-9]{2,8}\/\d{6}|EXAM\/[A-F0-9]{16}|LAB\/[A-F0-9]{20})$/);
 export const httpsLink=z.url({protocol:/^https$/}).max(512).refine(value=>{
+  if(!URL.canParse(value))return false;
   const url=new URL(value);
   return !url.username&&!url.password&&!/[\u0000-\u0020\u007f]/.test(value)&&url.hostname.includes('.');
 },'Enter a valid HTTPS link');

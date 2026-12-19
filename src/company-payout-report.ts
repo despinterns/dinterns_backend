@@ -1,5 +1,5 @@
 import {z} from 'zod';
-import {string,oid} from './http.js';
+import {string,oid,email} from './http.js';
 import {audits,certificateDatePayments,coordinatorPayouts,examPayments,labPayments,payments,referralRewards,users} from './models.js';
 import {upiAddress} from './employees.js';
 
@@ -14,16 +14,24 @@ export function adjacentPayoutMonth(month:string,offsetMonths:1|-1){
   const [year,index]=month.split('-').map(Number);
   return new Date(Date.UTC(year,index-1+offsetMonths,1)).toISOString().slice(0,7);
 }
-export function payoutDate(month:string){return adjacentPayoutMonth(month,1)+'-03';}
-export function payoutWindow(month:string,today=indiaDate()){
-  return today>=payoutDate(month);
+export function monthlyPayDate(month:string,day:number){
+  const [year,index]=month.split('-').map(Number);
+  const last=new Date(Date.UTC(year,index,0)).getUTCDate();
+  return month+'-'+String(Math.min(day,last)).padStart(2,'0');
+}
+// A missed payout remains eligible on the next configured day, never before the sales month ends.
+export function nextPayDate(day:number,today=indiaDate(),salesMonth?:string){
+  let month=today.slice(0,7);
+  if(salesMonth&&salesMonth>=month)month=adjacentPayoutMonth(salesMonth,1);
+  const date=monthlyPayDate(month,day);
+  return date<today?monthlyPayDate(adjacentPayoutMonth(month,1),day):date;
 }
 
 const bps=z.number().int().min(0).max(10000);
 const allocation=z.object({
   id:z.string().uuid(),label:string(2,80),kind:z.enum(['founder','employee','maintenance','reserve']),
-  percentBps:bps,userId:oid.optional(),upiId:upiAddress.optional(),
-}).strict().refine(row=>row.kind==='employee'?!row.upiId:!row.userId&&(row.kind==='founder'||!row.upiId),
+  percentBps:bps,receiptEmail:email.optional(),userId:oid.optional(),upiId:upiAddress.optional(),
+}).strict().refine(row=>!row.receiptEmail||row.kind==='founder','Only founders need a receipt email').refine(row=>row.kind==='employee'?!row.upiId:!row.userId&&(row.kind==='founder'||!row.upiId),
   'Select an employee for a staff share or enter a UPI ID for a founder');
 export const payoutSettingsInput=z.object({revision:z.number().int().nonnegative(),taxBps:bps,gstBps:bps,
   allocations:z.array(allocation).min(2).max(60)}).strict().superRefine((value,ctx)=>{

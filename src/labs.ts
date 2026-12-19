@@ -109,6 +109,20 @@ studentLabs.get('/',async(req,res)=>{
   noStore(res);
   send(res,await studentView(await loadStudent(req.account._id)));
 });
+// The overview never needs project files, submissions, test cases or checkout details.
+studentLabs.get('/learning',async(req,res)=>{
+  noStore(res);
+  await requireVirtualLabsAvailable();
+  const {students}=await labStorage();
+  const row=await students.findById(req.account._id)
+    .select('active.finished active.definition.title active.definition.slug active.level awards.attemptId awards.domain awards.level awards.issuedAt')
+    .lean<LabStudent|null>();
+  const active=row?.active;
+  send(res,{
+    active:active&&!active.finished?{title:active.definition.title,slug:active.definition.slug,level:labLevels[active.level]}:null,
+    awards:row?.awards.filter(a=>a.level!=='senior')??[],
+  });
+});
 studentLabs.get('/awards',async(req,res)=>{
   noStore(res);
   send(res,await studentAwards(await loadStudent(req.account._id)));

@@ -67,12 +67,12 @@ async function remind(id:unknown,now:Date){
     const row=await enrollments.findOne({_id:id,...statusScope,deadlineAt:{$gt:now}});
     if(!row)return;
     const days=(indiaDay(row.deadlineAt).getTime()-indiaDay(now).getTime())/day;
-    if(days<0||days>2)return;
+    if(days<0||![0,1,2,7].includes(days))return;
     const notice=String(days);
     const claimed=await enrollments.updateOne({_id:id,deadlineAt:row.deadlineAt,deadlineNotices:{$ne:notice}},
       {$addToSet:{deadlineNotices:notice}},{timestamps:false});
     if(!claimed.modifiedCount)return;
-    const when=days===0?'today':days===1?'tomorrow':'in 2 days';
+    const when=days===0?'today':days===1?'tomorrow':'in '+days+' days';
     await queueMail(row.userId,'internships','Your internship deadline is '+when,{
       lines:['Your '+row.domainName+' internship deadline is '+dateTime(row.deadlineAt)+'.',
         'Submit your projects for free before the deadline to send them for admin review.'],
@@ -166,9 +166,23 @@ export async function runInternshipSweep(now:Date,stillAuthorized:(payment:Recor
   for(const row of due)await expireInternship(row._id,now);
   const today=indiaDay(now).getTime()-indiaOffset;
   const upcoming=await enrollments.find({...statusScope,deadlineAt:{$gt:now},
-    $or:[0,1,2].map(days=>({deadlineAt:{$gte:new Date(today+days*day),$lt:new Date(today+(days+1)*day)},deadlineNotices:{$ne:String(days)}})),
+    $or:[0,1,2,7].map(days=>({deadlineAt:{$gte:new Date(today+days*day),$lt:new Date(today+(days+1)*day)},deadlineNotices:{$ne:String(days)}})),
   }).sort({deadlineAt:1}).limit(batchSize).select('_id').lean();
   for(const row of upcoming)await remind(row._id,now);
+  // One follow-up per stage. Skip old accounts and recheck eligibility before queueing.
+  for(const [stage,notice,subject,body] of [
+    [stages.payment,'unlock','Your internship projects have been approved','You can now unlock your certificate from your internship tracker.'],
+    [stages.review,'feedback','Share your internship feedback','Complete your remaining reviews to access your letter of recommendation.'],
+  ] as const){
+    const filter={applicationStatus:'approved',internshipStatus:stage,submissionStatus:'approved',deadlineNotices:{$ne:notice},
+      certificatePaymentStatus:stage===stages.payment?{$ne:'paid'}:'paid',certificateStatus:{$ne:'revoked'},
+      updatedAt:{$lte:new Date(now.getTime()-2*day),$gt:new Date(now.getTime()-3*day)}};
+    const pending=await enrollments.find(filter).select('_id').limit(batchSize).lean();
+    for(const item of pending)await transaction(async()=>{
+      const row=await enrollments.findOneAndUpdate({...filter,_id:item._id},{$addToSet:{deadlineNotices:notice}},{timestamps:false});
+      if(row)await queueMail(row.userId,'internships',subject,{lines:[row.domainName+' internship',body],href:tracking(item._id),action:'Open internship tracker'});
+    });
+  }
   const expired=await enrollments.find({internshipStatus:stages.expired,reapplyUntil:{$lte:now}}).sort({reapplyUntil:1}).select('_id').limit(batchSize).lean();
   for(const row of expired){
     const unsettled=await payments.findOne({enrollmentId:row._id,gatewayOrderId:{$exists:true},amountInPaise:{$gt:0},status:{$in:['created','pending','failed']}}).lean();

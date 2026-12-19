@@ -11,6 +11,8 @@ const schema = z.object({
   PORTFOLIO_PURGE_MODE: z.enum(['dry-run','enabled']).default('dry-run'),
   PORTFOLIO_INTERNSHIP_REAPPLICATION: z.enum(['disabled','new-completion']).default('disabled'),
   PORTFOLIO_DB_BUDGET_BYTES: z.coerce.number().int().min(0).optional(),
+  ADMIN_FACTOR_KEY:z.string().min(32).or(z.literal('')).default(''),
+  LINKEDIN_CLIENT_ID:z.string().trim().default(''),LINKEDIN_CLIENT_SECRET:z.string().trim().default(''),
   JWT_SECRET: z.string().min(32),
   JWT_REFRESH_SECRET: z.string().min(32),
   JWT_ACCESS_EXPIRY: z.coerce.number().int().min(60).default(900),

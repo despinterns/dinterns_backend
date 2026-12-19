@@ -14,14 +14,25 @@ function collection(name: string, fields: ConstructorParameters<typeof Schema<Re
   }));
 }
 
+const studentDetails=new Schema({
+  college:String,course:String,courseYear:String,branch:String,github:String,linkedin:String,website:String,
+},{_id:false,strict:'throw'});
 export const users = collection('users', {
+  studentDetails:{type:studentDetails,select:false},
   fullName: String, email: {type:String,unique:true}, mobileNumber: {type:String,unique:true},
   passwordHash: {type:String,select:false}, role: {type:String,default:'student',enum:['student','coordinator','admin','employee']},
-  employeePages:{type:[String],default:undefined},employeeUpiId:String,
+  employeePages:{type:[String],default:undefined},employeeUpiId:String,employeeRemovedAt:Date,
   emailVerified: {type:Boolean,default:false}, mobileVerified: {type:Boolean,default:false},
   accountStatus: {type:String,default:'active',enum:['active','suspended']}, sessionVersion: {type:Number,default:0},
   internshipApplicationRevision:Number,officialTelegramClickedAt:Date,
 });
+export const employeeTasks=collection('employee_tasks',{
+  employeeId:Id,title:String,brief:String,priority:String,due:String,status:String,submission:String,feedback:String,
+  submittedAt:Date,completedAt:Date,
+});
+employeeTasks.schema.index({employeeId:1,createdAt:-1});
+export const adminFactors=collection('admin_factors',{_id:String,secret:String,recovery:String,last:Number,enabled:Boolean,expiresAt:{type:Date,expires:0}});
+export const linkedinStates=collection('linkedin_states',{_id:String,userId:Id,text:String,expiresAt:{type:Date,expires:0}});
 export const sessions = collection('sessions', {
   userId: {type:Id,index:true}, version:Number, expiresAt:{type:Date,expires:0},
 });
@@ -191,6 +202,7 @@ conversations.schema.index({userId:1,updatedAt:-1});
 export const messages = collection('messages',{conversationId:{type:Id,index:true},senderId:Id,senderRole:String,content:String});
 messages.schema.index({conversationId:1,_id:-1});
 export const notifications = collection('notifications',{userId:Id,title:String,body:String,href:String,readAt:Date,popup:Boolean});
+notifications.schema.index({userId:1,createdAt:-1,_id:-1});
 notifications.schema.index({userId:1,readAt:1,createdAt:-1});
 notifications.schema.index({userId:1,popup:1,readAt:1,createdAt:1,_id:1});
 notifications.schema.index({readAt:1,createdAt:1});
@@ -201,7 +213,7 @@ audits.schema.index({action:1,targetId:1,createdAt:1});
 export const adminSectionReads=collection('admin_section_reads',{adminId:Id,section:String,seenThrough:Date});
 adminSectionReads.schema.index({adminId:1,section:1},{unique:true});
 export const settings = collection('platform_settings',{key:{type:String,unique:true},signatory:String,siteVersion:String,reviewTime:String,referralRewardPaise:Number,showPublicReviews:Boolean,showPortfolios:Boolean,
-  showProgramReviews:Boolean,showReviewCount:Boolean,virtualLabsMaintenance:Boolean,coordinatorCommission:Mixed,adminActivitySince:Date});
+  showProgramReviews:Boolean,showReviewCount:Boolean,virtualLabsMaintenance:Boolean,maintenance:[String],coordinatorCommission:Mixed,adminActivitySince:Date});
 export const coordinatorApplications=collection('coordinator_applications',{
   userId:{type:Id,unique:true},fullName:String,email:String,mobileNumber:String,college:String,collegeKey:String,city:String,
   branch:String,year:String,motivation:String,linkedinProfile:String,promotionPlan:String,monthlySignups:Number,
@@ -241,6 +253,7 @@ export const promoRedemptions=collection('certificate_promo_redemptions',{
 });
 promoRedemptions.schema.index({promoId:1,userId:1},{unique:true});
 export const companyPayoutSettings=collection('company_payout_settings',{_id:String,managerId:Id,taxBps:Number,gstBps:Number,allocations:[Mixed],revision:Number});
+export const employeePayoutHistory=collection('employee_payout_history',{_id:String,entries:[Mixed]});
 export const companyPayoutMonths=collection('company_payout_months',{_id:String,report:Mixed,transfers:[Mixed],pdfUploadId:String,revision:Number});
 export const companyPayoutArchives=collection('company_payout_archives',{
   _id:String,report:Mixed,pdfUploadId:String,pdfAssetId:String,pdfDeletePending:Boolean,pdfDeletedAt:Date,closedAt:Date,

@@ -147,6 +147,9 @@ test('domain labs persist on the second database, enforce progression and preser
   assert.equal(state.awards[0].durationMinutes,220);
   assert.equal(state.awards[0].hours,220/60);
   assert.equal(state.awards[0].certificateId,undefined);
+  const learning=(await student.get(path+'/learning').expect(200)).body.data;
+  assert.equal(learning.awards[0].attemptId,attemptId);
+  assert.deepEqual(Object.keys(learning.active).sort(),['level','slug','title']);
   const juniorAwards=(await student.get(path+'/awards').expect(200)).body.data;
   assert.deepEqual(juniorAwards.map(({level,slug}:{level:string;slug:string})=>({level,slug})),[{level:'junior',slug:'frontend-development'}]);
   await other.get(path+'/awards/'+attemptId+'/pdf').expect(404);
