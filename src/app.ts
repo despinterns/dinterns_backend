@@ -64,6 +64,7 @@ export function createApp(){
     next();
   });
   app.use(['/api/student/virtual-labs','/api/admin/virtual-labs'],express.json({limit:'640kb'}));
+  app.use('/api/admin/notification-recipients/send',express.json({limit:'320kb'}));
   app.use(express.json({limit:'64kb'}),cookieParser());
   app.use('/api',maintenanceGate);
   app.use('/api/linkedin',auth,role('student','coordinator'),linkedin);

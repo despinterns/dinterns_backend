@@ -1,10 +1,11 @@
+import {recipientOptions,recipientsFor} from './recipients.js';
 import {randomBytes} from 'node:crypto';
 import {Router,type Request} from 'express';
 import {rateLimit} from 'express-rate-limit';
 import {config} from './config.js';
 import {z} from 'zod';
 import {users,notifications,conversations,messages,tickets,supportScreenshots,enrollments,announcements,domains,transaction} from './models.js';
-import {audit,candidateName,email,ensure,escaped,key,noStore,notify,oid,send,string} from './http.js';
+import {audit,candidateName,email,ensure,key,noStore,notify,oid,send,string} from './http.js';
 import {tracking} from './workflow.js';
 import {queueAddressMail,queueMail} from './email.js';
 import {canSupport} from './employees.js';
@@ -135,11 +136,25 @@ export async function replyTicket(req:Request){
 }
 supportRoutes.post('/tickets/:id/reply',async(req,res)=>send(res,await replyTicket(req),201));
 export const adminCommunication=Router();
-adminCommunication.get('/notification-recipients',async(req,res)=>{
-  const query=string(2,100).parse(req.query.q);
-  const match=new RegExp(escaped(query),'i');
-  const items=await users.find({accountStatus:'active',$or:[{fullName:match},{email:match}]}).select('fullName email').limit(20).lean();
-  send(res,{items});
+adminCommunication.get('/notification-recipients',recipientsFor('notification'));
+adminCommunication.get('/notification-recipients/options',async(_req,res)=>{
+  noStore(res);
+  send(res,await recipientOptions());
+});
+adminCommunication.post('/notification-recipients/send',async(req,res)=>{
+  const {userIds,title,body}=z.object({
+    userIds:z.array(oid).min(1).max(10000),title:string(1,150),body:string(1,4000),
+  }).strict().parse(req.body);
+  const ids=[...new Set(userIds.map(id=>id.toLowerCase()))];
+  await transaction(async()=>{
+    const count=await users.countDocuments({_id:{$in:ids},accountStatus:'active'});
+    ensure(count===ids.length,409,'Some accounts are no longer active. Refresh your selection and try again.');
+    for(let i=0;i<ids.length;i+=250){
+      await notifications.insertMany(ids.slice(i,i+250).map(userId=>({userId,title,body,popup:true})));
+    }
+    await audit(req.account._id,'notification.send',req.account._id,{recipients:ids.length});
+  });
+  send(res,{recipients:ids.length},201);
 });
 adminCommunication.get('/support/tickets/:id',async(req,res)=>{
   noStore(res);

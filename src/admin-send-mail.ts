@@ -1,13 +1,12 @@
 import {formatAdminMessage} from './admin-mail-format.js';
 import {Router} from 'express';
-import {Types,type PipelineStage} from 'mongoose';
+import {recipientOptions,recipientsFor} from './recipients.js';
 import {z} from 'zod';
 import {config} from './config.js';
 import {sendMail,sendMailBatch} from './email.js';
 import {mailRouteAvailable} from './mail-routing.js';
-import {date,duplicate,email,ensure,escaped,key,noStore,oid,send,string} from './http.js';
-import {adminMailTemplates,domains,enrollments,examAttempts,users} from './models.js';
-import {internshipProgress,progressStages} from './admin-internship-progress.js';
+import {duplicate,email,ensure,escaped,key,noStore,oid,send,string} from './http.js';
+import {adminMailTemplates,enrollments,examAttempts,users} from './models.js';
 import {stages} from './workflow.js';
 
 export const adminSendMail=Router();
@@ -24,57 +23,11 @@ const draftFields=z.object({
   message:string(1,5000),
 });
 const templateFields=draftFields.extend({name:string(1,80)}).strict();
-const recipientFilters=z.object({
-  all:z.literal('1').optional(),q:string(0,100).default(''),page:z.coerce.number().int().min(1).max(10000).default(1),
-  from:date.optional(),to:date.optional(),domain:oid.optional(),
-  progress:z.string().refine(value=>Object.hasOwn(progressStages,value),'Invalid internship progress').optional(),
-}).strict();
-const indiaOffset=330*60_000;
-
 adminSendMail.get('/options',async(_req,res)=>{
-  const [domainOptions,mailConfigured]=await Promise.all([
-    domains.find().select('domainName').sort({domainName:1,_id:1}).lean(),mailRouteAvailable('info'),
-  ]);
-  send(res,{domains:domainOptions,progress:Object.entries(progressStages).map(([value,label])=>({value,label})),
-    mailConfigured,aiConfigured:Boolean(config.GEMINI_API_KEY)});
+  const [options,mailConfigured]=await Promise.all([recipientOptions(),mailRouteAvailable('info')]);
+  send(res,{...options,mailConfigured,aiConfigured:Boolean(config.GEMINI_API_KEY)});
 });
-
-adminSendMail.get('/recipients',async(req,res)=>{
-  const {all,q,page,from,to,domain,progress}=recipientFilters.parse(req.query);
-  ensure(!from||!to||from<=to,400,'The signup start date must be before the end date');
-  const filter:Record<string,unknown>={email:{$regex:/^[^\s@]+@[^\s@]+\.[^\s@]+$/}};
-  if(q){
-    const pattern=new RegExp(escaped(q),'i');
-    filter.$or=[{fullName:pattern},{email:pattern}];
-  }
-  if(from||to)filter.createdAt={
-    ...(from?{$gte:new Date(from.getTime()-indiaOffset)}:{}),
-    ...(to?{$lt:new Date(to.getTime()+86_400_000-indiaOffset)}:{}),
-  };
-  const limit=20,offset=(page-1)*limit;
-  const pipeline:PipelineStage[]=[{$match:filter}];
-  if(domain||progress){
-    const matching:PipelineStage.Lookup['$lookup']['pipeline']=[
-      ...(domain?[{$match:{domainId:new Types.ObjectId(domain)}}]:[]),
-      ...(progress?[{$match:{$expr:{$eq:[internshipProgress(),progress]}}}]:[]),
-      {$limit:1},{$project:{_id:1}},
-    ];
-    pipeline.push({$lookup:{from:enrollments.collection.name,localField:'_id',foreignField:'userId',pipeline:matching,as:'matched'}},
-      {$match:{'matched.0':{$exists:true}}});
-  }
-  if(all){
-    const rows=await users.aggregate<{email:string}>([...pipeline,{$project:{_id:0,email:1}}]);
-    send(res,rows.map(row=>row.email));
-    return;
-  }
-  const [result]=await users.aggregate<{items:{email:string;fullName:string}[];count:{total:number}[]}>([
-    ...pipeline,{$facet:{
-      items:[{$sort:{createdAt:-1,_id:-1}},{$skip:offset},{$limit:limit},{$project:{_id:0,email:1,fullName:1}}],
-      count:[{$count:'total'}],
-    }},
-  ]);
-  send(res,{items:result.items,total:result.count[0]?.total??0,page,limit});
-});
+adminSendMail.get('/recipients',recipientsFor('mail'));
 
 adminSendMail.get('/templates',async(_req,res)=>{
   send(res,await adminMailTemplates.find().select('name subject message').sort({nameKey:1}).lean());

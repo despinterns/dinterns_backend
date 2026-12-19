@@ -27,6 +27,27 @@ test('admin controls, opt-in authenticator, isolated sharing and reminder dedupl
     const login=(agent:typeof admin,role:string,factor?:string)=>write(agent.post('/api/auth/login')).send({identifier:role+'@example.com',password,factor});
     await login(admin,'admin').expect(200);
     await login(student,'student').expect(200);
+    const picker='/api/admin/notification-recipients';
+    await student.get(picker).expect(403);
+    await admin.get(picker+'/options').expect(200).expect(({body})=>assert.ok(body.data.progress.length));
+    await admin.get(picker+'?role=student&q=demo').expect(200).expect(({body})=>{
+      assert.equal(body.data.total,1);
+      assert.equal(body.data.items[0]._id,String(owner._id));
+    });
+    await admin.get('/api/admin/send-mail/recipients?role=admin&all=1').expect(200)
+      .expect(({body})=>assert.deepEqual(body.data,['admin@example.com']));
+    const member=await create('coordinator','+919876540003');
+    await admin.get(picker+'?role=coordinator&all=1').expect(200)
+      .expect(({body})=>assert.deepEqual(body.data,[{email:member.email,_id:String(member._id)}]));
+    await admin.get(picker+'?role=student&progress=tasks-due').expect(200).expect(({body})=>assert.equal(body.data.total,0));
+    const notice={title:'Selective notice',body:'Hello',userIds:[owner._id,member._id,member._id]};
+    await write(student.post(picker+'/send')).send(notice).expect(403);
+    await write(admin.post(picker+'/send')).send(notice).expect(201).expect(({body})=>assert.equal(body.data.recipients,2));
+    await models.users.updateOne({_id:member._id},{accountStatus:'suspended'});
+    await admin.get(picker+'?role=coordinator&all=1').expect(200).expect(({body})=>assert.deepEqual(body.data,[]));
+    await write(admin.post(picker+'/send')).send(notice).expect(409);
+    const delivered=await models.notifications.find({title:notice.title,popup:true}).lean();
+    assert.deepEqual(delivered.map(row=>String(row.userId)).sort(),[String(owner._id),String(member._id)].sort());
     const control='/api/admin/operations',security='/api/admin/security';
     await student.get(control+'/health').expect(403);
     await student.get(security).expect(403);
