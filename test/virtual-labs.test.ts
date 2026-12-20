@@ -75,6 +75,7 @@ test('domain labs persist on the second database, enforce progression and preser
 
   let state=(await write(student.post(path+'/start')).send({slug:'frontend-development'}).expect(201)).body.data;
   const attemptId=state.active._id,attemptPath=path+'/'+attemptId;
+  await api.get(path+'/catalogue').expect(401);
   await api.get(path+'/awards').expect(401);
   assert.deepEqual((await student.get(path+'/awards').expect(200)).body.data,[]);
   const studentsPath='/api/admin/virtual-labs/'+frontend._id+'/students';
@@ -140,6 +141,11 @@ test('domain labs persist on the second database, enforce progression and preser
   state=await approve();
   assert.equal(state.active.level,2);
   assert.equal(state.active.locked,true);
+  const catalogueProgress=(await student.get(path+'/catalogue').expect(200)).body.data;
+  assert.equal(catalogueProgress.active.locked,true);
+  assert.equal(catalogueProgress.active.amount,4900);
+  assert.equal(catalogueProgress.awards[0].level,'junior');
+  assert.ok(!('draft' in catalogueProgress.active));
   assert.equal(state.active.task,null);
   assert.equal(state.active.draft,null);
   await student.get(path+'/awards/'+attemptId+'/pdf').expect('Content-Type',/application\/pdf/).expect(200);
@@ -163,6 +169,7 @@ test('domain labs persist on the second database, enforce progression and preser
   await write(student.post('/api/payments/virtual-lab/order')).send({labAttemptId:attemptId,promoCode:'LABFREE'}).expect(200);
   state=(await student.get(path)).body.data;
   assert.equal(state.active.locked,false);
+  assert.equal((await student.get(path+'/catalogue').expect(200)).body.data.active.locked,false);
   assert.ok(state.active.task);
   const senior=(await admin.get(studentsPath+'?level=2').expect(200)).body.data.items[0];
   assert.equal(senior.payment.status,'paid');

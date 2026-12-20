@@ -124,6 +124,21 @@ studentLabs.get('/learning',async(req,res)=>{
     awards:row?.awards.filter(a=>a.level!=='senior')??[],
   });
 });
+studentLabs.get('/catalogue',async(req,res)=>{
+  noStore(res);
+  await requireVirtualLabsAvailable();
+  const row=await loadStudent(req.account._id);
+  const active=row?.active;
+  const payment=active?.level===2&&!active.finished?await labPayments.findOne({
+    userId:req.account._id,labAttemptId:active._id,testMode:paymentTestMode(),
+  }).select('status amountInPaise').lean():null;
+  send(res,{awards:await studentAwards(row),active:active?{
+    slug:active.definition.slug,level:active.level,finished:active.finished,
+    review:active.submissions[active.level]?.status,
+    locked:active.level===2&&!active.finished&&payment?.status!=='paid',
+    paymentStatus:payment?.status,amount:payment?.amountInPaise??labFee,
+  }:null});
+});
 studentLabs.get('/awards',async(req,res)=>{
   noStore(res);
   send(res,await studentAwards(await loadStudent(req.account._id)));

@@ -531,15 +531,18 @@ admin.get('/dashboard',async(req,res)=>{
   const submitted=inReportingMonth(range,'submittedAt','createdAt');
   const format=range?'%Y-%m-%d':'%Y-%m';
   const [registered,allDomains,activeDomains,allApplications,pendingApplications,approvedApplications,rejectedApplications,activeInterns,pendingSubmissions,completedInternships,pendingSupport,ratings,
-    registrations,applications,popularity,examPopularity,approval,paymentSummary,certificateSummary]=await Promise.all([
+    registrations,applications,monthlyUsers,dailyApplications,activeSeries,popularity,examPopularity,approval,paymentSummary,certificateSummary]=await Promise.all([
     users.countDocuments(created),domains.countDocuments(created),domains.countDocuments({status:'active',...created}),enrollments.countDocuments(applied),
     enrollments.countDocuments({applicationStatus:'pending',...applied}),enrollments.countDocuments({applicationStatus:'approved',...applied}),
     enrollments.countDocuments({applicationStatus:'rejected',...applied}),enrollments.countDocuments({...activeInternshipFilter(),...admitted}),
     submissions.countDocuments({status:'pending',...submitted}),enrollments.countDocuments({internshipStatus:stages.complete,...completed}),
     tickets.countDocuments({...pendingSupportFilter,...created}),reviews.aggregate([{$match:created},{$group:{_id:null,value:{$avg:'$rating'}}}]),
-    series(users,'$createdAt','%Y-%m-%d',created,range?31:30),series(enrollments,range?applicationDateExpression:'$createdAt',format,applied,range?31:30),
+    series(users,'$createdAt','%Y-%m-%d',created,range?31:90),series(enrollments,applicationDateExpression,format,applied,range?31:30),
+    range?null:series(users,'$createdAt',format),
+    range?null:series(enrollments,applicationDateExpression,'%Y-%m-%d',{},90),
+    series(enrollments,{$ifNull:['$approvedAt','$createdAt']},format,{...activeInternshipFilter(),...admitted},31),
     domains.aggregate([...applicantCounts(applied),{$match:{applicantCount:{$gt:0}}},{$sort:{applicantCount:-1,domainName:1,_id:1}},{$limit:12},
-      {$project:{_id:'$domainCode',value:'$applicantCount'}}]),
+      {$project:{_id:'$domainCode',label:'$domainName',value:'$applicantCount'}}]),
     examinations.aggregate([{$match:{status:'published'}},...examTakerCounts(inReportingMonth(range,'submittedAt')),{$match:{examTakerCount:{$gt:0}}},{$sort:{examTakerCount:-1,name:1,_id:1}},{$limit:12},
       {$project:{_id:1,label:'$name',value:'$examTakerCount'}}]),
     enrollments.aggregate([{$match:applied},{$group:{_id:'$applicationStatus',value:{$sum:1}}}]),
@@ -555,7 +558,7 @@ admin.get('/dashboard',async(req,res)=>{
     ['successful-payments',totals?.count??0],['revenue',(totals?.paise??0)/100],
     ['support',pendingSupport],['rating',ratings[0]?.value??0],
   ] as const;
-  send(res,{paymentMode:mode,month,stats:stats.map(([id,value])=>({id,label:dashboardCards[id][0],value,canView:canViewDashboardDetails(req,id)})),charts:{
+  send(res,{paymentMode:mode,month,trends:{users:monthlyUsers??registrations,applications:dailyApplications??applications,active:activeSeries},stats:stats.map(([id,value])=>({id,label:dashboardCards[id][0],value,canView:canViewDashboardDetails(req,id)})),charts:{
     'Daily registrations':registrations,[range?'Daily applications':'Monthly applications']:applications,
     'Domain popularity':popularity,'Exam popularity':examPopularity,'Application decisions':approval,
     'Certificates issued':certificate?.monthly??[],[range?'Daily revenue (₹)':'Monthly revenue (₹)']:(payment?.monthly??[]).map(row=>({...row,value:row.value/100})),

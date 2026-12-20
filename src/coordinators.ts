@@ -300,6 +300,9 @@ adminCoordinators.post('/:id/review',async(req,res)=>{
       const row=await coordinatorApplications.findOne({_id:key(req),status:'pending'});
       ensure(row,409,'This coordinator application is no longer pending');
       if(input.decision==='approved'){
+        const occupied=await coordinatorApplications.find({collegeKey:row.collegeKey,status:'approved'}).select('collegeSlot').limit(2).lean();
+        ensure(occupied.length<2,409,'This college already has two approved coordinators');
+        row.collegeSlot=occupied.some(item=>item.collegeSlot!==2)?2:undefined;
         const changed=await users.updateOne({_id:row.userId,role:'student',accountStatus:'active'},{$set:{role:'coordinator'}});
         ensure(changed.modifiedCount,409,'Only an active student can be approved');
         await portfolios.updateOne({userId:row.userId},{$inc:{revision:1}});
@@ -316,7 +319,7 @@ adminCoordinators.post('/:id/review',async(req,res)=>{
       await audit(req.account._id,'coordinator.'+input.decision,row._id,{feedback:input.feedback});
     });
   }catch(error){
-    if(duplicate(error,'collegeKey'))ensure(false,409,'This college already has an approved coordinator');
+    if(duplicate(error,'collegeKey'))ensure(false,409,'Another application just took this college slot. Refresh and try again.');
     throw error;
   }
   send(res,{status:input.decision});

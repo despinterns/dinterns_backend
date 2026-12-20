@@ -215,14 +215,24 @@ adminSectionReads.schema.index({adminId:1,section:1},{unique:true});
 export const settings = collection('platform_settings',{key:{type:String,unique:true},signatory:String,siteVersion:String,reviewTime:String,referralRewardPaise:Number,showPublicReviews:Boolean,showPortfolios:Boolean,
   showProgramReviews:Boolean,showReviewCount:Boolean,virtualLabsMaintenance:Boolean,maintenance:[String],coordinatorCommission:Mixed,adminActivitySince:Date});
 export const coordinatorApplications=collection('coordinator_applications',{
-  userId:{type:Id,unique:true},fullName:String,email:String,mobileNumber:String,college:String,collegeKey:String,city:String,
+  userId:{type:Id,unique:true},fullName:String,email:String,mobileNumber:String,college:String,collegeKey:String,collegeSlot:{type:Number,enum:[2]},city:String,
   branch:String,year:String,motivation:String,linkedinProfile:String,promotionPlan:String,monthlySignups:Number,
   weeklyHours:Number,outreachSample:String,leadershipExperience:String,status:{type:String,index:true},feedback:String,reviewedBy:Id,reviewedAt:Date,
   termEndsAt:Date,reapplyUntil:Date,inviteCode:{type:String,unique:true,sparse:true},revision:Number,upiId:String,policyAcceptedAt:Date,telegramClickedAt:Date,
 });
 coordinatorApplications.schema.index({status:1,termEndsAt:1});
 coordinatorApplications.schema.index({status:1,reapplyUntil:1});
-coordinatorApplications.schema.index({collegeKey:1},{unique:true,partialFilterExpression:{status:'approved'}});
+// Existing approvals occupy the first (missing) slot. Only the second uses a number.
+coordinatorApplications.schema.index({collegeKey:1,collegeSlot:1},{unique:true,partialFilterExpression:{status:'approved'}});
+export async function prepareCoordinatorSlots(){
+  const collection=coordinatorApplications.collection;
+  const indexes=await collection.indexes();
+  if(!indexes.some(i=>i.name==='collegeKey_1'&&i.unique))return;
+  // Retire the old constraint only after the replacement index exists.
+  await collection.createIndex({collegeKey:1,collegeSlot:1},{unique:true,partialFilterExpression:{status:'approved'}});
+  try{await collection.dropIndex('collegeKey_1');}
+  catch(error){if((error as {code?:number}).code!==27)throw error;}
+}
 
 export const referrals=collection('coordinator_referrals',{
   userId:{type:Id,unique:true},coordinatorId:{type:Id,index:true},revision:Number,

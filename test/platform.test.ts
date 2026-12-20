@@ -1783,6 +1783,9 @@ test('admin overview month filter shares IST boundaries across cards, charts and
   const base='/api/admin/dashboard';
   const summary=(await admin.get(base+'?month=2004-03&paymentMode=live').expect(200)).body.data;
   const counts=Object.fromEntries(summary.stats.map(({id,value}:{id:string;value:number})=>[id,value]));
+  assert.deepEqual(summary.trends.applications,[{_id:'2004-03-01',value:1}]);
+  assert.deepEqual(summary.trends.users,summary.charts['Daily registrations']);
+  assert.deepEqual(summary.trends.active,[]);
   assert.equal(counts.applications,1);
   assert.equal(counts['approved-applications'],1);
   assert.equal(counts['successful-payments'],1);
@@ -1797,6 +1800,26 @@ test('admin overview month filter shares IST boundaries across cards, charts and
   assert.deepEqual(testDetails.map(({id}:{id:string})=>id),[String(testPayment._id)]);
   const all=(await admin.get(base+'?month=all').expect(200)).body.data;
   assert.equal(all.month,'all');
+  assert.ok(all.trends.applications.some((row:{_id:string})=>row._id==='2004-03-01'));
+  assert.ok(all.trends.users.every((row:{_id:string})=>/^\d{4}-\d{2}$/.test(row._id)));
   assert.ok(all.stats.find(({id}:{id:string})=>id==='applications').value>counts.applications);
   await admin.get(base+'?month=2004-13').expect(400);
+});
+
+test('college approvals allow two slots and reuse a released first slot',async()=>{
+  const collection=models.coordinatorApplications.collection;
+  await collection.createIndex({collegeKey:1},{unique:true,partialFilterExpression:{status:'approved'}});
+  await models.prepareCoordinatorSlots();
+  await models.prepareCoordinatorSlots();
+  assert.equal((await collection.indexes()).some(i=>i.name==='collegeKey_1'),false);
+  const people=await models.users.create([1,2,3].map(n=>({fullName:'College applicant '+n,email:'slots'+n+'@example.com',mobileNumber:'+91981234600'+n,passwordHash:'fixture'})));
+  const rows=await models.coordinatorApplications.create(people.map(person=>({userId:person._id,college:'Same College',collegeKey:'same college',status:'pending'})));
+  const approve=(n:number)=>write(admin.post('/api/admin/coordinators/'+rows[n]._id+'/review')).send({decision:'approved'});
+  await approve(0).expect(200);
+  await approve(1).expect(200);
+  await approve(2).expect(409);
+  assert.equal((await models.users.findById(people[2]._id))?.role,'student');
+  await write(admin.post('/api/admin/coordinators/'+rows[0]._id+'/remove')).send({reason:'Term ended'}).expect(200);
+  await approve(2).expect(200);
+  assert.equal(await models.coordinatorApplications.countDocuments({collegeKey:'same college',status:'approved'}),2);
 });
