@@ -9,6 +9,7 @@ import {labPayments,users} from './models.js';
 import {apiRequest,apiRoutes,assignmentHandoff,files,labDefinition,labFee,labLevels,oldLabSeeds,parseApi,simulateRequest,slug,type LabFiles} from './lab-curriculum.js';
 import {labStorage,requireVirtualLabsAvailable,virtualLabsUnderMaintenance,type LabAttempt,type LabStudent,type LabSubmission} from './lab-storage.js';
 import {labCertificatePdf,servePdf} from './documents.js';
+import {previousAndroidLab} from './lab-native-curriculum.js';
 import {runLabProgram} from './lab-runner.js';
 import {pythonLabFrame} from './lab-python-frame.js';
 import {attemptAwardMinutes,labDurationMinutes,labDurationFields,resolveLabAwardMinutes,syncLabCertificate} from './lab-certificates.js';
@@ -65,7 +66,7 @@ async function studentView(row:LabStudent|null){
   const payment=active.level===2?await labPayments.findOne({userId:row._id,labAttemptId:active._id,testMode:paymentTestMode()}).select('status amountInPaise originalAmountInPaise promoCode').lean():null;
   const locked=active.level===2&&payment?.status!=='paid';
   const task=definition.tasks[active.level];
-  const browserChecks=definition.toolchain==='python'&&!config.LAB_RUNNER_ENABLED?
+  const browserChecks=definition.intro!==previousAndroidLab.intro&&['python','c','cpp','java','kotlin'].includes(definition.toolchain??'')&&!config.LAB_RUNNER_ENABLED?
     task.checks.flatMap(check=>check.kind==='program'&&check.expected!==undefined?
       [{label:check.label,stdin:check.stdin,expected:check.expected}]:[]):undefined;
   const visibleSubmissions=Object.entries(submissions).flatMap(([level,entry])=>entry?
@@ -137,8 +138,7 @@ studentLabs.post('/start',async(req,res)=>{
   if(row?.active){
     ensure(String(row.active._id)===input.replaceAttemptId,409,'Confirm that you want to delete your current lab workspace');
     ensure(!row.active.checkoutLease||row.active.checkoutLease.until<=new Date(),409,'Wait for your Senior checkout before switching labs');
-    const checkout=await labPayments.findOne({labAttemptId:row.active._id,userId:studentId,testMode:paymentTestMode()}).select('status gatewayOrderId').lean();
-    ensure(!checkout?.gatewayOrderId||!['created','pending'].includes(checkout.status),409,'Check the status of your Senior payment before switching labs');
+    // Orders stay tied to the old attempt. Only an in-flight checkout write holds the switch lock.
   }else ensure(!input.replaceAttemptId,409,'Refresh the lab catalogue and try again');
   const record=await definitions.findOne({slug:input.slug,published:true}).lean();
   ensure(record,404,'This lab is unavailable');

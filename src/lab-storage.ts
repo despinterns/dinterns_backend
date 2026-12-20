@@ -1,8 +1,9 @@
+import {previousAndroidLab} from './lab-native-curriculum.js';
 import mongoose,{Schema} from 'mongoose';
 import {randomUUID} from 'node:crypto';
 import {config} from './config.js';
 import {ensure} from './http.js';
-import {initialLabs,oldLabSeeds,type LabDefinition,type LabFiles} from './lab-curriculum.js';
+import {initialLabs,oldLabSeeds,labDefinition,type LabDefinition,type LabFiles} from './lab-curriculum.js';
 import {settings} from './models.js';
 
 export async function virtualLabsUnderMaintenance(){
@@ -47,6 +48,16 @@ async function connect(){
         update:{$set:{definition},$inc:{revision:1}}}}]:[];
     });
     if(upgrades.length)await definitions.bulkWrite(upgrades,{ordered:false});
+    // Keep the original slug, visibility and active attempts. Only upgrade stock templates.
+    const kotlin=initialLabs.find(item=>item.slug==='android-development');
+    if(kotlin){
+      const previous=labDefinition.parse(previousAndroidLab);
+      for(const published of [true,false]){
+        await definitions.updateOne({slug:kotlin.slug,published,
+          ...Object.fromEntries(Object.entries({...previous,published}).map(([key,value])=>['definition.'+key,value])),
+        },{$set:{definition:{...kotlin,published}},$inc:{revision:1}});
+      }
+    }
     return {definitions,students};
   }catch(error){await connection.close().catch(()=>{});throw error;}
 }

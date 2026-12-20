@@ -363,7 +363,7 @@ async function settleLabPayment(row:LocalPayment,result:GatewayPayment,eventId:s
       await labPayments.updateOne({_id:row._id},{$set:{status:'paid',verifiedAt:new Date(),gatewayOrderId:result.order_id,gatewayPaymentId:result.id}});
       if(result.amount>0)await creditReferral({...current.toObject(),refundAmount:Math.max(refundAmount,current.refundAmount??0)},'virtual-lab');
       await paymentEmail(row,result,'Senior Developer access for '+row.domainName,'/student/virtual-labs');
-      await notify(row.userId,'Senior Developer unlocked','Open your Virtual Lab workspace to continue.','/student/virtual-labs');
+      await notify(row.userId,'Senior payment confirmed','Payment received for '+row.domainName+'. If you switched labs before confirmation, contact support with your payment reference.','/student/virtual-labs');
       await audit(actorId??row.userId,'lab.payment',row._id,{gatewayPaymentId:result.id});
     });
   }catch(error){if(!duplicate(error,'eventId'))throw error;}

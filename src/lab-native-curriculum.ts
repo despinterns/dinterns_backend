@@ -7,7 +7,7 @@ type Course=[slug:string,title:string,toolchain:LabToolchain,manager:string,summ
 const python='# Read problem input from stdin. Print only the requested result.\nimport sys\n\ndef main():\n    data = sys.stdin.read()\n    # Implement the current assignment here.\n\nif __name__ == "__main__":\n    main()\n';
 const maya='Maya Rao', kabir='Kabir Shah', isha='Isha Mehta';
 const courses:Course[]=[
-  ['c-programming','C Programming','c',kabir,'Use GCC and C17 to build a bounded dispatch queue for a warehouse.',
+  ['c-programming','C Programming','c',kabir,'Use C17 to build a bounded dispatch queue for a warehouse.',
     'The late truck arrives in an hour. Dispatch is still counting parcels on paper. Build the intake program, then keep the queue accurate when parcels are loaded and new batches arrive.',
     '#include <stdio.h>\n#include <stdlib.h>\n\nint main(void) {\n    /* Parse the current assignment input and print the result. */\n    return 0;\n}\n',[
     ['Validate parcel weights','Start with the weigh station records before we wire up the loading queue.',[
@@ -23,7 +23,7 @@ const courses:Course[]=[
       'Append every weight only if all are valid and the entire batch fits. Failed batches make no changes. Keep TAKE output compatible.',
       'Test rejection for invalid values and overcapacity, then test a valid batch after removing a parcel.'],[['5\nADD 7\nBATCH 2 4 -1\nBATCH 3 1 2 3\nTAKE\nTAKE\n','7\nEMPTY'],['3\nBATCH 2 9 8\nTAKE\nTAKE\n','9\n8']]],
   ]],
-  ['cpp-programming','C++ Programming','cpp',kabir,'Compile C++17 with G++ and use standard collections to schedule campus equipment.',
+  ['cpp-programming','C++ Programming','cpp',kabir,'Compile C++17 and use standard collections to schedule campus equipment.',
     'The theatre opens tomorrow and two clubs were promised the same kit. Build a booking scheduler the coordinator can reproduce from a clean export.',
     '#include <iostream>\n#include <vector>\n#include <algorithm>\n\nint main() {\n    // Read requests from std::cin and print the requested result.\n}\n',[
     ['Model and sort requests','Make the raw bookings readable before deciding which are accepted.',[
@@ -70,21 +70,21 @@ const courses:Course[]=[
       'After the commands print AUDIT <successful count>, then OPEN <space-separated sorted IDs> or OPEN NONE.',
       'Verify re-lending after a valid return and that rejected operations do not affect the audit.'],[['2\nL1 L2\n4\nCHECKOUT L2\nCHECKOUT L1\nCHECKOUT X\nRETURN L2\n','OK\nOK\nREJECTED\nOK\nAUDIT 3\nOPEN L1']]],
   ]],
-  ['android-development','Android Development','kotlin',maya,'Compile Kotlin/JVM and test the state logic used by an Android reading app.',
-    'The library wants a reading app that remembers where someone left off. The Android team needs the ViewModel-style state rules ready before connecting the screens.',
-    'data class Book(val id: String, val title: String)\n\nfun main() {\n    val input = System.\u0060in\u0060.bufferedReader()\n    // Implement the current reading-app state transitions.\n}\n',[
-    ['Implement list and detail state','The screen team needs predictable transitions for opening a book and going back.',[
-      'Read N, followed by N rows of id and one-word title. Read Q and Q commands OPEN id or BACK.',
-      'For a valid OPEN print DETAIL <title> and for BACK print LIST. An unknown ID prints MISSING.',
-      'Represent screens with a sealed class or enum and keep the transition logic outside the input loop.'],[['2\na Stories\nb Poems\n4\nOPEN a\nBACK\nOPEN X\nOPEN b\n','DETAIL Stories\nLIST\nMISSING\nDETAIL Poems']]],
-    ['Keep progress independent by book','The reader can switch between books. The app must restore each book’s own progress.',[
-      'Read N known IDs, Q, then Q SET id percent or GET id commands.',
-      'Clamp saved progress to 0–100. For GET print the stored value or 0. Unknown IDs print MISSING for either command; valid SET has no output.',
-      'Test two books independently, repeated updates and both clamp boundaries.'],[['2\na b\n5\nSET a 125\nGET a\nGET b\nSET b -5\nGET b\n','100\n0\n0']]],
-    ['Restore progress after a state rebuild','Before connecting Android screens, prove that reading progress survives an app recreation.',[
-      'Extend the earlier commands with SAVE and RESTORE. SAVE snapshots current progress. RESTORE replaces current progress with that snapshot, or an empty map if never saved.',
-      'GET retains its previous output. SAVE and RESTORE have no output. Keep snapshots copied so later edits do not alter them.',
-      'Test several edits after SAVE and check RESTORE returns the older values.'],[['2\na b\n7\nSET a 20\nSAVE\nSET a 90\nSET b 30\nRESTORE\nGET a\nGET b\n','20\n0']]],
+  ['android-development','Basic Kotlin Programming','kotlin',maya,'Practise console input, decisions, loops and functions in Kotlin.',
+    'Our campus reading club needs a simple console tool for its weekly challenge. Start with one reader, then help the team summarise a whole week and recognise readers who reached their goal.',
+    'fun main() {\n    val pages = readln().toInt()\n    // Use println to display the requested result.\n}\n',[
+    ['Check a reading goal','Our first reader wants to know if they reached 20 pages today.',[
+      'Read one non-negative page count with readln().toInt().',
+      'Use if and else with braces. Print GOAL for 20 or more pages and KEEP READING otherwise.',
+      'Use println with no prompt. Check 19, 20 and 21 pages.'],[['19\n','KEEP READING'],['20\n','GOAL'],['21\n','GOAL']]],
+    ['Count pages across days','We need a weekly summary that also works for shorter reading challenges.',[
+      'Read the number of days first, then one page count per line. Replace the starter input with the day count.',
+      'Start a total at zero. In repeat(days) { ... } read one integer at a time and add it to the total.',
+      'Print just the total. A challenge with no days should print 0.'],[['3\n10\n20\n5\n','35'],['0\n','0'],['1\n42\n','42']]],
+    ['Build a challenge report','The club wants to count successful days as well as total pages.',[
+      'Read a daily target, then the number of days, then one page count per day. Each number is on a separate line.',
+      'Write fun reached(pages: Int, target: Int): Boolean with a return statement. Count days that reach or exceed the target.',
+      'Print total pages on the first line and successful day count on the next. Use one statement per line.'],[['20\n3\n20\n10\n25\n','55\n2'],['10\n0\n','0\n0'],['5\n2\n1\n4\n','5\n0']]],
   ]],
   ['artificial-intelligence','Artificial Intelligence','python',isha,'Build and evaluate an explainable Python ticket-triage system using fictional requests.',
     'The support team wants a triage assistant it can explain to a human reviewer. Build a deterministic baseline, add an abstention policy, then evaluate its mistakes.',python,[
@@ -239,3 +239,21 @@ function createLab([slug,title,toolchain,manager,summary,intro,program,phases]:C
 }
 
 export const nativeLabs=courses.map(createLab);
+
+// Exact previous seed for upgrading untouched catalogues only.
+export const previousAndroidLab=createLab(['android-development','Android Development','kotlin',maya,'Compile Kotlin/JVM and test the state logic used by an Android reading app.',
+    'The library wants a reading app that remembers where someone left off. The Android team needs the ViewModel-style state rules ready before connecting the screens.',
+    'data class Book(val id: String, val title: String)\n\nfun main() {\n    val input = System.\u0060in\u0060.bufferedReader()\n    // Implement the current reading-app state transitions.\n}\n',[
+    ['Implement list and detail state','The screen team needs predictable transitions for opening a book and going back.',[
+      'Read N, followed by N rows of id and one-word title. Read Q and Q commands OPEN id or BACK.',
+      'For a valid OPEN print DETAIL <title> and for BACK print LIST. An unknown ID prints MISSING.',
+      'Represent screens with a sealed class or enum and keep the transition logic outside the input loop.'],[['2\na Stories\nb Poems\n4\nOPEN a\nBACK\nOPEN X\nOPEN b\n','DETAIL Stories\nLIST\nMISSING\nDETAIL Poems']]],
+    ['Keep progress independent by book','The reader can switch between books. The app must restore each book’s own progress.',[
+      'Read N known IDs, Q, then Q SET id percent or GET id commands.',
+      'Clamp saved progress to 0–100. For GET print the stored value or 0. Unknown IDs print MISSING for either command; valid SET has no output.',
+      'Test two books independently, repeated updates and both clamp boundaries.'],[['2\na b\n5\nSET a 125\nGET a\nGET b\nSET b -5\nGET b\n','100\n0\n0']]],
+    ['Restore progress after a state rebuild','Before connecting Android screens, prove that reading progress survives an app recreation.',[
+      'Extend the earlier commands with SAVE and RESTORE. SAVE snapshots current progress. RESTORE replaces current progress with that snapshot, or an empty map if never saved.',
+      'GET retains its previous output. SAVE and RESTORE have no output. Keep snapshots copied so later edits do not alter them.',
+      'Test several edits after SAVE and check RESTORE returns the older values.'],[['2\na b\n7\nSET a 20\nSAVE\nSET a 90\nSET b 30\nRESTORE\nGET a\nGET b\n','20\n0']]],
+  ]]);

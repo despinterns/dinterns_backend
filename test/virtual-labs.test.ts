@@ -293,6 +293,12 @@ test('domain toolchains expose the right project file, save drafts and support m
   assert.equal(review.toolchain,'python');
   assert.equal(review.submission.files.program,project.program);
 
+  for(const slug of ['c-programming','cpp-programming','java-programming','android-development']){
+    state=(await write(other.post(path+'/start')).send({slug,replaceAttemptId:state.active._id}).expect(201)).body.data;
+    assert.equal(state.active.task.browserChecks.length,slug==='c-programming'?2:slug==='android-development'?3:1);
+    assert.equal(state.active.runnerEnabled,false);
+    assert.ok(state.active.task.browserChecks[0].stdin);
+  }
   state=(await write(other.post(path+'/start')).send({slug:'ui-ux-design',replaceAttemptId:state.active._id}).expect(201)).body.data;
   const designPath=path+'/'+state.active._id;
   state=(await write(other.post(designPath+'/accept')).send({revision:state.revision}).expect(200)).body.data;
@@ -330,4 +336,32 @@ test('Virtual Labs maintenance pauses lab operations and checkout while retainin
   const reopened=(await other.get(path).expect(200)).body.data;
   assert.equal(reopened.active.draft.program,draft.program);
   await write(other.post(active+'/checks')).send({revision:reopened.revision,files:draft}).expect(200);
+});
+
+test('confirmed switches replace drafts even with open Senior orders and keep late payments on the old attempt',async()=>{
+  const user=await users.findOne({email:'virtual-lab3@example.com'}).orFail();
+  const {students}=await labStorage();
+  for(const [status,slug] of [['created','c-programming'],['pending','cpp-programming']] as const){
+    const before=(await other.get(path).expect(200)).body.data;
+    const attempt=before.active._id;
+    const order='order_switch'+status;
+    const payment=await labPayments.create({userId:user._id,labAttemptId:attempt,status,testMode:true,
+      amountInPaise:4900,currency:'INR',gatewayOrderId:order,domainName:before.active.title});
+    await students.updateOne({_id:user._id},{$set:{'active.level':2,'active.draft.program':'old draft'}});
+    await write(other.post(path+'/start')).send({slug}).expect(409);
+    await write(other.post(path+'/start')).send({slug,replaceAttemptId:attempt}).expect(201);
+    const payload=JSON.stringify({event:'payment.captured',payload:{payment:{entity:{
+      id:'pay_switch'+status,order_id:order,amount:4900,currency:'INR',status:'captured',amount_refunded:0}}}});
+    await api.post('/api/payments/webhook').set('Content-Type','application/json')
+      .set('X-Razorpay-Signature',createHmac('sha256',webhookSecret).update(payload).digest('hex')).send(payload).expect(200);
+    assert.equal((await labPayments.findById(payment._id))?.status,'paid');
+    const state=(await other.get(path).expect(200)).body.data;
+    assert.equal(state.active.slug,slug);
+    assert.notEqual(state.active._id,attempt);
+    assert.notEqual(state.active.draft.program,'old draft');
+    assert.deepEqual(state.active.submissions,[]);
+    assert.deepEqual(state.awards,before.awards);
+    assert.equal(state.active.level,0);
+    assert.equal(state.active.payment,null);
+  }
 });
