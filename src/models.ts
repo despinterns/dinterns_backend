@@ -214,7 +214,7 @@ audits.schema.index({action:1,targetId:1,createdAt:1});
 export const adminSectionReads=collection('admin_section_reads',{adminId:Id,section:String,seenThrough:Date});
 adminSectionReads.schema.index({adminId:1,section:1},{unique:true});
 export const settings = collection('platform_settings',{key:{type:String,unique:true},signatory:String,siteVersion:String,reviewTime:String,referralRewardPaise:Number,showPublicReviews:Boolean,showPortfolios:Boolean,
-  showProgramReviews:Boolean,showReviewCount:Boolean,virtualLabsMaintenance:Boolean,maintenance:[String],coordinatorCommission:Mixed,adminActivitySince:Date});
+  siteDisplay:Mixed,showProgramReviews:Boolean,showReviewCount:Boolean,virtualLabsMaintenance:Boolean,maintenance:[String],coordinatorCommission:Mixed,adminActivitySince:Date});
 export const coordinatorApplications=collection('coordinator_applications',{
   userId:{type:Id,unique:true},fullName:String,email:String,mobileNumber:String,college:String,collegeKey:String,collegeSlot:{type:Number,enum:[2]},city:String,
   branch:String,year:String,motivation:String,linkedinProfile:String,promotionPlan:String,monthlySignups:Number,

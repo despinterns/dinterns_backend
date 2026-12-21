@@ -1,8 +1,9 @@
+import {production} from './config.js';
 import {resetMaintenance} from './operations.js';
 import {Router,type Request,type Response} from 'express';
 import type {Model,PipelineStage} from 'mongoose';
 import {z} from 'zod';
-import {users,sessions,domains,domainVersions,enrollments,offerLetters,submissions,evaluations,reviews,siteReviews,tickets,payments,certificateDatePayments,examPayments,labPayments,portfolioPayments,examinations,certificates,examCertificates,certificateVersions,settings,transaction} from './models.js';
+import {users,sessions,domains,domainVersions,enrollments,offerLetters,submissions,evaluations,reviews,siteReviews,tickets,payments,certificateDatePayments,examPayments,labPayments,portfolioPayments,examinations,certificates,examCertificates,labCertificates,portfolios,certificateVersions,settings,transaction} from './models.js';
 import {legacySiteReview} from './review-workflow.js';
 import {adminCommission} from './coordinator-commission.js';
 import {adminActivity} from './admin-activity.js';
@@ -390,7 +391,24 @@ admin.post('/certificates/:id/reissue',async(req,res)=>{
   });
   send(res,{status:'issued'});
 });
-admin.get('/settings',async(_req,res)=>send(res,(await settings.findOne({key:'main'}).lean())??{}));
+const countField=z.number().int().min(0).max(999999999);
+const siteDisplay=z.object({live:z.boolean(),students:countField,internships:countField,exams:countField,labs:countField,portfolios:countField}).strict();
+const initialCounts={live:production,students:22000,internships:20000,exams:7000,labs:6000,portfolios:11000};
+admin.get('/settings',async(_req,res)=>{
+  const row=await settings.findOne({key:'main'}).lean();
+  send(res,{...row,siteDisplay:row?.siteDisplay??initialCounts});
+});
+admin.patch('/settings/site-display',async(req,res)=>{
+  ensure(req.account.role==='admin',403,'Administrator access required');
+  const input=siteDisplay.parse(req.body);
+  await transaction(async()=>{
+    await settings.updateOne({key:'main'},{$set:{siteDisplay:input}},{upsert:true});
+    await audit(req.account._id,'platform.site_display','main',input);
+  });
+  publicCounts=undefined;
+  noStore(res);
+  send(res,input);
+});
 admin.patch('/settings/virtual-labs-maintenance',async(req,res)=>{
   const input=z.object({enabled:z.boolean()}).strict().parse(req.body);
   await transaction(async()=>{
@@ -514,6 +532,27 @@ function dashboardCertificateRows(mode:DashboardMode,details=false,range?:Dashbo
     {$unionWith:{coll:examCertificates.collection.name,pipeline:[{$match:{status:'issued',testMode,...issueMonth}},project('Skill exam','examName')]}},
   ];
 }
+// Coalesce expensive live totals across concurrent requests.
+let publicCounts:Promise<z.infer<typeof siteDisplay>>|undefined;
+let refreshAt=0;
+export async function communityCounts(){
+  const options=(await settings.findOne({key:'main'}).select('siteDisplay').lean())?.siteDisplay??initialCounts;
+  if(!options.live)return options;
+  if(!publicCounts||Date.now()>=refreshAt){
+    refreshAt=Date.now()+60_000;
+    const issued={status:'issued',testMode:{$ne:true}};
+    publicCounts=Promise.all([
+      users.countDocuments({role:{$in:['student','coordinator']},accountStatus:'active'}),
+      enrollments.countDocuments({internshipStatus:stages.complete}),
+      examCertificates.countDocuments(issued),
+      labCertificates.countDocuments(issued),
+      portfolios.countDocuments({}),
+    ]).then(([students,internships,exams,labs,portfolios])=>({live:true,students,internships,exams,labs,portfolios}))
+      .catch(error=>{publicCounts=undefined;throw error;});
+  }
+  return publicCounts;
+}
+
 function dashboardCertificates(mode:DashboardMode,range?:DashboardRange){
   return certificates.aggregate<{totals:{value:number}[];monthly:ChartRow[]}>([
     ...dashboardCertificateRows(mode,false,range),

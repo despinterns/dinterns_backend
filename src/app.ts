@@ -12,7 +12,7 @@ import {z} from 'zod';
 import {config,paymentsConfigured,policyVersion,rulesVersion} from './config.js';
 import {authentication,auth,role} from './auth.js';
 import {student,publicDomains,adminIdentityCard,identityQr,verifyIdentity} from './workflow.js';
-import {admin} from './admin.js';
+import {admin,communityCounts} from './admin.js';
 import {coordinatorApply,coordinatorDashboard,paymentTestMode} from './coordinators.js';
 import {contactRoutes,conversationRoutes,notificationRoutes,supportRoutes} from './communication.js';
 import {paymentRoutes,payuReturn,payuWebhook,webhook} from './payments.js';
@@ -76,6 +76,10 @@ export function createApp(){
   app.get('/api/verify-id/:token',rateLimit({windowMs:60_000,limit:30}),async(req,res)=>{
     noStore(res);
     send(res,await verifyIdentity(String(req.params.token)));
+  });
+  app.get('/api/community-counts',async(_req,res)=>{
+    noStore(res);
+    send(res,await communityCounts());
   });
   app.use('/api/internships',publicDomains);
   app.use('/api/examinations',examCatalogue);
