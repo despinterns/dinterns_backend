@@ -1,4 +1,4 @@
-import {production} from './config.js';
+import {config,production} from './config.js';
 import {resetMaintenance} from './operations.js';
 import {Router,type Request,type Response} from 'express';
 import type {Model,PipelineStage} from 'mongoose';
@@ -393,7 +393,7 @@ admin.post('/certificates/:id/reissue',async(req,res)=>{
 });
 const countField=z.number().int().min(0).max(999999999);
 const siteDisplay=z.object({live:z.boolean(),students:countField,internships:countField,exams:countField,labs:countField,portfolios:countField}).strict();
-const initialCounts={live:production,students:22000,internships:20000,exams:7000,labs:6000,portfolios:11000};
+const initialCounts={live:production||config.FRONTEND_URL==='https://dinterns.online'||process.env.RENDER_EXTERNAL_HOSTNAME==='dinterns-backend.onrender.com',students:22000,internships:20000,exams:7000,labs:6000,portfolios:11000};
 admin.get('/settings',async(_req,res)=>{
   const row=await settings.findOne({key:'main'}).lean();
   send(res,{...row,siteDisplay:row?.siteDisplay??initialCounts});
