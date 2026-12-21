@@ -1847,3 +1847,33 @@ test('college approvals allow two slots and reuse a released first slot',async()
   await approve(2).expect(200);
   assert.equal(await models.coordinatorApplications.countDocuments({collegeKey:'same college',status:'approved'}),2);
 });
+
+test('submission reviews queue one internship email per decision with feedback and the correct next step',async()=>{
+  const person=await featureStudent('task-review-mail','9812345789');
+  for(const [decision,action] of [['revision','Review and Revise Tasks'],['rejected','View Review Details'],['approved','Unlock Certificate']]){
+    const enrollment=await models.enrollments.create({
+      userId:person.row._id,studentInternshipId:'DI/MAIL/'+decision,domainName:'Python',
+      internshipStatus:workflow.stages.reviewing,minimumRequiredTasks:2,
+    });
+    const submission=await models.submissions.create({enrollmentId:enrollment._id,userId:person.row._id,
+      status:'pending',submissionVersion:1,taskLinks:['https://example.com/a','https://example.com/b']});
+    await models.enrollments.updateOne({_id:enrollment._id},{$set:{latestSubmissionId:submission._id}});
+    const path='/api/admin/submissions/'+submission._id+'/review';
+    const input={decision,feedback:'Project feedback for '+decision,
+      tasks:['Accepted',decision==='approved'?'Accepted':decision==='revision'?'Needs Improvement':'Rejected'],
+      ...(decision==='approved'?{performance:'Excellent'}:{})};
+    await write(admin.post(path)).send(input).expect(200);
+    await write(admin.post(path)).send(input).expect(409);
+    const jobs=await models.emailOutbox.find({to:person.row.email,'mail.href':workflow.tracking(enrollment._id)}).lean();
+    assert.equal(jobs.length,1);
+    const [job]=jobs;
+    assert.equal(job.sender,'internships');
+    assert.equal(job.category,'internships');
+    assert.equal(job.mail.action,action);
+    assert.ok(job.mail.lines.join(' ').includes(input.feedback));
+    const fields=Object.fromEntries(job.mail.details);
+    assert.equal(fields['Internship ID'],enrollment.studentInternshipId);
+    assert.equal(fields['Task 2'],input.tasks[1]);
+    assert.equal(fields.Performance,input.performance);
+  }
+});

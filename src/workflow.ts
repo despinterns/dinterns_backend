@@ -552,6 +552,31 @@ decisions.post('/applications/:id/review-assistance',async(req,res)=>{
   });
   send(res,{updated:true});
 });
+function submissionReviewMail(decision:'approved'|'revision'|'rejected',paid:boolean){
+  if(decision==='approved')return {
+    subject:'Your internship tasks have been approved',
+    result:'Approved',
+    message:'Congratulations! Your project submission meets the internship requirements.',
+    next:paid?'Your certificate is ready. Download it from your internship tracker, then complete your reviews to access your letter of recommendation.':
+      'Open your internship tracker to choose a certificate plan and complete payment. You can then download your certificate.',
+    action:paid?'View Certificate':'Unlock Certificate',
+  };
+  if(decision==='revision')return {
+    subject:'Revision requested for your internship tasks',
+    result:'Revision required',
+    message:'Your reviewer has requested changes to your project submission.',
+    next:'Update the tasks marked for changes and check that your project links work. Open your tracker to check your deadline and submit the revised work.',
+    action:'Review and Revise Tasks',
+  };
+  return {
+    subject:'Your internship task submission was rejected',
+    result:'Rejected',
+    message:'Your submission did not meet the internship requirements. The reviewer’s feedback below explains the decision.',
+    next:'If you have questions about this decision, contact support@dinterns.online with your internship ID.',
+    action:'View Review Details',
+  };
+}
+
 decisions.post('/submissions/:id/review',async(req,res)=>{
   const input=z.object({decision:z.enum(['approved','rejected','revision']),feedback:string(3,2000),
     tasks:z.array(z.enum(['Accepted','Rejected','Needs Improvement'])).min(2).max(20),performance:z.enum(certificatePerformance).optional(),
@@ -574,6 +599,16 @@ decisions.post('/submissions/:id/review',async(req,res)=>{
     await enrollments.updateOne({_id:row._id},{$set:{internshipStatus:outcome,submissionStatus:input.decision,...resumeWindow}});
     if(outcome===stages.review)await issueCertificate(row,req.account._id);
     await notify(row.userId,outcome,input.feedback,tracking(row._id));
+    const mail=submissionReviewMail(input.decision,row.certificatePaymentStatus==='paid');
+    const details:[string,string][]=[
+      ['Internship',row.domainName],['Internship ID',row.studentInternshipId],['Decision',mail.result],
+    ];
+    if(input.performance)details.push(['Performance',input.performance]);
+    input.tasks.forEach((status,index)=>details.push(['Task '+(index+1),status]));
+    await queueMail(row.userId,'internships',mail.subject,{
+      lines:[mail.message,'Reviewer feedback\n'+input.feedback],
+      details,note:mail.next,href:tracking(row._id),action:mail.action,
+    });
     await audit(req.account._id,'submission.'+input.decision,work._id);
   });
   send(res,{updated:true});
