@@ -18,6 +18,7 @@ const studentDetails=new Schema({
   college:String,course:String,courseYear:String,branch:String,github:String,linkedin:String,website:String,
 },{_id:false,strict:'throw'});
 export const users = collection('users', {
+  cardToken:{type:String,select:false,unique:true,sparse:true},
   studentDetails:{type:studentDetails,select:false},
   fullName: String, email: {type:String,unique:true}, mobileNumber: {type:String,unique:true},
   passwordHash: {type:String,select:false}, role: {type:String,default:'student',enum:['student','coordinator','admin','employee']},

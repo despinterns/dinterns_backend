@@ -1,6 +1,6 @@
 import {httpsLink} from './portfolio-policy.js';
 import {dashboardCredentials} from './portfolio-credentials.js';
-import {createHash} from 'node:crypto';
+import {createHash,randomBytes} from 'node:crypto';
 import QRCode from 'qrcode';
 import {examAttempts,examCertificates} from './models.js';
 import {paymentTestMode} from './coordinators.js';
@@ -64,10 +64,47 @@ student.get('/dashboard',async(req,res)=>{
   send(res,{stats,recent});
 });
 const studentCode=(id:unknown)=>'DI-'+createHash('sha256').update('student:'+String(id)).digest('hex').slice(0,16).toUpperCase();
+export const employeeCode=(id:unknown)=>'DI-EMP-'+String(id).slice(-10).toUpperCase();
+export async function identityQr(userId:unknown){
+  // Assign once even if the admin and owner request the card concurrently.
+  const owner=await users.findOneAndUpdate({_id:userId,cardToken:{$exists:false}},
+    {$set:{cardToken:randomBytes(16).toString('hex')}},{new:true,timestamps:false})
+    .select('cardToken').lean()??await users.findById(userId).select('cardToken').lean();
+  ensure(owner?.cardToken,404,'ID card unavailable');
+  const url=config.PUBLIC_SITE_URL+'/verify-id/'+owner.cardToken;
+  return {url,qr:await QRCode.toDataURL(url,{width:240,margin:4})};
+}
+
+export async function verifyIdentity(token:string){
+  const unavailable={status:'unavailable'};
+  if(!/^[a-f0-9]{32}$/.test(token))return unavailable;
+  const owner=await users.findOne({cardToken:token,accountStatus:'active',employeeRemovedAt:null,
+    role:{$in:['student','coordinator','employee']}}).select('role fullName createdAt').lean();
+  if(!owner)return unavailable;
+  const member={fullName:owner.fullName,joined:owner.createdAt};
+  if(owner.role==='employee')return {...member,code:employeeCode(owner._id),status:'employee'};
+  const rows=await enrollments.find({userId:owner._id,applicationStatus:'approved',certificateStatus:{$ne:'revoked'}})
+    .select('internshipStatus deadlineAt').lean();
+  const intern=rows.some(row=>!expiredInternship(row));
+  return {...member,code:studentCode(owner._id),status:intern?'intern':'student'};
+}
+
+export async function adminIdentityCard(id:string){
+  const account=await users.findOne({_id:id,role:{$in:['student','coordinator','employee']}})
+    .select('fullName email role createdAt studentDetails.college').lean();
+  ensure(account,404,'ID card unavailable for this account');
+  const employee=account.role==='employee';
+  const code=employee?employeeCode(account._id):studentCode(account._id);
+  const user={fullName:account.fullName,createdAt:account.createdAt};
+  const {qr}=await identityQr(account._id);
+  if(employee)return {kind:'Employee',user:{...user,email:account.email},code,qr};
+  const college=account.studentDetails?.college??(await enrollments.findOne({userId:account._id})
+    .sort({createdAt:-1}).select('applicationDetails.college').lean())?.applicationDetails?.college;
+  return {kind:'Student',user,college,code,qr};
+}
 student.get('/dashboard/card',async(req,res)=>{
   noStore(res);
-  const code=studentCode(req.account._id);
-  send(res,{qr:await QRCode.toDataURL(code,{width:240,margin:3})});
+  send(res,await identityQr(req.account._id));
 });
 const socialProfile=(host:RegExp,path:RegExp,label:string)=>z.union([
   z.literal(''),httpsLink.pipe(z.string().refine(link=>{

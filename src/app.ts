@@ -1,4 +1,3 @@
-import QRCode from 'qrcode';
 import {factorRoutes} from './admin-factor.js';
 import {operations,maintenanceGate} from './operations.js';
 import {linkedin,linkedinEnabled} from './linkedin.js';
@@ -12,7 +11,7 @@ import multer from 'multer';
 import {z} from 'zod';
 import {config,paymentsConfigured,policyVersion,rulesVersion} from './config.js';
 import {authentication,auth,role} from './auth.js';
-import {student,publicDomains} from './workflow.js';
+import {student,publicDomains,adminIdentityCard,identityQr,verifyIdentity} from './workflow.js';
 import {admin} from './admin.js';
 import {coordinatorApply,coordinatorDashboard,paymentTestMode} from './coordinators.js';
 import {contactRoutes,conversationRoutes,notificationRoutes,supportRoutes} from './communication.js';
@@ -20,7 +19,7 @@ import {paymentRoutes,payuReturn,payuWebhook,webhook} from './payments.js';
 import {certificates,examCertificates,labCertificates,labPayments,settings} from './models.js';
 import {publicReviews,studentSiteReview} from './review-workflow.js';
 import {publicCommission} from './coordinator-commission.js';
-import {enrollmentCode,HttpError,noStore,send} from './http.js';
+import {enrollmentCode,HttpError,key,noStore,send} from './http.js';
 import {adminExams,examCatalogue,examCertificateFee,studentExams} from './exams.js';
 import {adminSupportMails,resendWebhook} from './support-mails.js';
 import {adminPageAccess,manageEmployees,myTasks} from './employees.js';
@@ -74,6 +73,10 @@ export function createApp(){
   app.use('/api/virtual-labs',labCatalogue);
   app.use('/api/auth',authentication);
   app.use('/api/contact',contactRoutes);
+  app.get('/api/verify-id/:token',rateLimit({windowMs:60_000,limit:30}),async(req,res)=>{
+    noStore(res);
+    send(res,await verifyIdentity(String(req.params.token)));
+  });
   app.use('/api/internships',publicDomains);
   app.use('/api/examinations',examCatalogue);
   if(portfolioEnabled){
@@ -123,13 +126,16 @@ export function createApp(){
   app.use('/api/coordinator',auth,role('coordinator'),coordinatorDashboard);
   app.get('/api/employee/card',auth,role('employee'),async(req,res)=>{
     noStore(res);
-    const code='DI-EMP-'+String(req.account._id).slice(-10).toUpperCase();
-    send(res,{qr:await QRCode.toDataURL(code,{width:240,margin:4})});
+    send(res,await identityQr(req.account._id));
   });
   app.use('/api/employee/tasks',auth,role('employee'),myTasks);
   app.use('/api/employee/payout',auth,role('employee'),employeePayout);
   app.use('/api/email-preferences',auth,emailPreferences);
   app.use('/api/admin',auth,adminPageAccess);
+  app.get('/api/admin/users/:id/card',role('admin'),async(req,res)=>{
+    noStore(res);
+    send(res,await adminIdentityCard(key(req)));
+  });
   app.use('/api/admin/operations',role('admin'),operations);
   app.use('/api/admin/security',role('admin'),factorRoutes);
   app.use('/api/admin/broadcast',adminBroadcasts);

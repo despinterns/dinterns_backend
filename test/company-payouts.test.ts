@@ -69,6 +69,23 @@ test('payout access, staff permissions, allocations and private PDF history work
   await write(employee.post('/api/auth/login')).send({identifier:'employee@example.com',password}).expect(200)
     .expect(({body})=>assert.equal(body.data.role,'employee'));
   await employee.get('/api/employee/card').expect(200).expect(({body})=>assert.ok(body.data.qr.startsWith('data:image/png;base64,')));
+  const cardPath='/api/admin/users/'+worker._id+'/card';
+  const staffCard=(await manager.get(cardPath).expect(200)).body.data;
+  assert.equal(staffCard.code,'DI-EMP-'+worker._id.slice(-10).toUpperCase());
+  assert.equal(staffCard.qr,(await employee.get('/api/employee/card')).body.data.qr);
+  assert.equal(staffCard.user.email,'employee@example.com');
+  const staffUrl=(await employee.get('/api/employee/card')).body.data.url;
+  const staffCheck='/api'+new URL(staffUrl).pathname;
+  assert.equal((await supertest(app).get(staffCheck).expect(200)).body.data.status,'employee');
+  await employee.get(cardPath).expect(403);
+  await manager.get('/api/admin/users/'+second._id+'/card').expect(404);
+  const learner=await models.users.create({fullName:'Test Student',email:'idstudent@example.com',mobileNumber:'+919810000099',
+    role:'student',studentDetails:{college:'ABC College'},passwordHash:await bcrypt.hash(password,4)});
+  const studentCard=(await manager.get('/api/admin/users/'+learner._id+'/card').expect(200)).body.data;
+  assert.equal(studentCard.kind,'Student');
+  assert.equal(studentCard.college,'ABC College');
+  assert.deepEqual(Object.keys(studentCard.user).sort(),['createdAt','fullName']);
+  assert.match(studentCard.code,/^DI-[A-F0-9]{16}$/);
   await employee.get('/api/admin/applications').expect(200);
   await employee.get('/api/admin/dashboard').expect(200).expect(({body})=>{
     assert.equal(body.data.stats.find((card:{id:string})=>card.id==='active-interns').canView,true);
@@ -344,6 +361,7 @@ test('payout access, staff permissions, allocations and private PDF history work
   await login(password).expect(200);
   await models.employeePayoutHistory.create({_id:worker._id,entries:old});
   await write(manager.delete(member)).expect(200);
+  await supertest(app).get(staffCheck).expect(200).expect({data:{status:'unavailable'}});
   assert.equal(await models.users.exists({_id:worker._id}),null);
   assert.equal(await models.employeeTasks.countDocuments({employeeId:worker._id}),0);
   assert.equal(await models.employeePayoutHistory.findById(worker._id),null);

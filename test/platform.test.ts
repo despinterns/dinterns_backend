@@ -542,7 +542,16 @@ test('student and admin lifecycle, protected documents, verified payments and ce
     const dashboard=(await student.get('/api/student/dashboard/learning').expect(200)).body.data;
     assert.ok(dashboard.credentials.some((c:any)=>c.id===studentInternshipId&&c.ref===String(_id)));
     assert.ok(dashboard.rows.every((r:any)=>!r.applicationDetails&&!r.submissionDraft));
-    assert.ok((await student.get('/api/student/dashboard/card').expect(200)).body.data.qr.startsWith('data:image/png'));
+    const identity=(await student.get('/api/student/dashboard/card').expect(200)).body.data;
+    assert.ok(identity.qr.startsWith('data:image/png'));
+    const lookup='/api'+new URL(identity.url).pathname;
+    const result=(await api.get(lookup).expect(200)).body.data;
+    assert.equal(result.status,'intern');
+    assert.equal(result.code,dashboard.studentCode);
+    assert.deepEqual(Object.keys(result).sort(),['code','fullName','joined','status']);
+    await api.get(lookup+'x').expect(200).expect({data:{status:'unavailable'}});
+    const otherId=(await other.get('/api/student/dashboard/card').expect(200)).body.data;
+    assert.equal((await api.get('/api'+new URL(otherId.url).pathname)).body.data.status,'student');
     const stranger=(await other.get('/api/student/dashboard/learning').expect(200)).body.data;
     assert.ok(!stranger.credentials.some((c:any)=>c.id===studentInternshipId));
     const certificate=await models.certificates.findOne({certificateId:studentInternshipId});
