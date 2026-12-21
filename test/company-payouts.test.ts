@@ -68,6 +68,7 @@ test('payout access, staff permissions, allocations and private PDF history work
     mobileNumber:'9810000003',password,pages:['overview','applications','payments']}).expect(201)).body.data;
   await write(employee.post('/api/auth/login')).send({identifier:'employee@example.com',password}).expect(200)
     .expect(({body})=>assert.equal(body.data.role,'employee'));
+  await employee.get('/api/employee/card').expect(200).expect(({body})=>assert.ok(body.data.qr.startsWith('data:image/png;base64,')));
   await employee.get('/api/admin/applications').expect(200);
   await employee.get('/api/admin/dashboard').expect(200).expect(({body})=>{
     assert.equal(body.data.stats.find((card:{id:string})=>card.id==='active-interns').canView,true);

@@ -1,3 +1,4 @@
+import QRCode from 'qrcode';
 import {factorRoutes} from './admin-factor.js';
 import {operations,maintenanceGate} from './operations.js';
 import {linkedin,linkedinEnabled} from './linkedin.js';
@@ -120,6 +121,11 @@ export function createApp(){
   app.use('/api/student',auth,role('student','coordinator'),student);
   app.use('/api/coordinator-application',auth,role('student','coordinator'),coordinatorApply);
   app.use('/api/coordinator',auth,role('coordinator'),coordinatorDashboard);
+  app.get('/api/employee/card',auth,role('employee'),async(req,res)=>{
+    noStore(res);
+    const code='DI-EMP-'+String(req.account._id).slice(-10).toUpperCase();
+    send(res,{qr:await QRCode.toDataURL(code,{width:240,margin:4})});
+  });
   app.use('/api/employee/tasks',auth,role('employee'),myTasks);
   app.use('/api/employee/payout',auth,role('employee'),employeePayout);
   app.use('/api/email-preferences',auth,emailPreferences);
