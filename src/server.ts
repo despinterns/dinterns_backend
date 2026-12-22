@@ -9,6 +9,8 @@ import {models,prepareCoordinatorSlots,preparePayoutIndexes} from './models.js';
 import {initializeAdminActivity} from './admin-activity.js';
 import {startPortfolioWorker} from './portfolio.js';
 
+import {startTicketWorker} from './ticket-lifecycle.js';
+
 async function main(){
   await mongoose.connect(config.MONGODB_URI,{serverSelectionTimeoutMS:12000,maxPoolSize:20});
   await Promise.all(models.map(model=>model.init()));
@@ -18,6 +20,7 @@ async function main(){
   await initializeAdminActivity();
   const stopPayoutEmailWorker=startPayoutEmailWorker();
   const stopEmailWorker=startEmailWorker();
+  const stopTicketWorker=startTicketWorker();
   const stopRetentionWorker=startRetentionWorker();
   const stopInternshipWorker=startInternshipWorker();
   const stopPortfolioWorker=startPortfolioWorker();
@@ -26,6 +29,7 @@ async function main(){
   const shutdown=()=>{
     stopPayoutEmailWorker();
     stopEmailWorker();
+    stopTicketWorker();
     stopRetentionWorker();
     stopInternshipWorker();
     stopPortfolioWorker();

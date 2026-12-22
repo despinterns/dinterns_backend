@@ -187,8 +187,9 @@ export const siteReviews=collection('site_reviews',{
 siteReviews.schema.index({consent:1,moderation:1,createdAt:-1});
 export const tickets = collection('support_tickets',{
   ticketId:{type:String,unique:true},userId:{type:Id,index:true},studentName:String,email:String,phone:String,enrollmentId:Id,studentInternshipId:String,
-  category:String,subject:String,description:String,status:{type:String,index:true},priority:String,closedAt:Date,
+  category:String,subject:String,description:String,status:{type:String,index:true},priority:String,closedAt:Date,autoCloseAt:Date,autoCloseStartedAt:Date,
 });
+tickets.schema.index({status:1,autoCloseAt:1});
 tickets.schema.index({status:1,closedAt:1,updatedAt:1});
 export const supportScreenshots=collection('support_screenshots',{
   ticketId:Id,format:String,deleteAfter:Date,deleteLease:Date,deleting:Boolean,

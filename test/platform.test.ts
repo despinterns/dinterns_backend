@@ -937,7 +937,7 @@ test('admin inbox imports only support mail and sends a reply in the original em
   const old='f7c73b77-5a4d-4a2d-9d1e-d7bea92646db',attachment='692990a8-7aee-4ec6-a310-c92d6d3dbfce';
   const providerReply='f206b735-f257-4a68-abee-028dbfb6658a';
   const originMessage='<first@example.com>',sentMessage='<reply@dinterns.online>';
-  const body=(id:string)=>({from:'Test Visitor <visitor@example.com>',to:[address],subject:'Questions about applying',
+  const body=(id:string)=>({from:'Test Visitor <visitor@example.com>',to:[address],subject:id===old?'Re: Reply to DInterns ticket DI-T-123456ABCDEF':'Questions about applying',
     created_at:'2026-11-27T08:00:00Z',message_id:id===first?originMessage:'<'+id+'@example.com>',
     reply_to:['visitor@example.com'],text:id===first?null:'Thanks for your help.',
     html:id===first?'<p>Hello <b>DInterns</b></p><script>alert(1)</script>':null,
@@ -992,7 +992,10 @@ test('admin inbox imports only support mail and sends a reply in the original em
     assert.equal(updated.items.length,3);
     assert.equal(updated.thread.unread,true);
     assert.equal(updated.items.find((message:{_id:string})=>message._id===reply.id).deliveryStatus,'sent');
+    const matched=await models.tickets.create({ticketId:'DI-T-123456ABCDEF',email:'visitor@example.com',status:'Awaiting Student Reply',
+      autoCloseStartedAt:new Date('2026-11-26'),autoCloseAt:new Date('2026-11-28')});
     await write(admin.post(base+'/import')).send({}).expect(200).expect(({body})=>assert.equal(body.data.imported,1));
+    assert.ok(await models.tickets.exists({_id:matched._id,status:'In Progress',autoCloseAt:null}));
     await write(admin.post(base+'/import')).send({}).expect(200).expect(({body})=>assert.equal(body.data.imported,0));
     await admin.get(base+'?mailbox=support%40dinterns.online').expect(200).expect(({body})=>assert.equal(body.data.total,1));
   }finally{globalThis.fetch=originalFetch;}
@@ -1876,4 +1879,56 @@ test('submission reviews queue one internship email per decision with feedback a
     assert.equal(fields['Task 2'],input.tasks[1]);
     assert.equal(fields.Performance,input.performance);
   }
+});
+
+test('support timers stop on replies, close once and enforce a seven-day owner-only reopen window',async()=>{
+  const {ticketDay,closeDueTickets}=await import('../src/ticket-lifecycle.js');
+  const {agent,row}=await featureStudent('support-clock','9812345772');
+  const input={category:'Other',subject:'Timed reply',description:'I need help with my account.'};
+  const ticket=(await write(agent.post('/api/support/tickets')).send(input).expect(201)).body.data;
+  const path='/api/support/tickets/'+ticket._id,staff='/api/admin/support/tickets/'+ticket._id;
+  const reply={content:'Please check the dashboard.',closeDays:3};
+  await write(agent.post(path+'/reply')).send(reply).expect(403);
+  await write(admin.post(staff+'/reply')).send({...reply,closeDays:0}).expect(400);
+  await write(admin.post(staff+'/reply')).send(reply).expect(201);
+  const current=()=>models.tickets.findById(ticket._id).orFail();
+  const scheduled=await current();
+  assert.equal(scheduled.autoCloseAt-scheduled.autoCloseStartedAt,3*ticketDay);
+  const mail=await models.emailOutbox.findOne({to:row.email}).orFail();
+  assert.match(mail.mail.lines.join(' '),/3 days/);
+  await write(agent.post(path+'/reply')).send({content:'I still need help.'}).expect(201);
+  await closeDueTickets(scheduled.autoCloseAt,ticket._id);
+  assert.equal((await current()).status,'In Progress');
+  assert.equal((await current()).autoCloseAt,undefined);
+  await write(admin.post(staff+'/reply')).send({...reply,closeDays:1}).expect(201);
+  const deadline=new Date(Date.now()-500);
+  await models.tickets.updateOne({_id:ticket._id},{$set:{autoCloseAt:deadline}});
+  await closeDueTickets(deadline,ticket._id);
+  await closeDueTickets(deadline,ticket._id);
+  assert.equal((await current()).closedAt.getTime(),deadline.getTime());
+  assert.equal(await models.emailOutbox.countDocuments({to:row.email}),3);
+  await write(other.post(path+'/reopen')).send({}).expect(404);
+  await write(agent.post(path+'/reopen')).send({}).expect(200);
+  assert.equal((await current()).closedAt,undefined);
+  await write(admin.post(staff+'/reply')).send({content:'Manual follow up'}).expect(201);
+  assert.equal((await current()).autoCloseAt,undefined);
+  await write(admin.post(staff+'/reply')).send({content:'Issue fixed',closeNow:true}).expect(201);
+  assert.equal((await current()).status,'Closed');
+  await models.tickets.updateOne({_id:ticket._id},{$set:{closedAt:new Date(Date.now()-7*ticketDay)}});
+  await write(agent.post(path+'/reopen')).send({}).expect(409);
+  await write(admin.patch(staff+'/status')).send({status:'Open',priority:'High'}).expect(409);
+
+  const guest={...input,fullName:'Guest Student',email:'support-clock-guest@example.com'};
+  const result=(await write(api.post('/api/contact')).send(guest).expect(201)).body.data;
+  const target=await models.tickets.findOne({ticketId:result.ticketId}).orFail();
+  await write(admin.post('/api/admin/support/tickets/'+target._id+'/reply')).send(reply).expect(201);
+  const link=(await models.emailOutbox.findOne({to:guest.email}).orFail()).mail.href;
+  const [id,proof]=link.split('#ticket=')[1].split('.');
+  const follow=(action:string)=>write(api.post('/api/contact/follow-up')).send({id,proof,action,content:'Please follow up.'});
+  await write(api.post('/api/contact/follow-up')).send({id,proof:'0'.repeat(64),action:'view'}).expect(404);
+  await follow('reply').expect(200);
+  assert.ok(await models.tickets.exists({_id:id,status:'In Progress',autoCloseAt:null}));
+  await write(admin.patch('/api/admin/support/tickets/'+id+'/status')).send({status:'Closed',priority:'Normal'}).expect(200);
+  await follow('reopen').expect(200);
+  assert.ok(await models.tickets.exists({_id:id,status:'Open',closedAt:null}));
 });

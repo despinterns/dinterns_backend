@@ -5,14 +5,14 @@ import {rateLimit} from 'express-rate-limit';
 import {config} from './config.js';
 import {z} from 'zod';
 import {users,notifications,conversations,messages,tickets,supportScreenshots,enrollments,announcements,domains,transaction} from './models.js';
-import {audit,candidateName,email,ensure,key,noStore,notify,oid,send,string} from './http.js';
+import {audit,candidateName,email,equal,ensure,key,noStore,notify,oid,send,string} from './http.js';
 import {tracking} from './workflow.js';
-import {queueAddressMail,queueMail} from './email.js';
+import {ticketDay,closeDueTickets,closedText,deadlineText,guestProof,overdue,reopen,reopenUntil,ticketNotice} from './ticket-lifecycle.js';
 import {canSupport} from './employees.js';
 import {createTicketWithScreenshots,deleteTicketScreenshot,parseScreenshots,screenshotExpiry,viewSupportScreenshot} from './support-screenshots.js';
 export const ticketStatuses=['Open','In Progress','Awaiting Student Reply','Resolved','Closed'] as const;
 export const categories=['Account & Login','Internship Application','Offer Letter','Task Download','Task Submission','Submission Review','Certificate','Payment','Profile Correction','Technical Issue','Other'] as const;
-const body=z.object({content:string(1,5000),sender:z.enum(['support','info']).optional()}).strict();
+const body=z.object({content:string(1,5000),sender:z.enum(['support','info']).optional(),closeDays:z.number().int().min(1).max(30).optional(),closeNow:z.boolean().optional()}).strict();
 const messageRole=(account:Request['account']|null)=>account&&canSupport(account)?'admin':'student';
 const pageNo=(req:Request)=>z.coerce.number().int().min(1).max(10000).default(1).parse(req.query.page);
 async function addMessage(conversation:Record<string,any>,actor:Request['account']|null,content:string){
@@ -97,9 +97,13 @@ supportRoutes.get('/tickets',async(req,res)=>{
   const page=pageNo(req),filter={userId:req.account._id};
   send(res,{items:await tickets.find(filter).sort({updatedAt:-1}).skip((page-1)*20).limit(20).lean(),total:await tickets.countDocuments(filter),page,limit:20});
 });
-export async function ticketDetail(req:Request){
+export async function ticketDetail(req:Request):Promise<Record<string,any>>{
   const row=await tickets.findOne({_id:key(req),...conversationAccess(req),ticketId:{$exists:true}}).lean();
   ensure(row,404,'Ticket not found');
+  if(overdue(row)){
+    await closeDueTickets(new Date(),key(req));
+    return ticketDetail(req);
+  }
   const conversation=await conversations.findOne({ticketId:row._id}).select('_id');
   const related=canSupport(req.account)&&row.enrollmentId?await enrollments.findById(row.enrollmentId).select('studentInternshipId internshipStatus certificatePaymentStatus').lean():null;
   const screenshots=canSupport(req.account)?await supportScreenshots.find({ticketId:row._id}).sort({_id:1}).select('_id').lean():undefined;
@@ -107,33 +111,69 @@ export async function ticketDetail(req:Request){
 }
 supportRoutes.get('/tickets/:id',async(req,res)=>send(res,await ticketDetail(req)));
 export async function replyTicket(req:Request){
-  const {content,sender}=body.parse(req.body);
+  const {content,sender,closeDays,closeNow}=body.parse(req.body);
   const staff=canSupport(req.account);
-  ensure(!sender||staff,403,'Only support staff can choose an email sender');
-  return await transaction(async()=>{
+  ensure(staff||(!sender&&!closeDays&&!closeNow),403,'Only support staff can choose reply options');
+  ensure(!closeDays||!closeNow,400,'Select one closure option');
+  return transaction(async()=>{
     const row=await tickets.findOne({_id:key(req),...conversationAccess(req),ticketId:{$exists:true}});
     ensure(row,404,'Ticket not found');
-    ensure(!['Closed','Resolved'].includes(row.status),409,'Reopen this ticket before replying');
+    ensure(!['Closed','Resolved'].includes(row.status)&&!overdue(row),409,'Reopen this ticket before replying');
     const conversation=await conversations.findOne({ticketId:row._id});
     ensure(conversation,404,'Ticket conversation not found');
     const result=await addMessage(conversation,req.account,content);
-    row.status=staff?'Awaiting Student Reply':'In Progress';
+    const now=new Date();
+    row.status=closeNow?'Closed':staff?'Awaiting Student Reply':'In Progress';
+    row.closedAt=closeNow?now:undefined;
+    row.autoCloseStartedAt=closeDays?now:undefined;
+    row.autoCloseAt=closeDays?new Date(now.getTime()+closeDays*ticketDay):undefined;
     await row.save();
     if(staff){
-      const subject='Reply to DInterns ticket '+row.ticketId;
-      if(row.userId){
-        const href='/student/support?record='+row._id;
-        await notify(row.userId,'Support ticket reply',row.subject,href);
-        await queueMail(row.userId,sender??'support',subject,{lines:[row.subject,content],href,action:'View Support Ticket'},'support');
-      }else{
-        await queueAddressMail(row.email,sender??'support',subject,{name:row.studentName,lines:[row.subject,content,
-          'For follow-up, email support@dinterns.online and include ticket '+row.ticketId+'.']},'contact');
-      }
-      await audit(req.account._id,'support.reply',row._id);
+      const lines=[row.subject,content];
+      if(closeDays)lines.push('Still need help? Reply in your ticket before '+deadlineText(row.autoCloseAt)+
+        '. Otherwise, it will close automatically after '+closeDays+(closeDays===1?' day.':' days.'));
+      if(closeNow)lines.push(closedText(row));
+      await ticketNotice(row,lines,sender);
+      await audit(req.account._id,'support.reply',row._id,{status:row.status,closeDays});
     }
     return result;
   });
 }
+supportRoutes.post('/tickets/:id/reopen',async(req,res)=>{
+  await transaction(async()=>{
+    const row=await tickets.findOne({_id:key(req),userId:req.account._id});
+    ensure(row,404,'Ticket not found');
+    await reopen(row);
+    await audit(req.account._id,'support.reopen',row._id);
+  });
+  send(res,{updated:true});
+});
+
+// Guests receive a private, ticket-specific capability in the email fragment.
+// POST keeps the proof out of server URL logs and prevents email scanners reopening a request.
+contactRoutes.post('/follow-up',rateLimit({windowMs:60_000,limit:30}),async(req,res)=>{
+  noStore(res);
+  const {id,proof,action,content}=z.object({id:oid,proof:z.string().regex(/^[a-f0-9]{64}$/),
+    action:z.enum(['view','reply','reopen']),content:string(1,5000).optional()}).strict().parse(req.body);
+  const guest=await tickets.findOne({_id:id,userId:null}).select('email status autoCloseAt').lean();
+  ensure(guest&&equal(guestProof(guest),proof),404,'Ticket link is invalid or expired');
+  if(overdue(guest))await closeDueTickets(new Date(),id);
+  const ticket=await transaction(async()=>{
+    const row=await tickets.findOne({_id:id,userId:null});
+    ensure(row&&equal(guestProof(row),proof),404,'Ticket link is invalid or expired');
+    if(action==='reopen')await reopen(row);
+    if(action==='reply'){
+      ensure(content,400,'Write a reply first');
+      ensure(!['Closed','Resolved'].includes(row.status)&&!overdue(row),409,'This ticket is closed. Refresh to view its status.');
+      const conversation=await conversations.findOne({ticketId:row._id});
+      ensure(conversation,404,'Ticket conversation not found');
+      await addMessage(conversation,null,content);
+      await tickets.updateOne({_id:id},{$set:{status:'In Progress'},$unset:{autoCloseAt:1,autoCloseStartedAt:1}});
+    }
+    return tickets.findById(id).select('ticketId subject status autoCloseAt closedAt updatedAt').lean();
+  });
+  send(res,ticket);
+});
 supportRoutes.post('/tickets/:id/reply',async(req,res)=>send(res,await replyTicket(req),201));
 export const adminCommunication=Router();
 adminCommunication.get('/notification-recipients',recipientsFor('notification'));
@@ -177,17 +217,24 @@ adminCommunication.patch('/support/tickets/:id/status',async(req,res)=>{
     const row=await tickets.findById(key(req));
     ensure(row,404,'Ticket not found');
     const now=new Date();
+    ensure(!overdue(row),409,'The deadline has passed. Refresh this ticket to see its closure.');
+    if(row.status==='Closed'&&input.status!=='Closed')ensure(now<reopenUntil(row),409,'The seven-day reopening window has ended.');
     const closedAt=input.status==='Closed'
       ?(row.status==='Closed'?row.closedAt??row.updatedAt??now:now):undefined;
     await tickets.updateOne({_id:row._id},closedAt
-      ?{$set:{...input,closedAt}}:{$set:input,$unset:{closedAt:1}});
+      ?{$set:{...input,closedAt},$unset:{autoCloseAt:1,autoCloseStartedAt:1}}
+      :{$set:input,$unset:{closedAt:1,...(input.status==='Awaiting Student Reply'?{}:{autoCloseAt:1,autoCloseStartedAt:1})}});
     if(row.status!==input.status){
       // Closed attachments are queued atomically when the ticket is purged.
       await supportScreenshots.updateMany({ticketId:row._id,deleting:{$ne:true}},input.status==='Resolved'
         ?{$set:{deleteAfter:screenshotExpiry(now)}}
         :{$unset:{deleteAfter:1}});
     }
-    if(row.userId)await notify(row.userId,'Support ticket updated',input.status,'/student/support?record='+row._id);
+    if(closedAt&&row.status!=='Closed'){
+      row.status='Closed';
+      row.closedAt=closedAt;
+      await ticketNotice(row,[row.subject,closedText(row)]);
+    }else if(row.userId)await notify(row.userId,'Support ticket updated',input.status,'/student/support?record='+row._id);
     await audit(req.account._id,'support.status',row._id,input);
   });
   send(res,{updated:true});

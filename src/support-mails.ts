@@ -2,7 +2,7 @@ import {createHmac} from 'node:crypto';
 import {Router,type Request,type Response} from 'express';
 import {z} from 'zod';
 import {config} from './config.js';
-import {emailOutbox,supportMailMessages,supportMailThreads,transaction} from './models.js';
+import {tickets,emailOutbox,supportMailMessages,supportMailThreads,transaction} from './models.js';
 import {audit,duplicate,ensure,equal,escaped,HttpError,key,oid,send,string} from './http.js';
 import {queueAddressMail} from './email.js';
 import {mailRouteAvailable} from './mail-routing.js';
@@ -96,6 +96,13 @@ async function storeIncoming(address:string,from:string,providerId:string,email:
   try{
     await transaction(async()=>{
       if(await supportMailMessages.exists({providerId}))return;
+      // A matching inbound mail pauses a deadline. Keep the mail body in the staff inbox.
+      const reference=subject.match(/\bDI-T-[0-9a-f]{12}\b/i)?.[0].toUpperCase();
+      if(reference && !headers['auto-submitted']?.startsWith('auto-')){
+        await tickets.updateOne({ticketId:reference,email:from,status:'Awaiting Student Reply',
+          autoCloseStartedAt:{$lte:when},autoCloseAt:{$gt:when}},
+          {$set:{status:'In Progress'},$unset:{autoCloseAt:1,autoCloseStartedAt:1}});
+      }
       const referencesQuery=[{messageId:{$in:references}},...(messageId?[{references:messageId}]:[])];
       const matches=await supportMailMessages.find({$or:referencesQuery}).select('threadId').limit(60).lean();
       const thread=matches.length&&await supportMailThreads.findOne({_id:{$in:matches.map(match=>match.threadId)},mailbox:address,
