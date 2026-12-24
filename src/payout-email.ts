@@ -37,22 +37,22 @@ export async function deliverNextPayoutEmail(){
   const lease={_id:payout._id,emailStatus:'pending',emailAttempts:payout.emailAttempts};
   const provider=payout.emailProvider??'resend';
   if(now.getTime()-new Date(payout.emailFirstAt).getTime()>=emailRetryWindow(provider)){
-    await coordinatorPayouts.updateOne(lease,{$set:{emailStatus:'failed'}});
+    await coordinatorPayouts.updateOne(lease,{$set:{emailStatus:'failed',emailRetryExpired:true}});
     return;
   }
   const receipt=payoutReceipt({name:payout.recipientName,role:'College Coordinator',amount:payout.amountPaise,
     month:payout.month,reference:payout.reference,recordedAt:payout.createdAt});
   const result=await sendMail({sender:'payments',to:payout.emailTo,...receipt},'coordinator-payout/'+payout._id,provider);
   if(result?.ok){
-    await coordinatorPayouts.updateOne(lease,{$set:{emailStatus:'sent'}});
+    await coordinatorPayouts.updateOne(lease,{$set:{emailStatus:'sent'},$unset:{emailFailureStatus:1,emailRetryExpired:1}});
     return;
   }
   if([400,401,403,422].includes(result?.status??0)){
-    await coordinatorPayouts.updateOne(lease,{$set:{emailStatus:'failed'}});
+    await coordinatorPayouts.updateOne(lease,{$set:{emailStatus:'failed',emailFailureStatus:result.status}});
     return;
   }
   const delay=Math.min(brevoCompatible(provider)?5:60,2**Math.min(6,payout.emailAttempts))*60_000;
-  await coordinatorPayouts.updateOne(lease,{$set:{emailNextAt:new Date(Date.now()+delay)}});
+  await coordinatorPayouts.updateOne(lease,{$set:{emailFailureStatus:result.status??0,emailNextAt:new Date(Date.now()+delay)}});
 }
 
 export function startPayoutEmailWorker(){

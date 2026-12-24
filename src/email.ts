@@ -131,10 +131,10 @@ export async function deliverNextEmail(){
   if(result?.ok){
     if(result.messageId&&row.mail.threadMessage)await supportMailMessages.updateOne(
       {_id:row.mail.threadMessage,outboxId:row._id,direction:'outgoing'},{$set:{messageId:result.messageId}});
-    await emailOutbox.updateOne(filter,{$set:{status:'sent'}});
+    await emailOutbox.updateOne(filter,{$set:{status:'sent'},$unset:{failureStatus:1,retryExpired:1}});
   }
-  else if(expired||[400,401,403,422].includes(result?.status??0))await emailOutbox.updateOne(filter,{$set:{status:'failed'}});
-  else await emailOutbox.updateOne(filter,{$set:{nextAt:new Date(Date.now()+Math.min(brevoCompatible(provider)?5:60,2**row.attempts)*60_000)}});
+  else if(expired||[400,401,403,422].includes(result?.status??0))await emailOutbox.updateOne(filter,{$set:{status:'failed',retryExpired:expired,...(expired?{}:{failureStatus:result?.status??0})}});
+  else await emailOutbox.updateOne(filter,{$set:{failureStatus:result?.status??0,nextAt:new Date(Date.now()+Math.min(brevoCompatible(provider)?5:60,2**row.attempts)*60_000)}});
   return true;
 }
 export function startEmailWorker(){

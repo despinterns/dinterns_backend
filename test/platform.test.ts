@@ -1786,6 +1786,20 @@ test('admins can change mail routing and register a compatible provider through 
     assert.deepEqual(subjects,['Reset your DInterns password','Queued before routing change']);
     assert.equal((await models.emailOutbox.findById(queued._id))?.provider,'relay');
     assert.equal((await models.emailOutbox.findById(queued._id))?.status,'sent');
+    const failed=await queueAddressMail('failed@example.com','info','Rejected mail',{lines:['private mail body']});
+    await models.emailOutbox.updateOne({_id:failed._id},{$set:{nextAt:new Date(0)}});
+    globalThis.fetch=async()=>Response.json({message:'private provider response'},{status:403});
+    await deliverNextEmail();
+    const receipt=await models.coordinatorPayouts.create({emailStatus:'failed',emailTo:'receipt@example.com',reference:'private reference'});
+    const failures='/api/admin/operations/health/email-failures';
+    await supertest(createApp()).get(failures).expect(401);
+    await admin.get(failures+'?page=0').expect(400);
+    const details=(await admin.get(failures).expect(200)).body.data;
+    assert.equal(details.items.find((item:{to:string})=>item.to==='failed@example.com').failureStatus,403);
+    assert.ok(details.items.some((item:{to:string})=>item.to==='receipt@example.com'));
+    assert.ok(!JSON.stringify(details).includes('private'));
+    await models.coordinatorPayouts.deleteOne({_id:receipt._id});
+    await models.emailOutbox.deleteOne({_id:failed._id});
   }finally{
     globalThis.fetch=previousFetch;
     await models.mailRoutingSettings.deleteOne({_id:'main'});

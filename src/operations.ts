@@ -79,6 +79,23 @@ async function media(){
     return {name:'Cloudinary',status:'Online',info:(usage.storage.usage/1048576).toFixed(1)+' MB stored · '+usage.resources+' assets'};
   }catch{return {name:'Cloudinary',status:'Usage unavailable',info:'Check usage permissions or retry later'};}
 }
+operations.get('/health/email-failures',rateLimit({...limitOptions,keyGenerator:perAccount,limit:30}),async(req,res)=>{
+  const page=z.coerce.number().int().min(1).max(100000).default(1).parse(req.query.page);
+  const limit=10;
+  // Only project delivery metadata. Keep message bodies, payout references and provider responses private.
+  const [result]=await emailOutbox.aggregate([
+    {$match:{status:'failed'}},
+    {$project:{to:1,subject:1,category:1,provider:1,attempts:1,updatedAt:1,failureStatus:1,retryExpired:1}},
+    {$unionWith:{coll:coordinatorPayouts.collection.name,pipeline:[
+      {$match:{emailStatus:'failed'}},
+      {$project:{to:'$emailTo',subject:{$literal:'Coordinator payout receipt'},category:{$literal:'payments'},
+        provider:'$emailProvider',attempts:'$emailAttempts',updatedAt:1,failureStatus:'$emailFailureStatus',retryExpired:'$emailRetryExpired'}},
+    ]}},
+    {$facet:{items:[{$sort:{updatedAt:-1,_id:-1}},{$skip:(page-1)*limit},{$limit:limit}],count:[{$count:'total'}]}},
+  ]);
+  send(res,{items:result.items,total:result.count[0]?.total??0,page,limit});
+});
+
 operations.get('/health',rateLimit({...limitOptions,keyGenerator:perAccount,windowMs:60000,limit:10}),async(_req,res)=>{
   const [primary,labs,cloudinary,pending,failed,coordPending,coordFailed]=await Promise.all([
     database('Main database',async()=>mongoose.connection),
@@ -86,8 +103,9 @@ operations.get('/health',rateLimit({...limitOptions,keyGenerator:perAccount,wind
     media(),emailOutbox.countDocuments({status:'pending'}),emailOutbox.countDocuments({status:'failed'}),
     coordinatorPayouts.countDocuments({emailStatus:'pending'}),coordinatorPayouts.countDocuments({emailStatus:'failed'}),
   ]);
+  const minutes=Math.floor(process.uptime()/60);
   send(res,{checked:new Date(),services:[
-    {name:'API server',status:'Online',info:Math.floor(process.uptime()/60)+' min uptime · '+Math.round(process.memoryUsage().rss/1048576)+' MB RAM'},
+    {name:'API server',status:'Online',info:Math.floor(minutes/60)+' hr '+minutes%60+' min uptime · '+Math.round(process.memoryUsage().rss/1048576)+' MB RAM'},
     primary,labs,cloudinary,service('PayU',payuConfigured,config.PAYU_ENV),
     service('Resend',config.RESEND_API_KEY),service('Brevo',config.BREVO_API_KEY),
     service('Inbound email',config.RESEND_INBOUND_API_KEY&&config.RESEND_WEBHOOK_SECRET),
