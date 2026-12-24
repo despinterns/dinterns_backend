@@ -75,13 +75,21 @@ export async function identityQr(userId:unknown){
   return {url,qr:await QRCode.toDataURL(url,{width:240,margin:4})};
 }
 
+const adminCode=(id:unknown)=>'DI-ADM-'+createHash('sha256').update('admin:'+String(id)).digest('hex').slice(0,12).toUpperCase();
+export async function myIdentityCard(account:Account){
+  if(account.role!=='admin')return adminIdentityCard(String(account._id));
+  const {fullName,createdAt,email}=account;
+  return {kind:'Admin',user:{fullName,createdAt,email},code:adminCode(account._id),...await identityQr(account._id)};
+}
+
 export async function verifyIdentity(token:string){
   const unavailable={status:'unavailable'};
   if(!/^[a-f0-9]{32}$/.test(token))return unavailable;
   const owner=await users.findOne({cardToken:token,accountStatus:'active',employeeRemovedAt:null,
-    role:{$in:['student','coordinator','employee']}}).select('role fullName createdAt').lean();
+    role:{$in:['student','coordinator','employee','admin']}}).select('role fullName createdAt').lean();
   if(!owner)return unavailable;
   const member={fullName:owner.fullName,joined:owner.createdAt};
+  if(owner.role==='admin')return {...member,code:adminCode(owner._id),status:'admin'};
   if(owner.role==='employee')return {...member,code:employeeCode(owner._id),status:'employee'};
   const rows=await enrollments.find({userId:owner._id,applicationStatus:'approved',certificateStatus:{$ne:'revoked'}})
     .select('internshipStatus deadlineAt').lean();

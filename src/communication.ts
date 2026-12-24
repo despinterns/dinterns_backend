@@ -2,6 +2,7 @@ import {recipientOptions,recipientsFor} from './recipients.js';
 import {randomBytes} from 'node:crypto';
 import {Router,type Request} from 'express';
 import {rateLimit} from 'express-rate-limit';
+import {limitOptions,perAccount} from './request-limits.js';
 import {config} from './config.js';
 import {z} from 'zod';
 import {users,notifications,conversations,messages,tickets,supportScreenshots,enrollments,announcements,domains,transaction} from './models.js';
@@ -75,14 +76,14 @@ async function createTicket(fields:Record<string,unknown>,actor:Request['account
   return ticket;
 }
 export const contactRoutes=Router();
-contactRoutes.post('/',rateLimit({windowMs:15*60_000,limit:config.NODE_ENV==='test'?100:5}),parseScreenshots,async(req,res)=>{
+contactRoutes.post('/',rateLimit({...limitOptions,windowMs:15*60_000,limit:config.NODE_ENV==='test'?100:5}),parseScreenshots,async(req,res)=>{
   const input=ticketFields.extend({fullName:candidateName,email,phone:string(7,25).regex(/^\+?[\d ().-]+$/,'Enter a valid phone number').optional()}).strict().parse(req.body);
   const {fullName,...fields}=input;
   const ticket=await createTicketWithScreenshots(req.files as Express.Multer.File[]??[],()=>createTicket({...fields,studentName:fullName},null));
   send(res,{ticketId:ticket.ticketId},201);
 });
 export const supportRoutes=Router();
-const memberUploadLimit=rateLimit({windowMs:15*60_000,limit:config.NODE_ENV==='test'?100:5});
+const memberUploadLimit=rateLimit({...limitOptions,keyGenerator:perAccount,windowMs:15*60_000,limit:config.NODE_ENV==='test'?100:5});
 supportRoutes.post('/tickets',(req,res,next)=>req.is('multipart/form-data')?memberUploadLimit(req,res,next):next(),parseScreenshots,async(req,res)=>{
   const input=ticketFields.extend({enrollmentId:oid.optional()}).strict().parse(req.body);
   const row=await createTicketWithScreenshots(req.files as Express.Multer.File[]??[],async()=>{
@@ -151,7 +152,7 @@ supportRoutes.post('/tickets/:id/reopen',async(req,res)=>{
 
 // Guests receive a private, ticket-specific capability in the email fragment.
 // POST keeps the proof out of server URL logs and prevents email scanners reopening a request.
-contactRoutes.post('/follow-up',rateLimit({windowMs:60_000,limit:30}),async(req,res)=>{
+contactRoutes.post('/follow-up',rateLimit({...limitOptions,windowMs:60_000,limit:30}),async(req,res)=>{
   noStore(res);
   const {id,proof,action,content}=z.object({id:oid,proof:z.string().regex(/^[a-f0-9]{64}$/),
     action:z.enum(['view','reply','reopen']),content:string(1,5000).optional()}).strict().parse(req.body);

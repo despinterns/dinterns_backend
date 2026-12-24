@@ -2,6 +2,7 @@ import {readCommissionSettings} from './coordinator-commission.js';
 import {Router,type Request,type Response} from 'express';
 import {randomUUID} from 'node:crypto';
 import {rateLimit} from 'express-rate-limit';
+import {limitOptions} from './request-limits.js';
 import bcrypt from 'bcryptjs';
 import QRCode from 'qrcode';
 import {z} from 'zod';
@@ -29,7 +30,7 @@ payoutAccess.get('/',async(req,res)=>{
   const row=await companyPayoutSettings.findById(settingsId).select('managerId').lean();
   send(res,{manager:String(row?.managerId??'')===String(req.account._id),signInAvailable:!row?.managerId});
 });
-payoutAccess.post('/sign-in',rateLimit({windowMs:15*60_000,limit:10,keyGenerator:req=>'payout:'+req.account._id}),async(req,res)=>{
+payoutAccess.post('/sign-in',rateLimit({...limitOptions,windowMs:15*60_000,limit:10,keyGenerator:req=>'payout:'+req.account._id}),async(req,res)=>{
   const {password}=z.object({password:z.string().min(1).max(100)}).strict().parse(req.body);
   ensure(!await companyPayoutSettings.exists({_id:settingsId,managerId:{$exists:true}}),409,'A payout manager has already been assigned');
   const admin=await users.findOne({_id:req.account._id,role:'admin',accountStatus:'active'}).select('+passwordHash');

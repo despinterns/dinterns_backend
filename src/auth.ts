@@ -2,6 +2,7 @@ import {checkFactor} from './admin-factor.js';
 import {randomBytes,createHash} from 'node:crypto';
 import {Router,type Request,type Response,type NextFunction,type CookieOptions} from 'express';
 import {rateLimit} from 'express-rate-limit';
+import {accountTraffic,limitOptions,perAccount} from './request-limits.js';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import {z} from 'zod';
@@ -45,7 +46,7 @@ export async function auth(req:Request,res:Response,next:NextFunction){
   req.sessionId=credentials.sessionId;
   if(!short) token(res,credentials.sessionId,credentials.remember,'access');
   noStore(res);
-  next();
+  return accountTraffic(req,res,next);
 }
 export function role(...accepted:Account['role'][]){
   return (req:Request,_res:Response,next:NextFunction)=>{
@@ -59,19 +60,21 @@ export function accountView(account:Account){
 }
 const challengePrefix = config.NODE_ENV==='test'?'00':'0000';
 export const authentication = Router();
-function tooManyAuthRequests(_req:Request,res:Response){
-  noStore(res);
-  const retryAfterSeconds=Number(res.getHeader('Retry-After'));
-  res.status(429).json({error:{message:'Too many requests. Please try again later.',retryAfterSeconds}});
-}
 const authWindow=15*60_000;
-const limited=rateLimit({windowMs:authWindow,limit:config.NODE_ENV==='test'?100:12,handler:tooManyAuthRequests});
-const limitLoginTraffic=rateLimit({windowMs:60_000,limit:120,handler:tooManyAuthRequests});
+const limited=rateLimit({...limitOptions,windowMs:authWindow,limit:config.NODE_ENV==='test'?200:60});
+const passwordLimit=rateLimit({...limitOptions,windowMs:authWindow,limit:12,keyGenerator:perAccount});
+const emailLimit=rateLimit({...limitOptions,windowMs:authWindow,limit:req=>req.route.path.endsWith('/otp')?5:12,
+  keyGenerator:req=>{
+    const address=email.safeParse(req.body?.email);
+    return req.route.path+':'+(address.success?hmac(config.JWT_SECRET,address.data):'invalid');
+  },
+});
+const limitLoginTraffic=rateLimit({...limitOptions,limit:120});
 const limitLoginAttempts=rateLimit({
-  windowMs:authWindow,limit:12,skipSuccessfulRequests:true,handler:tooManyAuthRequests,
+  ...limitOptions,windowMs:authWindow,limit:12,skipSuccessfulRequests:true,
   keyGenerator:(_req,res)=>res.locals.loginLimitKey,
 });
-authentication.get('/challenge',limited,(_req,res)=>{
+authentication.get('/challenge',rateLimit({...limitOptions,limit:30}),(_req,res)=>{
   const challenge=Date.now()+'.'+randomBytes(24).toString('hex');
   noStore(res);
   send(res,{challenge,signature:hmac(config.JWT_SECRET,'signup:'+challenge),prefix:challengePrefix});
@@ -80,7 +83,7 @@ const otp=z.string().trim().regex(/^\d{6}$/,'Enter the six-digit email code');
 const signupVerification=z.object({
   email,challenge:z.string().regex(/^\d{13}\.[a-f0-9]{48}$/),signature:z.string().length(64),proof:z.number().int().min(0).max(10_000_000),
 }).strict();
-authentication.post('/signup/otp',limited,async(req,res)=>{
+authentication.post('/signup/otp',limited,emailLimit,async(req,res)=>{
   const input=signupVerification.parse(req.body);
   const age=Date.now()-Number(input.challenge.split('.')[0]);
   ensure(age>=0&&age<300_000&&equal(input.signature,hmac(config.JWT_SECRET,'signup:'+input.challenge)),400,'Refresh the signup verification and try again');
@@ -101,7 +104,7 @@ function signIn(res:Response,user:Account,sessionId:unknown,remember:boolean,sta
   token(res,String(sessionId),remember,'refresh');
   noStore(res);send(res,accountView(user),status);
 }
-authentication.post('/signup',limited,async(req,res)=>{
+authentication.post('/signup',limited,emailLimit,async(req,res)=>{
   const input=signup.parse(req.body);
   const verification=await checkEmailOtp('signup',input.email,input.code);
   const hash=await bcrypt.hash(input.password,costs);
@@ -151,7 +154,7 @@ authentication.post('/logout',async(req,res)=>{
   res.clearCookie(access,cookie).clearCookie(refresh,cookie);
   send(res,{signedOut:true});
 });
-authentication.post('/change-password',limited,auth,async(req,res)=>{
+authentication.post('/change-password',auth,passwordLimit,async(req,res)=>{
   const input=z.object({currentPassword:z.string().min(1).max(100),password}).strict().parse(req.body);
   const user=await users.findById(req.account._id).select('+passwordHash');
   ensure(user&&await bcrypt.compare(input.currentPassword,user.passwordHash),403,'Current password is incorrect');
@@ -165,14 +168,14 @@ authentication.post('/change-password',limited,auth,async(req,res)=>{
   send(res,{signedOut:true});
 });
 const resetBinding=(user:{_id:unknown;sessionVersion:number})=>String(user._id)+':'+user.sessionVersion;
-authentication.post('/password-reset/otp',limited,async(req,res)=>{
+authentication.post('/password-reset/otp',limited,emailLimit,async(req,res)=>{
   const input=z.object({email}).strict().parse(req.body);
   ensure(await mailRouteAvailable('passwordReset'),503,'Password reset email is temporarily unavailable');
   const user=await users.findOne({email:input.email,accountStatus:'active'}).select('_id sessionVersion').lean();
   noStore(res);send(res,{accepted:true});
   if(user)void issueEmailOtp('reset',input.email,resetBinding({_id:user._id,sessionVersion:user.sessionVersion})).catch(()=>console.warn('Password reset email could not be prepared'));
 });
-authentication.post('/password-reset',limited,async(req,res)=>{
+authentication.post('/password-reset',limited,emailLimit,async(req,res)=>{
   const input=z.object({email,code:otp,password}).strict().parse(req.body);
   const user=await users.findOne({email:input.email,accountStatus:'active'}).select('_id sessionVersion').lean();
   const verification=await checkEmailOtp('reset',input.email,input.code,user?resetBinding({_id:user._id,sessionVersion:user.sessionVersion}):'unknown');
@@ -183,13 +186,13 @@ authentication.post('/password-reset',limited,async(req,res)=>{
 // Exchange the email code for a short-lived, single-use grant tied to this login.
 const profileBinding=(req:Request)=>resetBinding(req.account)+':'+req.sessionId;
 const grantDigest=(req:Request,token:string)=>hmac(config.JWT_REFRESH_SECRET,'profile-reset:'+profileBinding(req)+':'+token);
-authentication.post('/change-password/otp',limited,auth,async(req,res)=>{
+authentication.post('/change-password/otp',auth,passwordLimit,async(req,res)=>{
   noStore(res);
   z.object({}).strict().parse(req.body??{});
   await issueEmailOtp('profile-reset',req.account.email,profileBinding(req));
   send(res,{accepted:true});
 });
-authentication.post('/change-password/verify',limited,auth,async(req,res)=>{
+authentication.post('/change-password/verify',auth,passwordLimit,async(req,res)=>{
   noStore(res);
   const {code}=z.object({code:otp}).strict().parse(req.body);
   const row=await checkEmailOtp('profile-reset',req.account.email,code,profileBinding(req));
@@ -199,7 +202,7 @@ authentication.post('/change-password/verify',limited,auth,async(req,res)=>{
   ensure(grant.modifiedCount,400,'Code already used or expired. Request a new code.');
   send(res,{token});
 });
-authentication.post('/change-password/reset',limited,auth,async(req,res)=>{
+authentication.post('/change-password/reset',auth,passwordLimit,async(req,res)=>{
   noStore(res);
   const {token,password:next}=z.object({token:z.string().regex(/^[a-f0-9]{64}$/),password}).strict().parse(req.body);
   const digest=grantDigest(req,token);

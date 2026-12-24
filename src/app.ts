@@ -6,12 +6,13 @@ import cookieParser from 'cookie-parser';
 import cors from 'cors';
 import helmet from 'helmet';
 import {rateLimit} from 'express-rate-limit';
+import {limitOptions} from './request-limits.js';
 import mongoose from 'mongoose';
 import multer from 'multer';
 import {z} from 'zod';
 import {config,paymentsConfigured,policyVersion,rulesVersion} from './config.js';
 import {authentication,auth,role} from './auth.js';
-import {student,publicDomains,adminIdentityCard,identityQr,verifyIdentity} from './workflow.js';
+import {student,publicDomains,myIdentityCard,adminIdentityCard,identityQr,verifyIdentity} from './workflow.js';
 import {admin,communityCounts} from './admin.js';
 import {coordinatorApply,coordinatorDashboard,paymentTestMode} from './coordinators.js';
 import {contactRoutes,conversationRoutes,notificationRoutes,supportRoutes} from './communication.js';
@@ -36,24 +37,24 @@ export function createApp(){
   app.disable('x-powered-by');
   app.set('trust proxy',config.TRUST_PROXY_HOPS);
   app.use(helmet({crossOriginResourcePolicy:{policy:'same-site'}}));
-  app.get('/health',(_req,res)=>{
+  app.get('/health',rateLimit({...limitOptions,limit:60}),(_req,res)=>{
     const revision=process.env.RENDER_GIT_COMMIT;
     if(revision&&/^[a-f0-9]{40}$/.test(revision))res.set('X-DInterns-Revision',revision);
     const ready=mongoose.connection.readyState===1;
     res.status(ready?200:503).json({status:ready?'ok':'unavailable'});
   });
-  app.post('/api/payments/webhook',express.raw({type:'application/json',limit:'128kb'}),webhook);
-  const payuLimiter=rateLimit({windowMs:60_000,limit:240});
+  app.post('/api/payments/webhook',rateLimit({...limitOptions,limit:240}),express.raw({type:'application/json',limit:'128kb'}),webhook);
+  const payuLimiter=rateLimit({...limitOptions,windowMs:60_000,limit:240});
   const payuForm=express.urlencoded({extended:false,limit:'32kb',parameterLimit:80});
   app.post('/api/payments/payu/return',payuLimiter,payuForm,payuReturn);
   app.post('/api/payments/payu/webhook',payuLimiter,payuForm,express.json({limit:'32kb'}),payuWebhook);
-  app.post('/api/webhooks/resend',express.raw({type:'application/json',limit:'256kb'}),resendWebhook);
+  app.post('/api/webhooks/resend',rateLimit({...limitOptions,limit:240}),express.raw({type:'application/json',limit:'256kb'}),resendWebhook);
   app.use('/api',cors({
     origin:(origin,callback)=>callback(null,origin===config.FRONTEND_URL),credentials:true,
-    allowedHeaders:['Content-Type','X-DInterns'],methods:['GET','POST','PATCH','DELETE','OPTIONS'],maxAge:600,
+    exposedHeaders:['Retry-After','RateLimit','RateLimit-Policy'],allowedHeaders:['Content-Type','X-DInterns'],methods:['GET','POST','PATCH','DELETE','OPTIONS'],maxAge:600,
   }));
-  app.use('/api',rateLimit({
-    windowMs:60_000,limit:config.NODE_ENV==='test'?2000:240,
+  app.use('/api',rateLimit({...limitOptions,
+    windowMs:60_000,limit:config.NODE_ENV==='test'?2000:600,
     // Sign-in has its own traffic and account limits.
     skip:req=>req.method==='POST'&&/^\/auth\/login\/?$/i.test(req.path),
   }));
@@ -73,7 +74,7 @@ export function createApp(){
   app.use('/api/virtual-labs',labCatalogue);
   app.use('/api/auth',authentication);
   app.use('/api/contact',contactRoutes);
-  app.get('/api/verify-id/:token',rateLimit({windowMs:60_000,limit:30}),async(req,res)=>{
+  app.get('/api/verify-id/:token',rateLimit({...limitOptions,windowMs:60_000,limit:30}),async(req,res)=>{
     noStore(res);
     send(res,await verifyIdentity(String(req.params.token)));
   });
@@ -87,7 +88,7 @@ export function createApp(){
     app.use('/api/portfolios',publicPortfolio);
     app.use('/api/student/portfolio',auth,role('student','coordinator'),ownerPortfolio);
   }
-  app.post('/api/certificates/verify',rateLimit({windowMs:60_000,limit:12}),async(req,res)=>{
+  app.post('/api/certificates/verify',rateLimit({...limitOptions,windowMs:60_000,limit:12}),async(req,res)=>{
     noStore(res);
     const {id}=z.object({id:z.union([enrollmentCode,z.string().trim().toUpperCase().regex(/^DI\/EXAM\/[A-F0-9]{16}$/),z.string().trim().toUpperCase().regex(labCertificateId)])}).strict().parse(req.body);
     if(labCertificateId.test(id)){
@@ -128,6 +129,7 @@ export function createApp(){
   app.use('/api/student',auth,role('student','coordinator'),student);
   app.use('/api/coordinator-application',auth,role('student','coordinator'),coordinatorApply);
   app.use('/api/coordinator',auth,role('coordinator'),coordinatorDashboard);
+  app.get('/api/account/card',auth,async(req,res)=>send(res,await myIdentityCard(req.account)));
   app.get('/api/employee/card',auth,role('employee'),async(req,res)=>{
     noStore(res);
     send(res,await identityQr(req.account._id));

@@ -2,6 +2,7 @@ import {randomBytes} from 'node:crypto';
 import mongoose from 'mongoose';
 import {Router,type Request,type Response} from 'express';
 import {rateLimit} from 'express-rate-limit';
+import {limitOptions,perAccount} from './request-limits.js';
 import {z} from 'zod';
 import {config} from './config.js';
 import type {Account} from './auth.js';
@@ -191,7 +192,7 @@ ownerRouter.get('/approved-projects',async(req,res)=>{
   send(res,await approvedProjects(row.userId));
 });
 
-const assetLimiter=rateLimit({windowMs:60000,limit:8});
+const assetLimiter=rateLimit({...limitOptions,keyGenerator:perAccount,windowMs:60000,limit:8});
 ownerRouter.post('/assets/:kind',assetLimiter,async(req,res,next)=>{
   const kind=assetKind.parse(req.params.kind);
   const {revision:expected}=revision.parse(req.query);
@@ -289,14 +290,14 @@ async function renderPortfolioExport(row:Row,owner:boolean){
     certificates:row.content.sections.credentials?portfolioExportCredentials(row.userId,row.content.credentials):undefined,
   });
 }
-const exportLimiter=rateLimit({windowMs:60_000,limit:12});
+const exportLimiter=rateLimit({...limitOptions,windowMs:60_000,limit:12});
 publicRouter.get('/:slug/pdf',exportLimiter,async(req,res)=>{
   const row=await guestRow(req);
   const bytes=await renderPortfolioExport(row,false);
   await ensureGuestRevision(req,row);
   res.attachment('DInterns-Portfolio.pdf').send(bytes);
 });
-ownerRouter.get('/pdf',exportLimiter,async(req,res)=>{
+ownerRouter.get('/pdf',rateLimit({...limitOptions,keyGenerator:perAccount,limit:12}),async(req,res)=>{
   const row=await requireRow(req);
   const bytes=await renderPortfolioExport(row,true);
   const current=await requireRow(req);

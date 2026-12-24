@@ -1,6 +1,7 @@
 import {randomBytes} from 'node:crypto';
 import {Router} from 'express';
 import {rateLimit} from 'express-rate-limit';
+import {limitOptions,perAccount} from './request-limits.js';
 import {z} from 'zod';
 import {config} from './config.js';
 import {linkedinStates} from './models.js';
@@ -10,7 +11,7 @@ const client=config.LINKEDIN_CLIENT_ID,secret=config.LINKEDIN_CLIENT_SECRET;
 export const linkedinEnabled=Boolean(client&&secret);
 const redirect=config.FRONTEND_URL+'/linkedin/callback';
 export const linkedin=Router();
-linkedin.use(rateLimit({windowMs:60000,limit:12}));
+linkedin.use(rateLimit({...limitOptions,keyGenerator:perAccount,windowMs:60000,limit:12}));
 linkedin.post('/start',async(req,res)=>{
   ensure(linkedinEnabled,503,'LinkedIn posting is not configured');
   const {text}=z.object({text:z.string().trim().min(1).max(2900)}).strict().parse(req.body);

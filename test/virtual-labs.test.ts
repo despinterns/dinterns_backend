@@ -118,8 +118,17 @@ test('domain labs persist on the second database, enforce progression and preser
   const preSubmission=(await student.get(path)).body.data;
   assert.equal(preSubmission.revision,saved.revision);
   assert.equal(preSubmission.active.submissions.length,0);
+  const activityPath='/api/admin/activity';
+  assert.equal((await admin.get(activityPath).expect(200)).body.data.sections['virtual-labs'],false);
   state=(await write(student.post(attemptPath+'/submit')).send({revision:saved.revision,files:internFiles}).expect(200)).body.data;
   assert.deepEqual(state.active.submissions[0].checks,preview.checks);
+  const activity=(await admin.get(activityPath).expect(200)).body.data;
+  assert.equal(activity.sections['virtual-labs'],true);
+  const labNotice=(item:{href:string})=>item.href==='/admin/virtual-labs';
+  assert.equal((await admin.get('/api/notifications').expect(200)).body.data.items.filter(labNotice).length,1);
+  assert.equal((await student.get('/api/notifications').expect(200)).body.data.items.some(labNotice),false);
+  await write(admin.patch(activityPath)).send({section:'virtual-labs',through:activity.through}).expect(200);
+  assert.equal((await admin.get(activityPath)).body.data.sections['virtual-labs'],false);
   assert.equal(state.active.submissions[0].status,'pending');
   assert.equal(state.active.level,0);
   assert.equal((await admin.get(studentsPath).expect(200)).body.data.items[0].status,'Awaiting review');

@@ -74,6 +74,13 @@ test('payout access, staff permissions, allocations and private PDF history work
   assert.equal(staffCard.code,'DI-EMP-'+worker._id.slice(-10).toUpperCase());
   assert.equal(staffCard.qr,(await employee.get('/api/employee/card')).body.data.qr);
   assert.equal(staffCard.user.email,'employee@example.com');
+  assert.deepEqual((await employee.get('/api/account/card').expect(200)).body.data,staffCard);
+  const adminCard=(await manager.get('/api/account/card').expect(200)).body.data;
+  assert.equal(adminCard.kind,'Admin');
+  const verified=(await manager.get('/api'+new URL(adminCard.url).pathname).expect(200)).body.data;
+  assert.equal(verified.status,'admin');
+  assert.equal(verified.code,adminCard.code);
+  assert.equal(verified.email,undefined);
   const staffUrl=(await employee.get('/api/employee/card')).body.data.url;
   const staffCheck='/api'+new URL(staffUrl).pathname;
   assert.equal((await supertest(app).get(staffCheck).expect(200)).body.data.status,'employee');

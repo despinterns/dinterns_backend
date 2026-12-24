@@ -5,7 +5,7 @@ import {z} from 'zod';
 import {config,paymentsConfigured} from './config.js';
 import {paymentTestMode} from './coordinators.js';
 import {duplicate,ensure,key,noStore,oid,send} from './http.js';
-import {labPayments,users} from './models.js';
+import {labPayments,notifications,users} from './models.js';
 import {apiRequest,apiRoutes,assignmentHandoff,files,labDefinition,labFee,labLevels,oldLabSeeds,parseApi,simulateRequest,slug,type LabFiles} from './lab-curriculum.js';
 import {labStorage,requireVirtualLabsAvailable,virtualLabsUnderMaintenance,type LabAttempt,type LabStudent,type LabSubmission} from './lab-storage.js';
 import {labCertificatePdf,servePdf} from './documents.js';
@@ -293,6 +293,16 @@ studentLabs.post('/:id/submit',async(req,res)=>{
   if(status==='approved')approved(row,active,req.account.fullName);
   const next=await students.findOneAndUpdate({_id:row._id,revision:row.revision},{$set:{active,awards:row.awards},$inc:{revision:1}},{new:true}).lean<LabStudent|null>();
   ensure(next,409,'This workspace changed. Reload it before continuing');
+  if(status==='pending'){
+    // The workspace has committed in the lab database. Never ask for a duplicate submission on alert failure.
+    try{
+      const admins=await users.find({role:'admin',accountStatus:'active'}).select('_id').lean();
+      const body=req.account.fullName+' submitted '+active.definition.tasks[active.level].title+' for '+active.definition.title+' ('+labLevels[active.level]+').';
+      if(admins.length)await notifications.insertMany(admins.map(({_id})=>({
+        userId:_id,title:'Lab submission awaiting review',body,href:'/admin/virtual-labs',popup:true,
+      })),{ordered:false});
+    }catch{console.error('Could not deliver lab review notifications');}
+  }
   send(res,await studentView(next));
 });
 

@@ -8,6 +8,7 @@ import {config} from './config.js';
 import {adminFactors,users,sessions,transaction} from './models.js';
 import {audit,ensure,send} from './http.js';
 import {rateLimit} from 'express-rate-limit';
+import {limitOptions,perAccount} from './request-limits.js';
 
 const key=createHash('sha256').update('admin-factor-v1:'+(config.ADMIN_FACTOR_KEY||config.JWT_REFRESH_SECRET)).digest();
 const digest=(text:string)=>createHash('sha256').update(text).digest('hex');
@@ -47,7 +48,7 @@ export async function checkFactor(id:string,token?:string){
 
 export const factorRoutes=Router();
 factorRoutes.get('/',async(req,res)=>send(res,{enabled:!!await adminFactors.exists({_id:req.account._id,enabled:true})}));
-factorRoutes.post('/',rateLimit({windowMs:60000,limit:10}),async(req,res)=>{
+factorRoutes.post('/',rateLimit({...limitOptions,keyGenerator:perAccount,windowMs:60000,limit:10}),async(req,res)=>{
   const input=z.object({action:z.enum(['setup','enable','disable']),password:z.string().min(1).max(100),code:z.string().max(6).optional()}).strict().parse(req.body);
   const id=String(req.account._id);
   const admin=await users.findById(id).select('+passwordHash');

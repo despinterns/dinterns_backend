@@ -8,6 +8,7 @@ import {settings,emailOutbox,coordinatorPayouts,transaction} from './models.js';
 
 import {cloudStorageConfigured} from './storage.js';
 import {rateLimit} from 'express-rate-limit';
+import {limitOptions,perAccount} from './request-limits.js';
 
 const features=['site','internships','exams','labs','portfolio','coordinators','contact','verification','payments'] as const;
 let cached:{until:number;value:Promise<string[]>}|undefined;
@@ -78,7 +79,7 @@ async function media(){
     return {name:'Cloudinary',status:'Online',info:(usage.storage.usage/1048576).toFixed(1)+' MB stored · '+usage.resources+' assets'};
   }catch{return {name:'Cloudinary',status:'Usage unavailable',info:'Check usage permissions or retry later'};}
 }
-operations.get('/health',rateLimit({windowMs:60000,limit:10}),async(_req,res)=>{
+operations.get('/health',rateLimit({...limitOptions,keyGenerator:perAccount,windowMs:60000,limit:10}),async(_req,res)=>{
   const [primary,labs,cloudinary,pending,failed,coordPending,coordFailed]=await Promise.all([
     database('Main database',async()=>mongoose.connection),
     labsHealth(),
