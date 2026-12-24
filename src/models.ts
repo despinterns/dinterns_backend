@@ -105,6 +105,7 @@ export const offerLetters = collection('offer_letters',{
   durationWeeks:Number, durationMonths:Number,issueDate:Date,signatory:String,reference:String,
 });
 const certFields = {
+  recommendationIssueDate:Date,
   enrollmentId:Id,userId:Id,certificateId:String,candidateName:String,domainName:String,startDate:Date,endDate:Date,issueDate:Date,
   documentVersion:Number,paymentId:Id,status:String,revokedAt:Date,revocationReason:String,signatory:String,correctionReason:String,performance:performanceField,
 };

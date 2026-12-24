@@ -374,7 +374,7 @@ admin.post('/certificates/:id/reissue',async(req,res)=>{
     const issueDate=input.issueDate??(datesChanged||previousIssueDay>endDay?endDate:row.issueDate);
     ensure(issueDate.toISOString().slice(0,10)<=endDay,400,'The issue date cannot be after the internship end date.');
     const evaluation=row.performance||!enrollment.latestSubmissionId?null:await submissions.findOne({_id:enrollment.latestSubmissionId,status:'approved'}).select('performance');
-    const fields={candidateName:input.candidateName,domainName:input.domainName??row.domainName,issueDate,
+    const fields={candidateName:input.candidateName,domainName:input.domainName??row.domainName,issueDate,recommendationIssueDate:issueDate,
       startDate,endDate,documentVersion:row.documentVersion+1,status:'issued',correctionReason:input.reason,performance:row.performance??evaluation?.performance};
     const {_id,createdAt,updatedAt,revokedAt,revocationReason,studentNameEditedAt,...base}=row.toObject();
     const changed=await certificates.updateOne({_id,documentVersion:row.documentVersion},{$set:fields,$unset:{revokedAt:1,revocationReason:1}});

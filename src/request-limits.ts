@@ -18,6 +18,7 @@ function bucket(req:Request):[string,number]{
     if(/\/(card|tasks|offer-letter|certificate|recommendation-letter|pdf|download)$/.test(path))return ['documents',30];
     return ['read',180];
   }
+  if(path.endsWith('/reissue'))return ['reissue',12];
   if(path.startsWith('/api/payments/')){
     if(path.endsWith('/promo/quote'))return ['promo',12];
     const order=path.match(/^\/api\/payments\/(exam|date-edit|portfolio|virtual-lab)\/order$/);

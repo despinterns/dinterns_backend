@@ -198,6 +198,13 @@ test('domain labs persist on the second database, enforce progression and preser
   assert.equal(await stored.students.db.db!.listCollections({name:labCertificates.collection.name}).hasNext(),false);
   await student.get(path+'/awards/'+attemptId+'/senior/pdf').expect('Content-Type',/application\/pdf/).expect(200);
   await other.get(path+'/awards/'+attemptId+'/senior/pdf').expect(404);
+  const awardPath=path+'/awards/'+attemptId;
+  await write(other.post(awardPath+'/junior/reissue')).expect(404);
+  await write(other.post(awardPath+'/senior/reissue')).expect(404);
+  const juniorDate=(await write(student.post(awardPath+'/junior/reissue')).expect(200)).body.data.issueDate;
+  assert.equal((await student.get(path+'/learning')).body.data.awards[0].issuedAt,juniorDate);
+  const seniorDate=(await write(student.post(awardPath+'/senior/reissue')).expect(200)).body.data.issueDate;
+  assert.equal((await labCertificates.findOne({attemptId}))?.issueDate.toISOString(),seniorDate);
   const publicResult=(await write(api.post('/api/certificates/verify')).send({id:verified.certificateId}).expect(200)).body.data;
   assert.equal(publicResult.type,'virtual-lab');
   assert.equal(publicResult.durationMinutes,450);

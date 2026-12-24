@@ -4,8 +4,9 @@ import mongoose,{type FilterQuery} from 'mongoose';
 import {z} from 'zod';
 import {config,paymentsConfigured} from './config.js';
 import {paymentTestMode} from './coordinators.js';
-import {duplicate,ensure,key,noStore,oid,send} from './http.js';
-import {labPayments,notifications,users} from './models.js';
+import {audit,duplicate,ensure,key,noStore,oid,send} from './http.js';
+import {indiaDay} from './internship-lifecycle.js';
+import {labCertificates,transaction,labPayments,notifications,users} from './models.js';
 import {apiRequest,apiRoutes,assignmentHandoff,files,labDefinition,labFee,labLevels,oldLabSeeds,parseApi,simulateRequest,slug,type LabFiles} from './lab-curriculum.js';
 import {labStorage,requireVirtualLabsAvailable,virtualLabsUnderMaintenance,type LabAttempt,type LabStudent,type LabSubmission} from './lab-storage.js';
 import {labCertificatePdf,servePdf} from './documents.js';
@@ -55,7 +56,7 @@ async function studentAwards(row:LabStudent|null){
     const minutes=await resolveLabAwardMinutes(award,active);
     if(award.level!=='senior')return {...award,slug,level:'junior',...labDurationFields(minutes)};
     const certificate=await syncLabCertificate(row._id,award,minutes);
-    return {...award,slug,...labDurationFields(certificate?.durationMinutes??minutes),certificateId:certificate?.status==='issued'?certificate.certificateId:undefined};
+    return {...award,issuedAt:certificate?.issueDate??award.issuedAt,slug,...labDurationFields(certificate?.durationMinutes??minutes),certificateId:certificate?.status==='issued'?certificate.certificateId:undefined};
   }));
 }
 async function studentView(row:LabStudent|null){
@@ -314,6 +315,31 @@ labTools.post('/request',async(req,res)=>{
   send(res,{status,body});
 });
 
+studentLabs.post('/awards/:id/:level/reissue',async(req,res)=>{
+  await requireVirtualLabsAvailable();
+  const level=z.enum(['junior','senior']).parse(req.params.level);
+  const attemptId=key(req),userId=req.account._id,issueDate=indiaDay(new Date());
+  const {students}=await labStorage();
+  const award={attemptId:objectId(attemptId),level:level==='junior'?{$ne:'senior'}:'senior'};
+  const filter={_id:userId,awards:{$elemMatch:award}};
+  if(level==='junior'){
+    // Bump the revision so stale workspace writes cannot restore an old award date.
+    const result=await students.updateOne(filter,{$set:{'awards.$.issuedAt':issueDate},$inc:{revision:1}});
+    ensure(result.matchedCount,404,'Junior certificate unavailable');
+  }else{
+    ensure(await students.exists(filter),404,'Senior certificate unavailable');
+    // The verified certificate in the main database owns the issue date. Preserve the lab completion timestamp.
+    await transaction(async()=>{
+      const testMode=paymentTestMode();
+      const cert=await labCertificates.findOne({attemptId,userId,status:'issued',testMode}).lean();
+      ensure(cert&&await labPayments.exists({_id:cert.paymentId,userId,labAttemptId:attemptId,status:'paid',testMode}),404,'Certificate unavailable');
+      await labCertificates.updateOne({_id:cert._id,status:'issued'},{$set:{issueDate}});
+      await audit(userId,'document.reissue',cert._id,{document:'lab',issueDate});
+    });
+  }
+  send(res,{issueDate});
+});
+
 studentLabs.get('/awards/:id/pdf',async(req,res)=>{
   const {students}=await labStorage();
   const row=await students.findById(req.account._id).select('awards active._id active.definition').lean<Pick<LabStudent,'active'|'awards'>|null>();
@@ -327,7 +353,7 @@ studentLabs.get('/awards/:id/senior/pdf',async(req,res)=>{
   ensure(row&&award,404,'Lab completion certificate not found');
   const certificate=await syncLabCertificate(row._id,award,await resolveLabAwardMinutes(award,row.active));
   ensure(certificate?.status==='issued'&&certificate.certificateId,409,'This lab completion certificate is unavailable');
-  servePdf(req,res,await labCertificatePdf({...award,durationMinutes:certificate.durationMinutes,certificateId:certificate.certificateId}),'DInterns-Virtual-Lab-Verified-Certificate');
+  servePdf(req,res,await labCertificatePdf({...award,issuedAt:certificate.issueDate,durationMinutes:certificate.durationMinutes,certificateId:certificate.certificateId}),'DInterns-Virtual-Lab-Verified-Certificate');
 });
 
 adminLabs.get('/',async(_req,res)=>{

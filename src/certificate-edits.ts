@@ -39,7 +39,7 @@ export function validateCertificateDates(startDate:Date,endDate:Date){
 export async function reviseCertificate(certificate:Awaited<ReturnType<typeof editableCertificate>>,
   changes:{candidateName?:string;startDate?:Date;endDate?:Date;performance?:CertificatePerformance},reason:string,reference?:string,actorId?:string){
   const { _id,createdAt,updatedAt,revokedAt,revocationReason,studentNameEditedAt,...previous }=certificate.toObject();
-  const revised={...changes,issueDate:changes.endDate??certificate.issueDate,documentVersion:certificate.documentVersion+1,correctionReason:reason};
+  const revised={...changes,...(changes.endDate?{recommendationIssueDate:changes.endDate}:{}),issueDate:changes.endDate??certificate.issueDate,documentVersion:certificate.documentVersion+1,correctionReason:reason};
   const nameEdit=!actorId&&changes.candidateName&&reason===studentNameCorrection?{studentNameEditedAt:new Date()}:{};
   const result=await certificates.updateOne({_id,status:'issued',documentVersion:certificate.documentVersion},{$set:{...revised,...nameEdit}});
   ensure(result.modifiedCount,409,'The certificate changed. Refresh and try again.');

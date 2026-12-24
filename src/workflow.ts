@@ -476,6 +476,37 @@ student.post('/enrollments/:id/review',async(req,res)=>{
   });
   send(res,{available:true},201);
 });
+student.post('/enrollments/:id/:document/reissue',async(req,res)=>{
+  const document=z.enum(['offer-letter','recommendation-letter','certificate']).parse(req.params.document);
+  const enrollmentId=key(req),userId=req.account._id,issueDate=indiaDay(new Date());
+  await transaction(async()=>{
+    const row=await enrollments.findOne({_id:enrollmentId,userId,applicationStatus:'approved'}).lean();
+    ensure(row,404,'Internship not found');
+    if(document==='offer-letter'){
+      ensure(row.rulesAcceptedAt&&offerLetterUnlocked(req.account,row)&&!expiredInternship(row),409,'This offer letter is unavailable');
+      const updated=await offerLetters.updateOne({enrollmentId},{$set:{issueDate}});
+      ensure(updated.matchedCount,404,'Open your offer letter first');
+      await enrollments.updateOne({_id:enrollmentId},{$set:{offerLetterIssuedAt:issueDate}});
+    }else{
+      const cert=await certificates.findOne({enrollmentId,userId,status:'issued'}).lean();
+      ensure(cert&&await payments.exists({_id:cert.paymentId,userId,enrollmentId,status:'paid'}),404,'Certificate unavailable');
+      const filter={_id:cert._id,status:'issued',documentVersion:cert.documentVersion};
+      if(document==='recommendation-letter'){
+        ensure(row.reviewSubmitted||row.reviewAssistance,409,'Complete your reviews first');
+        await certificates.updateOne(filter,{$set:{recommendationIssueDate:issueDate}});
+      }else if(cert.issueDate.getTime()!==issueDate.getTime()){
+        const fields={issueDate,documentVersion:cert.documentVersion+1,correctionReason:'Student requested reissue'};
+        const updated=await certificates.updateOne(filter,{$set:{...fields,recommendationIssueDate:cert.recommendationIssueDate??cert.issueDate}});
+        ensure(updated.modifiedCount,409,'Certificate changed. Refresh and try again.');
+        await certificateVersions.updateOne({enrollmentId,documentVersion:cert.documentVersion,status:'issued'},{$set:{status:'superseded'}});
+        const {_id,createdAt,updatedAt,revokedAt,revocationReason,studentNameEditedAt,...previous}=cert;
+        await certificateVersions.create({...previous,...fields,reissuedBy:userId});
+      }
+    }
+    await audit(userId,'document.reissue',row._id,{document,issueDate});
+  });
+  send(res,{issueDate});
+});
 student.patch('/enrollments/:id/certificate/name',changeCertificateName);
 student.get(['/enrollments/:id/certificate','/enrollments/:id/recommendation-letter'],async(req,res)=>{
   requireDocumentHeader(req);
@@ -487,7 +518,7 @@ student.get(['/enrollments/:id/certificate','/enrollments/:id/recommendation-let
   ensure(certificate,404,'A valid certificate is not available');
   const paid={_id:certificate.paymentId,enrollmentId:row._id,status:'paid'};
   ensure(await payments.exists(paid),404,'A valid certificate is not available');
-  const pdf=await (recommendation?recommendationPdf:certificatePdf)(certificate);
+  const pdf=await (recommendation?recommendationPdf({...certificate,issueDate:certificate.recommendationIssueDate??certificate.issueDate}):certificatePdf(certificate));
   await transaction(async()=>{
     const stillValid=await certificates.exists({_id:certificate._id,status:'issued',documentVersion:certificate.documentVersion});
     ensure(stillValid&&await payments.exists(paid),409,'The certificate changed. Refresh before downloading');

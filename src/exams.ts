@@ -6,6 +6,7 @@ import {audit,duplicate,ensure,HttpError,key,oid,pagination,send,string} from '.
 import {removeAsset,storeAsset} from './storage.js';
 import {paymentTestMode} from './coordinators.js';
 import {examCertificatePdf,servePdf} from './documents.js';
+import {indiaDay} from './internship-lifecycle.js';
 import {hasSiteReview} from './review-workflow.js';
 import {examTakerCounts} from './participation.js';
 
@@ -168,6 +169,17 @@ studentExams.patch('/attempts/:id/answer',async(req,res)=>{
   send(res,{saved:true});
 });
 studentExams.post('/attempts/:id/submit',async(req,res)=>send(res,resultView(await finishAttempt(key(req),req.account._id))));
+studentExams.post('/:id/certificate/reissue',async(req,res)=>{
+  const userId=req.account._id,examId=key(req),testMode=paymentTestMode(),issueDate=indiaDay(new Date());
+  await transaction(async()=>{
+    const cert=await examCertificates.findOne({examId,userId,status:'issued',testMode}).lean();
+    ensure(cert&&await examPayments.exists({_id:cert.paymentId,userId,examId,testMode,status:'paid'}),404,'Certificate unavailable');
+    ensure(!cert.requiresSiteReview||await hasSiteReview(userId),409,'Submit your site review first');
+    await examCertificates.updateOne({_id:cert._id,status:'issued'},{$set:{issueDate}});
+    await audit(userId,'document.reissue',cert._id,{document:'exam',issueDate});
+  });
+  send(res,{issueDate});
+});
 studentExams.get('/:id/certificate',async(req,res)=>{
   ensure(req.get('X-DInterns')==='web',403,'Open the certificate from Skill Certification');
   const cert=await examCertificates.findOne({examId:key(req),userId:req.account._id,status:'issued',testMode:paymentTestMode()}).lean();
