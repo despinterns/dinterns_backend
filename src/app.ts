@@ -8,6 +8,7 @@ import helmet from 'helmet';
 import {rateLimit} from 'express-rate-limit';
 import {limitOptions} from './request-limits.js';
 import mongoose from 'mongoose';
+import {publicUpdates,manageUpdates} from './updates.js';
 import multer from 'multer';
 import {z} from 'zod';
 import {config,paymentsConfigured,policyVersion,rulesVersion} from './config.js';
@@ -68,6 +69,7 @@ export function createApp(){
   app.use('/api/admin/notification-recipients/send',express.json({limit:'320kb'}));
   app.use(express.json({limit:'64kb'}),cookieParser());
   app.use('/api',maintenanceGate);
+  app.use('/api/updates',publicUpdates);
   app.use('/api/linkedin',auth,role('student','coordinator'),linkedin);
   app.use('/api/lab-preview',labPreview);
   app.use('/api/lab-tools',auth,role('student','coordinator','admin'),labTools);
@@ -138,6 +140,7 @@ export function createApp(){
   app.use('/api/employee/payout',auth,role('employee'),employeePayout);
   app.use('/api/email-preferences',auth,emailPreferences);
   app.use('/api/admin',auth,adminPageAccess);
+  app.use('/api/admin/updates',role('admin'),manageUpdates);
   app.get('/api/admin/users/:id/card',role('admin'),async(req,res)=>{
     noStore(res);
     send(res,await adminIdentityCard(key(req)));

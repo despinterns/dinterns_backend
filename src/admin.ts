@@ -3,7 +3,7 @@ import {resetMaintenance} from './operations.js';
 import {Router,type Request,type Response} from 'express';
 import type {Model,PipelineStage} from 'mongoose';
 import {z} from 'zod';
-import {users,sessions,domains,domainVersions,enrollments,offerLetters,submissions,evaluations,reviews,siteReviews,tickets,payments,certificateDatePayments,examPayments,labPayments,portfolioPayments,examinations,certificates,examCertificates,labCertificates,portfolios,certificateVersions,settings,transaction} from './models.js';
+import {users,sessions,domains,domainVersions,enrollments,offerLetters,submissions,evaluations,reviews,siteReviews,tickets,payments,certificateDatePayments,examPayments,labPayments,portfolioPayments,examinations,certificates,examCertificates,labCertificates,certificatePerformance,portfolios,certificateVersions,settings,transaction} from './models.js';
 import {legacySiteReview} from './review-workflow.js';
 import {adminCommission} from './coordinator-commission.js';
 import {adminActivity} from './admin-activity.js';
@@ -15,8 +15,8 @@ import {adminPortfolios} from './admin-portfolios.js';
 import {deleteUserAccount} from './account-deletion.js';
 import {adminPromos} from './promos.js';
 import {fetchTask,removeAsset,storeAsset,uploads,validateAsset} from './storage.js';
-import {certificatePdf,examCertificatePdf,servePdf} from './documents.js';
-import {sameDate,validateCertificateDates} from './certificate-edits.js';
+import {certificatePdf,examCertificatePdf,labCertificatePdf,servePdf} from './documents.js';
+import {sameDate} from './certificate-edits.js';
 import {queueMail} from './email.js';
 import {adminSendMail} from './admin-send-mail.js';
 
@@ -277,9 +277,10 @@ admin.patch('/reviews/:id/moderation',async(req,res)=>{
   send(res,{moderation});
 });
 admin.get('/support/tickets',(req,res)=>listing(req,res,tickets,filters(req,['studentName','ticketId','subject'])));
-const certificateKinds=['internship','skill'] as const;
+const certificateKinds=['internship','skill','lab'] as const;
 type CertificateKind=typeof certificateKinds[number];
-const certificateSources={internship:certificates,skill:examCertificates};
+const certificateSources={internship:certificates,skill:examCertificates,lab:labCertificates};
+const paymentSources={internship:payments,skill:examPayments,lab:labPayments};
 admin.get('/certificates',async(req,res)=>{
   const kind=z.enum(['',...certificateKinds]).default('').parse(req.query.kind);
   const {filter,sort,page,limit}=filters(req,['candidateName','certificateId','domainName','examName'],'status',undefined,'issueDate');
@@ -287,7 +288,7 @@ admin.get('/certificates',async(req,res)=>{
     const skill=type==='skill';
     return [
       {$match:filter},
-      {$lookup:{from:(skill?examPayments:payments).collection.name,localField:'paymentId',foreignField:'_id',
+      {$lookup:{from:paymentSources[type].collection.name,localField:'paymentId',foreignField:'_id',
         pipeline:[{$project:{status:1,testMode:1}}],as:'payment'}},
       {$set:{payment:{$first:'$payment'}}},
       {$project:{
@@ -299,7 +300,7 @@ admin.get('/certificates',async(req,res)=>{
   }
   const collection=certificateSources[kind||'internship'];
   const pipeline:PipelineStage[]=[...source(kind||'internship')];
-  if(!kind)pipeline.push({$unionWith:{coll:examCertificates.collection.name,pipeline:source('skill')}});
+  if(!kind)for(const type of ['skill','lab'] as const)pipeline.push({$unionWith:{coll:certificateSources[type].collection.name,pipeline:source(type)}});
   pipeline.push({$facet:{
     items:[{$sort:{issueDate:sort,createdAt:sort,_id:sort}},{$skip:(page-1)*limit},{$limit:limit}],
     count:[{$count:'total'}],
@@ -314,6 +315,8 @@ async function findAdminCertificate(id:string,issuedOnly=false){
   if(internship)return {kind:'internship' as const,row:internship};
   const exam=await examCertificates.findOne(filter).lean();
   if(exam)return {kind:'skill' as const,row:exam};
+  const lab=await labCertificates.findOne(filter).lean();
+  if(lab)return {kind:'lab' as const,row:lab};
   return null;
 }
 
@@ -322,25 +325,27 @@ admin.get('/certificates/:id',async(req,res)=>{
   const {kind,row}=certificate;
   const [owner,payment]=await Promise.all([
     users.findById(row.userId).select('fullName email').lean(),
-    (kind==='skill'?examPayments:payments).findById(row.paymentId).select('status testMode').lean(),
+    paymentSources[kind].findById(row.paymentId).select('status testMode').lean(),
   ]);
   const details={...row,kind,owner,paymentStatus:payment?.status,testMode:row.testMode??payment?.testMode??false};
-  if(kind==='skill')return send(res,{...details,programName:row.examName});
-  const [enrollment,history]=await Promise.all([
+  if(kind!=='internship')return send(res,{...details,programName:kind==='skill'?row.examName:row.domainName});
+  const [enrollment,history,offer]=await Promise.all([
     enrollments.findById(row.enrollmentId).select('durationMonths studentInternshipId').lean(),
     certificateVersions.find({enrollmentId:row.enrollmentId}).sort({documentVersion:-1}).lean(),
+    offerLetters.findOne({enrollmentId:row.enrollmentId}).select('issueDate').lean(),
   ]);
-  send(res,{...details,programName:row.domainName,studentInternshipId:enrollment?.studentInternshipId,oneMonth:enrollment?.durationMonths===1,history});
+  send(res,{...details,offerIssueDate:offer?.issueDate,programName:row.domainName,studentInternshipId:enrollment?.studentInternshipId,oneMonth:enrollment?.durationMonths===1,history});
 });
 admin.get('/certificates/:id/pdf',async(req,res)=>{
   ensure(req.get('X-DInterns')==='web',403,'Open the preview from the dashboard');
   const certificate=await findAdminCertificate(key(req),true);ensure(certificate,404,'Active certificate not found');
   const {kind,row}=certificate;
   const skill=kind==='skill';
-  const pdf=await (skill?examCertificatePdf(row):certificatePdf(row));
-  ensure(await certificateSources[kind].exists({_id:row._id,status:'issued',...(!skill?{documentVersion:row.documentVersion}:{})}),409,'The certificate changed. Refresh and try again');
+  const pdf=await (kind==='lab'?labCertificatePdf({name:row.candidateName,domain:row.domainName,issuedAt:row.issueDate,
+    durationMinutes:row.durationMinutes,certificateId:row.certificateId}):skill?examCertificatePdf(row):certificatePdf(row));
+  ensure(await certificateSources[kind].exists({_id:row._id,status:'issued',updatedAt:row.updatedAt}),409,'The certificate changed. Refresh and try again');
   await audit(req.account._id,'certificate.preview',row._id);
-  servePdf(req,res,pdf,skill?'DInterns-Examination-Certificate':'DInterns-Certificate');
+  servePdf(req,res,pdf,kind==='lab'?'DInterns-Virtual-Lab-Verified-Certificate':skill?'DInterns-Examination-Certificate':'DInterns-Certificate');
 });
 admin.post('/certificates/:id/revoke',async(req,res)=>{
   const {reason}=z.object({reason:string(3,2000)}).strict().parse(req.body);
@@ -356,35 +361,60 @@ admin.post('/certificates/:id/revoke',async(req,res)=>{
   send(res,{status:'revoked'});
 });
 admin.post('/certificates/:id/reissue',async(req,res)=>{
+  ensure(req.account.role==='admin',403,'Only administrators can reissue certificates');
+  const id=key(req);
+  const found=await findAdminCertificate(id);
+  ensure(found,404,'Certificate not found');
+  const {kind}=found;
+  if(kind!=='internship'){
+    const common={candidateName,issueDate:date,reason:string(3,2000),updatedAt:z.iso.datetime().transform(value=>new Date(value))};
+    const title=string(2,100).regex(/^[^\r\n]+$/);
+    const input=kind==='skill'
+      ?z.object({...common,examName:title,completedAt:date}).strict().parse(req.body)
+      :z.object({...common,domainName:title,durationMinutes:z.number().int().positive().max(525600)}).strict().parse(req.body);
+    await transaction(async()=>{
+      const row=await certificateSources[kind].findOne({_id:id,status:'issued',updatedAt:input.updatedAt}).lean();
+      ensure(row,409,'Certificate unavailable or changed. Refresh and try again.');
+      ensure(await paymentSources[kind].exists({_id:row.paymentId,userId:row.userId,status:'paid'}),409,'A verified payment is required');
+      const changes='examName' in input?{examName:input.examName,completedAt:input.completedAt}:
+        {domainName:input.domainName,durationMinutes:input.durationMinutes,hours:input.durationMinutes/60};
+      const fields={candidateName:input.candidateName,issueDate:input.issueDate,...changes};
+      const result=await certificateSources[kind].updateOne({_id:id,status:'issued',updatedAt:input.updatedAt},{$set:fields});
+      ensure(result.matchedCount,409,'Certificate changed. Refresh and try again.');
+      await audit(req.account._id,'certificate.reissue',row._id,{kind,reason:input.reason,fields:Object.keys(fields)});
+      await notify(row.userId,'Certificate reissued','Your corrected certificate is available.','/student/overview#my-certificates');
+      await queueMail(row.userId,'certificates','Your corrected DInterns certificate is ready',{lines:['Your revised certificate is available.','Certificate ID: '+row.certificateId],href:'/student/overview#my-certificates',action:'View certificates'});
+    });
+    return send(res,{status:'issued'});
+  }
   const input=z.object({candidateName,domainName:string(2,100).regex(/^[^\r\n]+$/).optional(),reason:string(3,2000),
-    startDate:date.optional(),endDate:date.optional(),issueDate:date.optional(),documentVersion:z.number().int().positive().optional(),
+    startDate:date.optional(),endDate:date.optional(),issueDate:date.optional(),offerIssueDate:date.optional(),
+    recommendationIssueDate:date.optional(),performance:z.enum(certificatePerformance).optional(),updatedAt:z.iso.datetime().optional(),documentVersion:z.number().int().positive().optional(),
   }).strict().parse(req.body);
   await transaction(async()=>{
     const row=await certificates.findById(key(req));ensure(row,404,'Certificate not found');
+    ensure(!input.updatedAt||row.updatedAt.toISOString()===input.updatedAt,409,'Certificate changed. Refresh and try again.');
     ensure(input.documentVersion===undefined||input.documentVersion===row.documentVersion,409,'The certificate changed. Refresh and try again.');
     ensure(await payments.exists({_id:row.paymentId,status:'paid'}),409,'A paid enrollment is required to reissue a certificate');
     const enrollment=await enrollments.findById(row.enrollmentId).select('durationMonths latestSubmissionId');
     ensure(enrollment,409,'The internship associated with this certificate was not found');
     const startDate=input.startDate??row.startDate,endDate=input.endDate??row.endDate;
-    ensure(endDate>=startDate,400,'The end date must follow the start date');
+    ensure(endDate>startDate,400,'The end date must follow the start date');
     const datesChanged=!sameDate(startDate,row.startDate)||!sameDate(endDate,row.endDate);
-    if(datesChanged&&enrollment.durationMonths===1)validateCertificateDates(startDate,endDate);
-    const endDay=endDate.toISOString().slice(0,10);
-    const previousIssueDay=row.issueDate.toISOString().slice(0,10);
-    const issueDate=input.issueDate??(datesChanged||previousIssueDay>endDay?endDate:row.issueDate);
-    ensure(issueDate.toISOString().slice(0,10)<=endDay,400,'The issue date cannot be after the internship end date.');
+    const issueDate=input.issueDate??row.issueDate;
+    const recommendationIssueDate=input.recommendationIssueDate??input.issueDate??row.recommendationIssueDate??issueDate;
     const evaluation=row.performance||!enrollment.latestSubmissionId?null:await submissions.findOne({_id:enrollment.latestSubmissionId,status:'approved'}).select('performance');
-    const fields={candidateName:input.candidateName,domainName:input.domainName??row.domainName,issueDate,recommendationIssueDate:issueDate,
-      startDate,endDate,documentVersion:row.documentVersion+1,status:'issued',correctionReason:input.reason,performance:row.performance??evaluation?.performance};
+    const fields={candidateName:input.candidateName,domainName:input.domainName??row.domainName,issueDate,recommendationIssueDate,
+      startDate,endDate,documentVersion:row.documentVersion+1,status:'issued',correctionReason:input.reason,performance:input.performance??row.performance??evaluation?.performance};
     const {_id,createdAt,updatedAt,revokedAt,revocationReason,studentNameEditedAt,...base}=row.toObject();
     const changed=await certificates.updateOne({_id,documentVersion:row.documentVersion},{$set:fields,$unset:{revokedAt:1,revocationReason:1}});
     ensure(changed.modifiedCount,409,'The certificate changed. Refresh and try again.');
     await certificateVersions.updateOne({enrollmentId:row.enrollmentId,documentVersion:row.documentVersion,status:'issued'},{$set:{status:'superseded'}});
     await certificateVersions.create({...base,...fields,reissuedBy:req.account._id});
     await offerLetters.updateOne({enrollmentId:row.enrollmentId},{$set:{
-      candidateName:fields.candidateName,domainName:fields.domainName,startDate,endDate,...(datesChanged?{issueDate:startDate}:{}),
+      candidateName:fields.candidateName,domainName:fields.domainName,startDate,endDate,...(input.offerIssueDate||datesChanged?{issueDate:input.offerIssueDate??startDate}:{}),
     }});
-    await enrollments.updateOne({_id:row.enrollmentId},{$set:{certificateStatus:'issued'}});
+    await enrollments.updateOne({_id:row.enrollmentId},{$set:{certificateStatus:'issued',...(input.offerIssueDate?{offerLetterIssuedAt:input.offerIssueDate}:{})}});
     await notify(row.userId,'Certificate reissued','Your corrected certificate is available.',tracking(row.enrollmentId));
     await queueMail(row.userId,'certificates','Your corrected DInterns certificate is ready',{lines:['Your revised '+fields.domainName+' certificate is available.','Certificate ID: '+row.certificateId],href:tracking(row.enrollmentId),action:'View Internship Documents'});
     await audit(req.account._id,'certificate.reissue',row._id,{version:fields.documentVersion,reason:input.reason});

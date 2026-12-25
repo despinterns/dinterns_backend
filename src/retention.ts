@@ -7,6 +7,8 @@ import {labStorage} from './lab-storage.js';
 import {runInternshipSweep} from './internship-lifecycle.js';
 import {cleanSupportScreenshots} from './support-screenshots.js';
 import {checkoutStillAuthorized} from './payments.js';
+import {siteUpdates,updateImageJobs} from './models.js';
+import {removeUpdateImage} from './storage.js';
 
 const day=86_400_000;
 const batchSize=250;
@@ -79,13 +81,37 @@ async function cleanSupport(now:Date){
   try{await cleanClosedTickets(now);}
   finally{await cleanSupportScreenshots(now);}
 }
+export async function cleanExpiredUpdates(now:Date){
+  const due={expiresAt:{$lte:before(now,7)}};
+  // Recheck expiry on transaction retries so an extended announcement keeps its image.
+  await transaction(async()=>{
+    const rows=await siteUpdates.find(due).sort({expiresAt:1}).select('imageId').limit(batchSize).lean();
+    if(!rows.length)return;
+    const ids=rows.map(row=>row._id);
+    const jobs=rows.filter(row=>row.imageId).map(row=>({imageId:row.imageId}));
+    if(jobs.length)await updateImageJobs.insertMany(jobs);
+    await siteUpdates.deleteMany({...due,_id:{$in:ids}});
+    await audits.deleteMany({action:/^updates\./,targetId:{$in:ids.map(String)}});
+  });
+  // Only the Cloudinary identifier is needed if storage is temporarily unavailable.
+  const pending=await updateImageJobs.find().sort({updatedAt:1}).limit(batchSize).lean();
+  for(const job of pending){
+    try{await removeUpdateImage(job.imageId);}
+    catch{
+      await updateImageJobs.updateOne({_id:job._id},{$set:{updatedAt:new Date()}});
+      console.warn('Announcement image removal deferred until next sweep');
+      continue;
+    }
+    await updateImageJobs.deleteOne({_id:job._id});
+  }
+}
 export async function runRetentionSweep(now=new Date()){
   const results=await Promise.allSettled([
     cleanEmailBatch(before(now,30)),cleanExamBatch(before(now,90)),cleanObsoleteRecoveryCodes(before(now,30)),
     // Apply the shorter read retention alongside the existing MongoDB TTL index.
     notifications.deleteMany({readAt:{$lte:before(now,15)}}),
     notifications.deleteMany({readAt:null,createdAt:{$lte:before(now,30)}}),
-    cleanDeletedLabAccounts(),cleanSupport(now),
+    cleanDeletedLabAccounts(),cleanSupport(now),cleanExpiredUpdates(now),
   ]);
   const errors=results.flatMap(result=>result.status==='rejected'?[result.reason]:[]);
   if(errors.length)throw new AggregateError(errors,'Data retention sweep failed');

@@ -56,7 +56,7 @@ async function studentAwards(row:LabStudent|null){
     const minutes=await resolveLabAwardMinutes(award,active);
     if(award.level!=='senior')return {...award,slug,level:'junior',...labDurationFields(minutes)};
     const certificate=await syncLabCertificate(row._id,award,minutes);
-    return {...award,issuedAt:certificate?.issueDate??award.issuedAt,slug,...labDurationFields(certificate?.durationMinutes??minutes),certificateId:certificate?.status==='issued'?certificate.certificateId:undefined};
+    return {...award,name:certificate?.candidateName??award.name,domain:certificate?.domainName??award.domain,issuedAt:certificate?.issueDate??award.issuedAt,slug,...labDurationFields(certificate?.durationMinutes??minutes),certificateId:certificate?.status==='issued'?certificate.certificateId:undefined};
   }));
 }
 async function studentView(row:LabStudent|null){
@@ -353,7 +353,7 @@ studentLabs.get('/awards/:id/senior/pdf',async(req,res)=>{
   ensure(row&&award,404,'Lab completion certificate not found');
   const certificate=await syncLabCertificate(row._id,award,await resolveLabAwardMinutes(award,row.active));
   ensure(certificate?.status==='issued'&&certificate.certificateId,409,'This lab completion certificate is unavailable');
-  servePdf(req,res,await labCertificatePdf({...award,issuedAt:certificate.issueDate,durationMinutes:certificate.durationMinutes,certificateId:certificate.certificateId}),'DInterns-Virtual-Lab-Verified-Certificate');
+  servePdf(req,res,await labCertificatePdf({...award,name:certificate.candidateName,domain:certificate.domainName,issuedAt:certificate.issueDate,durationMinutes:certificate.durationMinutes,certificateId:certificate.certificateId}),'DInterns-Virtual-Lab-Verified-Certificate');
 });
 
 adminLabs.get('/',async(_req,res)=>{

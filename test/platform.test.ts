@@ -575,9 +575,9 @@ test('student and admin lifecycle, protected documents, verified payments and ce
     await write(api.post('/api/certificates/verify')).send({id:studentInternshipId}).expect(200).expect({data:{status:'revoked'}});
     assert.ok(!(await student.get('/api/student/dashboard/learning').expect(200)).body.data.credentials.some((c:any)=>c.id===studentInternshipId));
     const reissuePath='/api/admin/certificates/'+certificate!._id+'/reissue';
-    const reissue={reason:'Corrected internship details.',candidateName:'Maya Mittal',domainName:'Applied Python',startDate:'2025-01-04',endDate:'2025-02-04',issueDate:'2025-02-03',documentVersion:3};
-    await write(admin.post(reissuePath)).send({...reissue,endDate:'2025-02-10'}).expect(400);
-    await write(admin.post(reissuePath)).send({...reissue,issueDate:'2025-02-05'}).expect(400);
+    const reissue={reason:'Corrected internship details.',candidateName:'Maya Mittal',domainName:'Applied Python',startDate:'2025-01-04',endDate:'2025-02-10',issueDate:'2025-02-15',performance:'Good',offerIssueDate:'2025-01-02',recommendationIssueDate:'2025-02-18',documentVersion:3};
+    await write(admin.post(reissuePath)).send({...reissue,endDate:'2025-01-01'}).expect(400);
+    await write(admin.post(reissuePath)).send({...reissue,performance:'Approved'}).expect(400);
     await write(admin.post(reissuePath)).send(reissue).expect(200);
     await write(admin.post(reissuePath)).send(reissue).expect(409);
     const reissued=(await write(api.post('/api/certificates/verify')).send({id:linkedInternshipId}).expect(200)).body.data;
@@ -585,12 +585,12 @@ test('student and admin lifecycle, protected documents, verified payments and ce
     assert.equal(reissued.domainName,'Applied Python');
     assert.equal(reissued.certificateId,studentInternshipId);
     assert.equal(reissued.startDate,'2025-01-04T00:00:00.000Z');
-    assert.equal(reissued.endDate,'2025-02-04T00:00:00.000Z');
-    assert.equal(reissued.issueDate,'2025-02-03T00:00:00.000Z');
+    assert.equal(reissued.endDate,'2025-02-10T00:00:00.000Z');
+    assert.equal(reissued.issueDate,'2025-02-15T00:00:00.000Z');
     const correctedOffer=await models.offerLetters.findOne({enrollmentId:_id}).orFail();
     assert.equal(correctedOffer.candidateName,reissued.candidateName);
     assert.equal(correctedOffer.domainName,reissued.domainName);
-    assert.equal(correctedOffer.issueDate.toISOString(),reissued.startDate);
+    assert.equal(correctedOffer.issueDate.toISOString(),'2025-01-02T00:00:00.000Z');
     assert.equal(await models.certificateVersions.countDocuments({enrollmentId:_id}),4);
     assert.equal((await models.certificateVersions.findOne({enrollmentId:_id,documentVersion:3}))?.candidateName,'Maya Sharma');
     assert.equal((await models.certificateVersions.findOne({enrollmentId:_id,documentVersion:4}))?.domainName,'Applied Python');
@@ -599,7 +599,7 @@ test('student and admin lifecycle, protected documents, verified payments and ce
     await write(student.patch(path+'/certificate/name')).send({candidateName:'Maya Sharma'}).expect(409);
     await certificateVerificationId(student.get(path+'/certificate'),studentInternshipId,3);
     await student.get(path+'/recommendation-letter').set('X-DInterns','web').expect('Content-Type',/application\/pdf/).expect(200);
-    assert.equal((await models.certificates.findById(certificate!._id))?.performance,'Excellent');
+    assert.equal((await models.certificates.findById(certificate!._id))?.performance,'Good');
     const ratingPath='/api/admin/submissions/'+second.body.data._id+'/performance';
     await write(admin.patch(ratingPath)).send({performance:'Good'}).expect(409);
     await models.certificates.updateOne({_id:certificate!._id},{$unset:{performance:1}});
@@ -616,7 +616,7 @@ test('student and admin lifecycle, protected documents, verified payments and ce
     assert.equal(renewed.certificateId,studentInternshipId);
     assert.equal(renewed.issueDate.toISOString(),issued);
     assert.equal(renewed.endDate.toISOString(),reissued.endDate);
-    assert.equal(renewed.recommendationIssueDate.toISOString(),reissued.issueDate);
+    assert.equal(renewed.recommendationIssueDate.toISOString(),'2025-02-18T00:00:00.000Z');
     await write(student.post(path+'/recommendation-letter/reissue')).expect(200);
     assert.equal((await models.certificates.findById(renewed._id)).recommendationIssueDate.toISOString(),issued);
     await write(student.post(path+'/offer-letter/reissue')).expect(200);
@@ -793,6 +793,15 @@ test('examinations enforce published access, timers, grading and certificate pay
     assert.equal(verified.examName,paper.name);
     assert.equal(verified.type,'examination');
     assert.equal(verified.correctCount,undefined);
+    const editExam=adminList+'/'+examCertificate._id+'/reissue';
+    const change={candidateName:'Maya Mittal',examName:'Advanced testing',issueDate:'2025-03-12',completedAt:'2025-03-08',reason:'Correct exam record',updatedAt:details.updatedAt};
+    await write(student.post(editExam)).send(change).expect(403);
+    await write(admin.post(editExam)).send(change).expect(200);
+    await write(admin.post(editExam)).send(change).expect(409);
+    const corrected=(await write(api.post('/api/certificates/verify')).send({id:linkedExamId}).expect(200)).body.data;
+    assert.equal(corrected.examName,change.examName);
+    assert.equal(corrected.issueDate.slice(0,10),change.issueDate);
+    assert.equal(corrected.completedAt.slice(0,10),change.completedAt);
 
     paymentStatus='refunded';
     const refund=JSON.stringify({event:'refund.processed',payload:{refund:{entity:{payment_id:'pay_examtest'}}}});
@@ -1818,6 +1827,53 @@ test('admins can change mail routing and register a compatible provider through 
     globalThis.fetch=previousFetch;
     await models.mailRoutingSettings.deleteOne({_id:'main'});
   }
+});
+
+test('only admins publish announcements and only active items appear publicly',async()=>{
+  const path='/api/admin/updates';
+  const active=async()=> (await api.get('/api/updates').expect(200)).body.data.items;
+  const form={kind:'promotion',title:'Launch',body:'New labs',published:'true',frequency:'once',
+    startsAt:new Date(Date.now()-10000).toISOString(),expiresAt:new Date(Date.now()+3600000).toISOString()};
+  await student.get(path).expect(403);
+  await write(admin.post(path)).field({...form,alt:'Photo'}).attach('image',Buffer.from('broken'),'image.png').expect(415);
+  await write(admin.post(path)).send({...form,expiresAt:form.startsAt}).expect(400);
+  const id=(await write(admin.post(path)).field(form).expect(201)).body.data.id;
+  assert.equal((await active())[0]._id,id);
+  const url=path+'/'+id;
+  await write(admin.patch(url)).send({...form,revision:1,published:'false'}).expect(200);
+  assert.equal((await active()).length,0);
+  await write(admin.patch(url)).send({...form,revision:1}).expect(409);
+  await write(admin.patch(url)).send({...form,revision:2,startsAt:new Date(Date.now()+60000).toISOString()}).expect(200);
+  assert.equal((await active()).length,0);
+  await mongoose.connection.collection('site_updates').updateOne({_id:new mongoose.Types.ObjectId(id)},{$set:{startsAt:new Date(1),expiresAt:new Date(2)}});
+  assert.equal((await active()).length,0);
+  await write(admin.delete(url+'?revision=3')).expect(200);
+});
+
+test('announcement cleanup respects the seven-day boundary and retries failed image deletion',async t=>{
+  const {siteUpdates,updateImageJobs,audits}=await import('../src/models.js');
+  const {cleanExpiredUpdates}=await import('../src/retention.js');
+  const now=new Date(),cutoff=now.getTime()-7*86400000;
+  const expired=await siteUpdates.create({expiresAt:new Date(cutoff),imageId:'dinterns/updates/sample',body:'Old offer'});
+  const draft=await siteUpdates.create({expiresAt:new Date(cutoff-1),published:false,body:'Old draft'});
+  const keep=await siteUpdates.create({expiresAt:new Date(cutoff+1),body:'Keep'});
+  await audits.create({action:'updates.post',targetId:String(expired._id)});
+  let attempts=0;
+  t.mock.method(cloud.uploader,'destroy',async(id:string)=>{
+    assert.equal(id,expired.imageId);
+    return {result:++attempts===1?'error':'ok'};
+  });
+  await cleanExpiredUpdates(now);
+  assert.equal(await siteUpdates.countDocuments({_id:{$in:[expired._id,draft._id]}}),0);
+  assert.equal(await audits.countDocuments({targetId:String(expired._id)}),0);
+  assert.equal(await updateImageJobs.countDocuments({imageId:expired.imageId}),1);
+  assert.ok(await siteUpdates.exists({_id:keep._id}));
+  await siteUpdates.updateOne({_id:keep._id},{expiresAt:new Date(now.getTime()+60000)});
+  await cleanExpiredUpdates(new Date(now.getTime()+1000));
+  assert.equal(attempts,2);
+  assert.equal(await updateImageJobs.countDocuments({imageId:expired.imageId}),0);
+  assert.ok(await siteUpdates.exists({_id:keep._id}));
+  await siteUpdates.deleteOne({_id:keep._id});
 });
 
 test('admin overview month filter shares IST boundaries across cards, charts and details',async()=>{

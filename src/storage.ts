@@ -74,9 +74,9 @@ async function uploadAsset(bytes:Buffer,id:string,pdf:boolean,privateImage=false
     upload.end(bytes);
   });
 }
-export async function storeAsset(file:Express.Multer.File,pdf:boolean){
+export async function storeAsset(file:Express.Multer.File,pdf:boolean,folder:'domains'|'updates'='domains'){
   validateAsset(file,pdf);
-  const result=await uploadAsset(file.buffer,'dinterns/'+(pdf?'tasks/':'domains/')+randomUUID()+(pdf?'.pdf':''),pdf);
+  const result=await uploadAsset(file.buffer,'dinterns/'+(pdf?'tasks/':folder+'/')+randomUUID()+(pdf?'.pdf':''),pdf);
   return {id:result.public_id,url:pdf?'':cloud.url(result.public_id,{
     version:result.version,transformation:[{width:768,crop:'limit',quality:'auto',fetch_format:'auto'}],
   })};
@@ -91,6 +91,11 @@ export async function removePayoutPdf(id:string){
   const options={resource_type:'raw',type:'authenticated',invalidate:true,timeout:12000} as const;
   const result=await cloud.uploader.destroy(id,options).catch(()=>null);
   ensure(result?.result==='ok'||result?.result==='not found',502,'Cloudinary could not confirm deletion. Retry from Payment History.');
+}
+export async function removeUpdateImage(id:string){
+  const options={resource_type:'image',type:'upload',invalidate:true,timeout:5000} as const;
+  const result=await cloud.uploader.destroy(id,options);
+  ensure(result?.result==='ok'||result?.result==='not found',502,'Announcement image removal was not confirmed.');
 }
 export async function removeAsset(id:string,pdf:boolean){
   const options={resource_type:pdf?'raw':'image',type:pdf?'authenticated':'upload',timeout:5000} as const;

@@ -224,6 +224,17 @@ test('domain labs persist on the second database, enforce progression and preser
   assert.ok(switchedAwards.some((award:{slug:string;certificateId:string})=>
     award.slug==='frontend-development'&&award.certificateId===verified.certificateId));
   assert.deepEqual((await other.get(path+'/awards').expect(200)).body.data,[]);
+  const listing=(await admin.get('/api/admin/certificates?kind=lab').expect(200)).body.data;
+  const adminCert='/api/admin/certificates/'+listing.items[0]._id;
+  const original=(await admin.get(adminCert).expect(200)).body.data;
+  const correction={candidateName:'Dev Kumar',domainName:'Web development',issueDate:'2025-01-12',durationMinutes:480,reason:'Corrected record',updatedAt:original.updatedAt};
+  await write(admin.post(adminCert+'/reissue')).send(correction).expect(200);
+  await admin.get(adminCert+'/pdf').set('X-DInterns','web').expect(200);
+  const check=(await write(api.post('/api/certificates/verify')).send({id:verified.certificateId}).expect(200)).body.data;
+  assert.equal(check.domainName,correction.domainName);
+  assert.equal(check.hours,8);
+  assert.equal(check.candidateName,correction.candidateName);
+  await student.get(awardPath+'/senior/pdf').expect(200);
   // Older completion records can still be linked to their lab after switching.
   await stored.students.updateOne({'awards.attemptId':new mongoose.Types.ObjectId(attemptId)},{$unset:{'awards.$[].slug':1}});
   const legacyAwards=(await student.get(path+'/awards').expect(200)).body.data;

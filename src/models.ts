@@ -288,5 +288,12 @@ export const portfolioPayments=collection('portfolio_payments',{
 });
 portfolioPayments.schema.index({portfolioId:1,testMode:1,active:1},{unique:true,partialFilterExpression:{active:true}});
 portfolioPayments.schema.index({portfolioId:1,testMode:1,createdAt:-1});
+export const siteUpdates=collection('site_updates',{
+  kind:String,title:String,body:String,imageId:String,imageUrl:String,alt:String,
+  startsAt:Date,expiresAt:Date,published:Boolean,frequency:String,revision:Number,link:String,linkLabel:String
+});
+siteUpdates.schema.index({published:1,expiresAt:1});
+siteUpdates.schema.index({expiresAt:1});
+export const updateImageJobs=collection('update_image_jobs',{imageId:String});
 export const models = Object.values(mongoose.models);
 export const transaction = <T>(work:()=>Promise<T>) => mongoose.connection.transaction(work);
