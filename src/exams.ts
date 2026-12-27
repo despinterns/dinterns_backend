@@ -1,3 +1,4 @@
+import {publicRead} from './public-read.js';
 import {Router,type Request,type Response} from 'express';
 import multer from 'multer';
 import {z} from 'zod';
@@ -37,10 +38,11 @@ const examListing=async(status:Record<string,unknown>,page:number,admin=false)=>
   ]);
   return {items,total,page,limit};
 };
+const firstPage=publicRead(()=>examListing({status:'published'},1),20000);
 export const examCatalogue=Router();
 examCatalogue.get('/',async(req,res)=>{
   const {page}=pagination.parse(req.query);
-  send(res,await examListing({status:'published'},page));
+  send(res,page===1?await firstPage.read():await examListing({status:'published'},page));
 });
 
 export const adminExams=Router();
@@ -71,6 +73,7 @@ async function saveExam(req:Request,res:Response){
     :examinations.create({...fields,revision:1,createdBy:req.account._id}));
   if(!record&&banner)await removeAsset(banner.id,false).catch(()=>undefined);
   ensure(record,409,'This exam changed. Reopen it and try again');
+  firstPage.clear();
   if(banner&&existing?.bannerId)await removeAsset(existing.bannerId,false).catch(()=>undefined);
   await audit(req.account._id,existing?'exam.update':'exam.create',record._id,{status:record.status,revision:record.revision});
   send(res,{_id:record._id,status:record.status},id?200:201);
@@ -89,7 +92,7 @@ const resultView=(row:Attempt)=>({
   totalQuestions:row.totalQuestions,passingPercentage:row.passingPercentage,passed:row.passed,
 });
 export async function finishAttempt(id:unknown,userId:unknown){
-  return transaction(async()=>{
+  const result=await transaction(async()=>{
     const row=await examAttempts.findOne({_id:id,userId}).select('+questions').lean();
     ensure(row,404,'Attempt not found');
     if(!row.active)return row;
@@ -99,6 +102,8 @@ export async function finishAttempt(id:unknown,userId:unknown){
       active:false,correctCount,passed,submittedAt:new Date(Math.min(Date.now(),new Date(row.deadline).getTime())),
     }},{new:true}).lean())!;
   });
+  firstPage.clear();
+  return result;
 }
 async function currentAttempt(row:Attempt,userId:unknown){
   if(!row.active)return resultView(row);

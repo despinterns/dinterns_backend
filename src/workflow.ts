@@ -1,3 +1,4 @@
+import {publicRead} from './public-read.js';
 import {httpsLink} from './portfolio-policy.js';
 import {dashboardCredentials} from './portfolio-credentials.js';
 import {createHash,randomBytes} from 'node:crypto';
@@ -28,12 +29,13 @@ export function internshipTerm(approvedAt:Date){
   return {startDate,endDate,durationMonths:1};
 }
 export const publicDomains=Router();
-publicDomains.get('/',async(_req,res)=>{
-  const items=await domains.aggregate([
+const catalogue=publicRead(async()=>domains.aggregate([
     {$match:openFilter},...applicantCounts(),{$sort:{applicantCount:-1,domainName:1,_id:1}},
     {$project:Object.fromEntries([...domainSelect.split(' '),'applicantCount'].map(field=>[field,1]))},
-  ]);
-  send(res,items);
+  ]),20000);
+export const clearDomains=catalogue.clear;
+publicDomains.get('/',async(_req,res)=>{
+  send(res,await catalogue.read());
 });
 publicDomains.get('/:id',async(req,res)=>{
   const domain=await domains.findOne({_id:key(req),...openFilter}).select(domainSelect).lean();
@@ -234,7 +236,7 @@ student.post('/applications',async(req,res)=>{
         await notify(req.account._id,'Application submitted',domain.domainName+' is under review.',tracking(row._id));
         return row;
       });
-      if(row)return send(res,row,201);
+      if(row){clearDomains();return send(res,row,201);}
     }catch(error){
       if(duplicate(error,'studentInternshipId')) continue;
       if(duplicate(error,'domainId')) ensure(false,409,'You already have an application for this internship');

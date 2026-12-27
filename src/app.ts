@@ -1,3 +1,4 @@
+import {publicSettings} from './public-settings.js';
 import {factorRoutes} from './admin-factor.js';
 import {operations,maintenanceGate} from './operations.js';
 import {linkedin,linkedinEnabled} from './linkedin.js';
@@ -18,7 +19,7 @@ import {admin,communityCounts} from './admin.js';
 import {coordinatorApply,coordinatorDashboard,paymentTestMode} from './coordinators.js';
 import {contactRoutes,conversationRoutes,notificationRoutes,supportRoutes} from './communication.js';
 import {paymentRoutes,payuReturn,payuWebhook,webhook} from './payments.js';
-import {certificates,examCertificates,labCertificates,labPayments,settings} from './models.js';
+import {certificates,examCertificates,labCertificates,labPayments} from './models.js';
 import {publicReviews,studentSiteReview} from './review-workflow.js';
 import {publicCommission} from './coordinator-commission.js';
 import {enrollmentCode,HttpError,key,noStore,send} from './http.js';
@@ -119,7 +120,7 @@ export function createApp(){
   app.use('/api/coordinator-policy',publicCommission);
   app.get('/api/settings/public',async(_req,res)=>{
     noStore(res);
-    const row=await settings.findOne({key:'main'}).select('showPortfolios reviewTime siteVersion maintenance virtualLabsMaintenance').lean();
+    const row=await publicSettings.read();
     const portfoliosVisible=portfolioVisibility(row?.showPortfolios);
     const checkoutAvailable=paymentsConfigured&&!row?.maintenance?.some((feature:string)=>['site','payments'].includes(feature));
     send(res,{linkedinEnabled,maintenance:[...(row?.maintenance??[]),...(row?.virtualLabsMaintenance?['labs']:[])],siteVersion:row?.siteVersion||'',policyVersion,rulesVersion,fee:config.CERTIFICATE_FEE_PAISE,internshipBundleFee,examCertificateFee,paymentsConfigured:checkoutAvailable,promoCodesEnabled:true,reviewTime:row?.reviewTime||'',

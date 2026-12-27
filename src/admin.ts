@@ -1,3 +1,4 @@
+import {clearDomains} from './workflow.js';
 import {config,production} from './config.js';
 import {resetMaintenance} from './operations.js';
 import {Router,type Request,type Response} from 'express';
@@ -181,6 +182,7 @@ async function saveDomain(req:Request,res:Response){
       await audit(req.account._id,id?'domain.update':'domain.create',entry._id,{version:entry.version});
       return await domains.findById(entry._id).lean();
     });
+    clearDomains();
     send(res,row,id?200:201);
   }catch(error){
     const uncertain=typeof (error as {hasErrorLabel?:unknown})?.hasErrorLabel==='function'&&(error as {hasErrorLabel:(label:string)=>boolean}).hasErrorLabel('UnknownTransactionCommitResult');
@@ -198,6 +200,7 @@ admin.patch('/domains/:id/status',async(req,res)=>{
     ensure(row,404,'Domain not found');
     await audit(req.account._id,'domain.status',row._id,{status});
   });
+  clearDomains();
   send(res,{status});
 });
 admin.delete('/domains/:id',async(req,res)=>{
@@ -214,6 +217,7 @@ admin.delete('/domains/:id',async(req,res)=>{
       await audit(req.account._id,'domain.archive',row._id);
     }
   });
+  clearDomains();
   send(res,{status:req.query.permanent==='1'?'deleted':'archived'});
 });
 async function userCounts(rows:Record<string,any>[]){
@@ -458,6 +462,7 @@ admin.patch('/settings',async(req,res)=>{
     await settings.updateOne({key:'main'},{$set:input},{upsert:true});
     await audit(req.account._id,'platform.settings','main');
   });
+  resetMaintenance();
   send(res,input);
 });
 function series(model:Model<Record<string,any>>,expression:unknown,format:string,filter:Record<string,unknown>={},limit=30){

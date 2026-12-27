@@ -1,3 +1,4 @@
+import {publicSettings} from './public-settings.js';
 import {Router,type RequestHandler} from 'express';
 import mongoose from 'mongoose';
 import {z} from 'zod';
@@ -11,14 +12,9 @@ import {rateLimit} from 'express-rate-limit';
 import {limitOptions,perAccount} from './request-limits.js';
 
 const features=['site','internships','exams','labs','portfolio','coordinators','contact','verification','payments'] as const;
-let cached:{until:number;value:Promise<string[]>}|undefined;
-export function resetMaintenance(){cached=undefined;}
-function currentRestrictions(){
-  if(!cached||cached.until<Date.now())cached={until:Date.now()+3000,value:paused().catch(error=>{cached=undefined;throw error;})};
-  return cached.value;
-}
+export const resetMaintenance=publicSettings.clear;
 export async function paused(){
-  const row=await settings.findOne({key:'main'}).select('maintenance virtualLabsMaintenance').lean();
+  const row=await publicSettings.read();
   return [...(row?.maintenance??[]),...(row?.virtualLabsMaintenance?['labs']:[])] as string[];
 }
 export const maintenanceGate:RequestHandler=async(req,res,next)=>{
@@ -27,7 +23,7 @@ export const maintenanceGate:RequestHandler=async(req,res,next)=>{
     /^\/auth\/(?!signup|register)/.test(path)||/^\/payments\/.*(verify|reconcile|status|return|webhook)/.test(path))return next();
   // Let an open lab save its last draft even while new work is paused.
   if(req.method==='PATCH'&&/^\/student\/virtual-labs\/[a-f0-9]{24}\/draft$/.test(path))return next();
-  const off=await currentRestrictions();
+  const off=await paused();
   const service=path.replace(/^\/student\//,'/').split('/')[1];
   const feature:Record<string,string>={internships:'internships',applications:'internships',enrollments:'internships',
     examinations:'exams','virtual-labs':'labs','lab-tools':'labs','lab-preview':'labs',

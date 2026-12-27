@@ -1,3 +1,4 @@
+import {publicSettings} from './public-settings.js';
 import {Router} from 'express';
 import type {PipelineStage} from 'mongoose';
 import {z} from 'zod';
@@ -25,6 +26,7 @@ adminPortfolios.patch('/visibility',async(req,res)=>{
     await settings.updateOne({key:'main'},{$set:{showPortfolios:visible}},{upsert:true});
     await audit(req.account._id,'platform.portfolio_visibility','main',{visible});
   });
+  publicSettings.clear();
   send(res,{available:config.PORTFOLIO_ENABLED,visible:portfolioVisibility(visible)});
 });
 adminPortfolios.get('/',async(req,res)=>{
