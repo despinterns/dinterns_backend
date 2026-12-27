@@ -2015,4 +2015,32 @@ test('support timers stop on replies, close once and enforce a seven-day owner-o
   await write(admin.patch('/api/admin/support/tickets/'+id+'/status')).send({status:'Closed',priority:'Normal'}).expect(200);
   await follow('reopen').expect(200);
   assert.ok(await models.tickets.exists({_id:id,status:'Open',closedAt:null}));
+  const guestStatus='/api/admin/support/tickets/'+id+'/status';
+  await write(admin.patch(guestStatus)).send({status:'Closed',priority:'Normal',reopenBlocked:true}).expect(200);
+  assert.equal((await follow('view').expect(200)).body.data.reopenBlocked,true);
+  await follow('reopen').expect(409);
+  await follow('reply').expect(409);
+  await write(admin.patch(guestStatus)).send({status:'Closed',priority:'High'}).expect(200);
+  await follow('reopen').expect(409);
+});
+
+test('admin can close a reply without allowing the requester to reopen',async()=>{
+  const {agent,row}=await featureStudent('support-final','9812345798');
+  const ticket=(await write(agent.post('/api/support/tickets')).send({category:'Other',subject:'Final reply',description:'Please check this issue.'}).expect(201)).body.data;
+  const path='/api/support/tickets/'+ticket._id,staff='/api/admin/support/tickets/'+ticket._id;
+  const reply={content:'The issue has been resolved.',closeNow:true,reopenBlocked:true};
+  await write(agent.post(path+'/reply')).send(reply).expect(403);
+  await write(admin.post(staff+'/reply')).send({...reply,closeNow:false}).expect(400);
+  await write(admin.post(staff+'/reply')).send(reply).expect(201);
+  const data=(await agent.get(path).expect(200)).body.data;
+  assert.equal(data.status,'Closed');
+  assert.equal(data.reopenBlocked,true);
+  const email=await models.emailOutbox.findOne({to:row.email,category:'support'}).orFail();
+  assert.match(email.mail.lines.join(' '),/cannot be reopened/);
+  assert.doesNotMatch(email.mail.action,/reopen/i);
+  await write(agent.post(path+'/reopen')).send({}).expect(409);
+  await write(admin.patch(staff+'/status')).send({status:'Open',priority:'Normal'}).expect(200);
+  assert.equal((await agent.get(path)).body.data.reopenBlocked,undefined);
+  await write(admin.patch(staff+'/status')).send({status:'Closed',priority:'Normal'}).expect(200);
+  await write(agent.post(path+'/reopen')).send({}).expect(200);
 });

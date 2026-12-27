@@ -13,7 +13,7 @@ import {canSupport} from './employees.js';
 import {createTicketWithScreenshots,deleteTicketScreenshot,parseScreenshots,screenshotExpiry,viewSupportScreenshot} from './support-screenshots.js';
 export const ticketStatuses=['Open','In Progress','Awaiting Student Reply','Resolved','Closed'] as const;
 export const categories=['Account & Login','Internship Application','Offer Letter','Task Download','Task Submission','Submission Review','Certificate','Payment','Profile Correction','Technical Issue','Other'] as const;
-const body=z.object({content:string(1,5000),sender:z.enum(['support','info']).optional(),closeDays:z.number().int().min(1).max(30).optional(),closeNow:z.boolean().optional()}).strict();
+const body=z.object({content:string(1,5000),sender:z.enum(['support','info']).optional(),closeDays:z.number().int().min(1).max(30).optional(),closeNow:z.boolean().optional(),reopenBlocked:z.literal(true).optional()}).strict();
 const messageRole=(account:Request['account']|null)=>account&&canSupport(account)?'admin':'student';
 const pageNo=(req:Request)=>z.coerce.number().int().min(1).max(10000).default(1).parse(req.query.page);
 async function addMessage(conversation:Record<string,any>,actor:Request['account']|null,content:string){
@@ -112,9 +112,11 @@ export async function ticketDetail(req:Request):Promise<Record<string,any>>{
 }
 supportRoutes.get('/tickets/:id',async(req,res)=>send(res,await ticketDetail(req)));
 export async function replyTicket(req:Request){
-  const {content,sender,closeDays,closeNow}=body.parse(req.body);
+  const {content,sender,closeDays,closeNow,reopenBlocked}=body.parse(req.body);
   const staff=canSupport(req.account);
   ensure(staff||(!sender&&!closeDays&&!closeNow),403,'Only support staff can choose reply options');
+  ensure(!reopenBlocked||req.account.role==='admin',403,'Only admins can close without reopening');
+  ensure(!reopenBlocked||closeNow,400,'Close the ticket to block reopening');
   ensure(!closeDays||!closeNow,400,'Select one closure option');
   return transaction(async()=>{
     const row=await tickets.findOne({_id:key(req),...conversationAccess(req),ticketId:{$exists:true}});
@@ -126,6 +128,7 @@ export async function replyTicket(req:Request){
     const now=new Date();
     row.status=closeNow?'Closed':staff?'Awaiting Student Reply':'In Progress';
     row.closedAt=closeNow?now:undefined;
+    row.reopenBlocked=reopenBlocked;
     row.autoCloseStartedAt=closeDays?now:undefined;
     row.autoCloseAt=closeDays?new Date(now.getTime()+closeDays*ticketDay):undefined;
     await row.save();
@@ -135,7 +138,7 @@ export async function replyTicket(req:Request){
         '. Otherwise, it will close automatically after '+closeDays+(closeDays===1?' day.':' days.'));
       if(closeNow)lines.push(closedText(row));
       await ticketNotice(row,lines,sender);
-      await audit(req.account._id,'support.reply',row._id,{status:row.status,closeDays});
+      await audit(req.account._id,'support.reply',row._id,{status:row.status,closeDays,reopenBlocked});
     }
     return result;
   });
@@ -171,7 +174,7 @@ contactRoutes.post('/follow-up',rateLimit({...limitOptions,windowMs:60_000,limit
       await addMessage(conversation,null,content);
       await tickets.updateOne({_id:id},{$set:{status:'In Progress'},$unset:{autoCloseAt:1,autoCloseStartedAt:1}});
     }
-    return tickets.findById(id).select('ticketId subject status autoCloseAt closedAt updatedAt').lean();
+    return tickets.findById(id).select('ticketId subject status autoCloseAt closedAt updatedAt reopenBlocked').lean();
   });
   send(res,ticket);
 });
@@ -213,25 +216,28 @@ adminCommunication.delete('/support/tickets/:id/screenshots/:imageId',async(req,
 });
 adminCommunication.post('/support/tickets/:id/reply',async(req,res)=>send(res,await replyTicket(req),201));
 adminCommunication.patch('/support/tickets/:id/status',async(req,res)=>{
-  const input=z.object({status:z.enum(ticketStatuses),priority:z.enum(['Low','Normal','High','Urgent'])}).strict().parse(req.body);
+  const input=z.object({status:z.enum(ticketStatuses),reopenBlocked:z.literal(true).optional(),priority:z.enum(['Low','Normal','High','Urgent'])}).strict().parse(req.body);
   await transaction(async()=>{
     const row=await tickets.findById(key(req));
     ensure(row,404,'Ticket not found');
     const now=new Date();
     ensure(!overdue(row),409,'The deadline has passed. Refresh this ticket to see its closure.');
+    ensure(!input.reopenBlocked||input.status==='Closed',400,'Close the ticket to block reopening');
+    ensure(req.account.role==='admin'||(!input.reopenBlocked&&!(row.reopenBlocked&&input.status!=='Closed')),403,'Only admins can change this closure');
     if(row.status==='Closed'&&input.status!=='Closed')ensure(now<reopenUntil(row),409,'The seven-day reopening window has ended.');
     const closedAt=input.status==='Closed'
       ?(row.status==='Closed'?row.closedAt??row.updatedAt??now:now):undefined;
     await tickets.updateOne({_id:row._id},closedAt
       ?{$set:{...input,closedAt},$unset:{autoCloseAt:1,autoCloseStartedAt:1}}
-      :{$set:input,$unset:{closedAt:1,...(input.status==='Awaiting Student Reply'?{}:{autoCloseAt:1,autoCloseStartedAt:1})}});
+      :{$set:input,$unset:{reopenBlocked:1,closedAt:1,...(input.status==='Awaiting Student Reply'?{}:{autoCloseAt:1,autoCloseStartedAt:1})}});
     if(row.status!==input.status){
       // Closed attachments are queued atomically when the ticket is purged.
       await supportScreenshots.updateMany({ticketId:row._id,deleting:{$ne:true}},input.status==='Resolved'
         ?{$set:{deleteAfter:screenshotExpiry(now)}}
         :{$unset:{deleteAfter:1}});
     }
-    if(closedAt&&row.status!=='Closed'){
+    if(closedAt&&(row.status!=='Closed'||(input.reopenBlocked&&!row.reopenBlocked))){
+      row.reopenBlocked=input.reopenBlocked;
       row.status='Closed';
       row.closedAt=closedAt;
       await ticketNotice(row,[row.subject,closedText(row)]);

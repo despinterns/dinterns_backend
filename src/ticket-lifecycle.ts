@@ -19,7 +19,7 @@ export async function ticketNotice(row:Ticket,lines:string[],sender:'support'|'i
   const subject='Reply to DInterns ticket '+row.ticketId;
   const href=ticketUrl(row);
   lines=[...lines,'Ticket reference: '+row.ticketId];
-  const action=row.status==='Closed'?'Review or reopen ticket':'View Support Ticket';
+  const action=row.status==='Closed'&&!row.reopenBlocked?'Review or reopen ticket':'View Support Ticket';
   if(row.userId){
     await notify(row.userId,row.status==='Closed'?'Support ticket closed':'Support ticket reply',row.subject,href);
     await queueMail(row.userId,sender,subject,{lines,href,action},'support');
@@ -28,10 +28,10 @@ export async function ticketNotice(row:Ticket,lines:string[],sender:'support'|'i
       'Use this private link to follow up. Do not forward it to anyone else.'],href,action},'contact');
   }
 }
-export const closedText=(row:Ticket)=>'This ticket is closed. If you still need help, reopen it before '+deadlineText(reopenUntil(row))+'.';
+export const closedText=(row:Ticket)=>row.reopenBlocked?'This ticket is closed and cannot be reopened. Please submit a new request if you still need help.':'This ticket is closed. If you still need help, reopen it before '+deadlineText(reopenUntil(row))+'.';
 
 export async function reopen(row:Ticket){
-  ensure(row.status==='Closed'&&Date.now()<reopenUntil(row).getTime(),409,'This ticket cannot be reopened. Please submit a new request.');
+  ensure(row.status==='Closed'&&!row.reopenBlocked&&Date.now()<reopenUntil(row).getTime(),409,'This ticket cannot be reopened. Please submit a new request.');
   await tickets.updateOne({_id:row._id},{$set:{status:'Open'},$unset:{closedAt:1,autoCloseAt:1,autoCloseStartedAt:1}});
   await supportScreenshots.updateMany({ticketId:row._id,deleting:{$ne:true}},{$unset:{deleteAfter:1}});
 }
