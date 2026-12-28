@@ -221,9 +221,10 @@ export const coordinatorApplications=collection('coordinator_applications',{
   userId:{type:Id,unique:true},fullName:String,email:String,mobileNumber:String,college:String,collegeKey:String,collegeSlot:{type:Number,enum:[2]},city:String,
   branch:String,year:String,motivation:String,linkedinProfile:String,promotionPlan:String,monthlySignups:Number,
   weeklyHours:Number,outreachSample:String,leadershipExperience:String,status:{type:String,index:true},feedback:String,reviewedBy:Id,reviewedAt:Date,
-  termEndsAt:Date,reapplyUntil:Date,inviteCode:{type:String,unique:true,sparse:true},revision:Number,upiId:String,policyAcceptedAt:Date,telegramClickedAt:Date,
+  termEndsAt:Date,inactivityEndsAt:Date,reapplyUntil:Date,inviteCode:{type:String,unique:true,sparse:true},revision:Number,upiId:String,policyAcceptedAt:Date,telegramClickedAt:Date,
 });
 coordinatorApplications.schema.index({status:1,termEndsAt:1});
+coordinatorApplications.schema.index({status:1,inactivityEndsAt:1});
 coordinatorApplications.schema.index({status:1,reapplyUntil:1});
 // Existing approvals occupy the first (missing) slot. Only the second uses a number.
 coordinatorApplications.schema.index({collegeKey:1,collegeSlot:1},{unique:true,partialFilterExpression:{status:'approved'}});

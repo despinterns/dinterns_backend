@@ -1678,6 +1678,24 @@ test('coordinator credits each purchase once and removal preserves accrued commi
 
 });
 
+test('six calendar months of inactivity expire a coordinator exactly once, using legacy referral dates',async()=>{
+  const {sweepCoordinators,referralDeadline}=await import('../src/coordinators.js');
+  assert.equal(referralDeadline(new Date('2027-08-30T19:00:00Z')).toISOString(),'2028-02-28T19:00:00.000Z');
+  const email='term@example.test';
+  const user=await models.users.create({email,emailVerified:true,mobileNumber:'+919000011772',role:'coordinator',fullName:'Term Test'});
+  const reviewedAt=new Date('2025-01-10T00:00:00Z'),createdAt=new Date('2025-04-12T00:00:00Z');
+  const row=await models.coordinatorApplications.create({userId:user._id,reviewedAt,status:'approved',collegeKey:'terms'});
+  await models.referrals.create({coordinatorId:user._id,userId:new mongoose.Types.ObjectId(),createdAt});
+  const end=referralDeadline(createdAt);
+  await sweepCoordinators(new Date(end.getTime()-1));
+  assert.deepEqual((await models.coordinatorApplications.findById(row._id))?.inactivityEndsAt,end);
+  await sweepCoordinators(end);
+  await sweepCoordinators(end);
+  assert.equal((await models.users.findById(user._id))?.role,'student');
+  assert.equal(await models.referrals.countDocuments({coordinatorId:user._id}),0);
+  assert.equal(await models.emailOutbox.countDocuments({to:email,subject:/Coordinator term/}),1);
+});
+
 test('expired coordinator profiles preserve unpaid live balances for settlement only',async()=>{
   const userId=new mongoose.Types.ObjectId(),now=new Date();
   await models.coordinatorApplications.create({userId,status:'approved',college:'Former college',collegeKey:'former',fullName:'Former',upiId:'former@bank',termEndsAt:now});

@@ -277,8 +277,8 @@ test('approved coordinators automatically use No Restriction and keep their port
   const reverted=(await another.get(path).expect(200)).body.data.profile;
   assert.equal(reverted.state.tier,'free');
   assert.equal(reverted.state.status,'active');
-  assert.equal(reverted.content.about,content.about);
-  assert.ok(reverted.violations.length);
+  assert.equal(reverted.content.about,content.about.slice(0,250));
+  assert.equal(reverted.violations.length,0);
 });
 
 test('term boundaries, payment grant isolation, and serialized cap',async()=>{

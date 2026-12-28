@@ -98,6 +98,19 @@ export function profileCategory(link:string){
   if(['linkedin.com','www.linkedin.com'].includes(hostname)&&/^\/in\/[a-z\d%-]+\/?$/i.test(pathname))return 'linkedin';
   return null;
 }
+// Retain entries in the owner's order without changing visibility.
+export function trimPortfolio(data:PortfolioContent,tier:Tier):PortfolioContent{
+  const limits=portfolioPlans[tier];
+  const contacts=tier==='free'?data.contacts.filter((item,i,all)=>
+    (item.type==='email'||item.type==='phone')&&all.findIndex(other=>other.type===item.type)===i):data.contacts;
+  const profiles=tier==='free'?data.profiles.filter((item,i,all)=>{
+    const category=profileCategory(item.url);
+    return category&&all.findIndex(other=>profileCategory(other.url)===category)===i;
+  }):data.profiles;
+  return {...data,about:data.about.slice(0,limits.about).replace(/[\uD800-\uDBFF]$/,''),
+    skills:data.skills.slice(0,limits.skills),projects:data.projects.slice(0,limits.projects),
+    contacts:contacts.slice(0,limits.contacts),profiles:profiles.slice(0,limits.profiles)};
+}
 export function portfolioViolations(data:PortfolioContent,tier:Tier){
   const plan=portfolioPlans[tier];
   const issues:string[]=[];
