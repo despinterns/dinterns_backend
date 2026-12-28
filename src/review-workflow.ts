@@ -6,10 +6,14 @@ import {certificates,enrollments,examCertificates,reviews,settings,siteReviews} 
 import {stages} from './internship-lifecycle.js';
 
 const ratingFields={
-  rating:z.coerce.number().int().min(1).max(5),suggestions:string(0,2000).default(''),consent:z.boolean().default(false),
+  rating:z.coerce.number().int().min(1).max(5),suggestions:string(0,2000).default(''),consent:z.boolean().optional(),
 };
-export const programReviewForm=z.object({...ratingFields,experience:string(5,2000)}).strict();
-const siteReviewForm=z.object({...ratingFields,text:string(5,2000)}).strict();
+// Older clients sent an explicit choice. Never infer permission for historical records.
+function withPublicationMode<T extends {consent?:boolean}>(input:T){
+  return {...input,adminManaged:input.consent===undefined};
+}
+export const programReviewForm=z.object({...ratingFields,experience:string(5,2000)}).strict().transform(withPublicationMode);
+const siteReviewForm=z.object({...ratingFields,text:string(5,2000)}).strict().transform(withPublicationMode);
 export const legacySiteReview={kind:{$ne:'program'}};
 
 export async function hasSiteReview(userId:unknown){
@@ -31,14 +35,26 @@ studentSiteReview.post('/',async(req,res)=>{
   send(res,{submitted:true},201);
 });
 
-const publicFilter={consent:true,moderation:'approved'};
+const publishableReview={$or:[{consent:true},{adminManaged:true,consent:{$exists:false}}]};
+const publicFilter={moderation:'approved',$or:[...publishableReview.$or,
+  {anonymousId:{$type:'string'},anonymousText:{$type:'string'}},
+]};
+// Project only the checked excerpt. Never return the original ID, domain or timestamp for anonymous reviews.
+const anonymous={$eq:[{$type:'$anonymousId'},'string']};
+const publicFields={
+  _id:{$cond:[anonymous,'$anonymousId','$_id']},
+  displayName:{$cond:[anonymous,'Anonymous student','$displayName']},
+  domainName:{$cond:[anonymous,'$REMOVE','$domainName']},
+  createdAt:{$cond:[anonymous,'$REMOVE','$createdAt']},
+  text:{$cond:[anonymous,'$anonymousText','$text']},rating:1,verified:{$literal:true},
+};
 function legacyOrProgram(program:boolean):Array<PipelineStage.Match|PipelineStage.Lookup|PipelineStage.Project>{
   return [
     {$match:{...publicFilter,kind:program?'program':legacySiteReview.kind}},
     {$lookup:{from:certificates.collection.name,localField:'enrollmentId',foreignField:'enrollmentId',
       pipeline:[{$match:{status:'issued'}},{$project:{_id:1}}],as:'certificate'}},
     {$match:{'certificate.0':{$exists:true}}},
-    {$project:{displayName:1,domainName:1,rating:1,text:1,createdAt:1}},
+    {$project:{displayName:1,domainName:1,rating:1,text:1,createdAt:1,anonymousId:1,anonymousText:1}},
   ];
 }
 export const publicReviews=Router();
@@ -56,7 +72,7 @@ publicReviews.get('/',async(req,res)=>{
   ];
   const [{items,stats}]=await (program?reviews:siteReviews).aggregate([
     ...source,{$facet:{
-      items:[{$sort:{createdAt:-1,_id:-1}},{$skip:(page-1)*limit},{$limit:limit},{$project:{displayName:1,domainName:1,rating:1,text:1,createdAt:1,verified:{$literal:true}}}],
+      items:[{$sort:{createdAt:-1,_id:-1}},{$skip:(page-1)*limit},{$limit:limit},{$project:publicFields}],
       stats:[{$group:{_id:null,average:{$avg:'$rating'},total:{$sum:1}}}],
     }},
   ]);

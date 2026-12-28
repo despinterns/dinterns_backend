@@ -1,3 +1,4 @@
+import {randomUUID} from 'node:crypto';
 import {clearDomains} from './workflow.js';
 import {config,production} from './config.js';
 import {resetMaintenance} from './operations.js';
@@ -271,12 +272,35 @@ admin.get('/reviews',async(req,res)=>{
   send(res,{items:result.items,total:result.count[0]?.total??0,page,limit});
 });
 admin.patch('/reviews/:id/moderation',async(req,res)=>{
-  const {moderation}=z.object({moderation:z.enum(['approved','hidden','removed'])}).strict().parse(req.body);
+  const input=z.union([
+    z.object({moderation:z.enum(['approved','hidden','removed'])}).strict(),
+    z.object({moderation:z.literal('anonymous'),excerpt:string(5,2000),checked:z.literal(true)}).strict(),
+  ]).parse(req.body);
+  const moderation=input.moderation==='anonymous'?'approved':input.moderation;
   await transaction(async()=>{
-    const filter={_id:key(req),...(moderation==='approved'?{consent:true}:{})};
-    const row=await reviews.findOneAndUpdate(filter,{$set:{moderation}})??await siteReviews.findOneAndUpdate(filter,{$set:{moderation}});
-    ensure(row,409,'Review is missing or publication consent was withheld');
-    await audit(req.account._id,'review.moderation',row._id,{moderation});
+    const id=key(req);
+    const program=await reviews.findById(id);
+    const row=program??await siteReviews.findById(id);
+    ensure(row,404,'Review not found');
+    const named=row.consent===true||(row.adminManaged===true&&row.consent===undefined);
+    if(input.moderation==='anonymous'){
+      ensure(!named,409,'This option is for earlier private reviews only');
+      const {excerpt}=input;
+      ensure(row.text?.includes(excerpt),400,'Use an exact excerpt from the original review');
+      const names=String(row.displayName??'').toLowerCase().split(/\s+/).filter(part=>part.length>2);
+      const words=excerpt.toLowerCase().split(/[^\p{L}\p{M}]+/u);
+      ensure(!/@|https?:|www\.|\w+\.[a-z]{2,}\b|(?:\d[ .()+-]*){6}/i.test(excerpt)&&!names.some(name=>words.includes(name)),
+        400,'Remove names, links and contact details from the excerpt');
+      row.anonymousText=excerpt;
+      row.anonymousId=randomUUID();
+    }else{
+      ensure(moderation!=='approved'||named,409,'This review can only be published anonymously');
+      row.anonymousText=undefined;
+      row.anonymousId=undefined;
+    }
+    row.moderation=moderation;
+    await row.save();
+    await audit(req.account._id,'review.moderation',row._id,{moderation:input.moderation});
   });
   send(res,{moderation});
 });

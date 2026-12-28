@@ -500,9 +500,9 @@ test('student and admin lifecycle, protected documents, verified payments and ce
     await write(student.post('/api/payments/create-order')).send({enrollmentId:_id}).expect(409);
     await student.get(path+'/certificate').set('X-DInterns','web').expect(200);
     await student.get(path+'/recommendation-letter').set('X-DInterns','web').expect(404);
-    const programReview={rating:1,experience:'The project directions were unclear.',consent:true};
+    const programReview={rating:1,experience:'The project directions were unclear.'};
     await write(student.post(path+'/review')).send(programReview).expect(409);
-    await write(student.post('/api/student/site-review')).send({rating:2,text:'The dashboard was easy to use.',consent:true}).expect(201);
+    await write(student.post('/api/student/site-review')).send({rating:2,text:'The dashboard was easy to use.',suggestions:'Private feedback only'}).expect(201);
     await student.get(path+'/recommendation-letter').set('X-DInterns','web').expect(404);
     await write(student.post(path+'/review')).send(programReview).expect(201);
     const linkedInternshipId=await certificateVerificationId(student.get(path+'/certificate'),studentInternshipId,3);
@@ -624,9 +624,32 @@ test('student and admin lifecycle, protected documents, verified payments and ce
     assert.equal((await api.get('/api/reviews/public')).body.data.total,0);
     const program=await models.reviews.findOne({enrollmentId:_id});
     const site=await models.siteReviews.findOne({userId:program?.userId});
+    for(const record of [site,program]){
+      assert.equal(record?.adminManaged,true);
+      assert.equal(record?.consent,undefined);
+      assert.equal(record?.moderation,'pending');
+    }
+    const legacy=await models.siteReviews.create({userId:new mongoose.Types.ObjectId(),consent:false,moderation:'pending',displayName:'Alice Jones',rating:4,text:'Alice here. Great course! alice@example.org'});
+    await write(admin.patch('/api/admin/reviews/'+legacy._id+'/moderation')).send({moderation:'approved'}).expect(409);
+    const moderateLegacy=()=>write(admin.patch('/api/admin/reviews/'+legacy._id+'/moderation'));
+    for(const excerpt of ['Alice here.','Great course! alice@example.org','Edited content']){
+      await moderateLegacy().send({moderation:'anonymous',excerpt,checked:true}).expect(400);
+    }
+    await moderateLegacy().send({moderation:'anonymous',excerpt:'Great course!',checked:true}).expect(200);
+    const anon=(await api.get('/api/reviews/public').expect(200)).body.data.items[0];
+    assert.notEqual(anon._id,String(legacy._id));
+    assert.deepEqual(anon,{_id:anon._id,displayName:'Anonymous student',text:'Great course!',rating:4,verified:true});
+    assert.equal((await models.siteReviews.findById(legacy._id))?.consent,false);
+    await moderateLegacy().send({moderation:'hidden'}).expect(200);
+    assert.equal((await api.get('/api/reviews/public')).body.data.total,0);
+    await models.siteReviews.deleteOne({_id:legacy._id});
     await write(admin.patch('/api/admin/reviews/'+program?._id+'/moderation')).send({moderation:'approved'}).expect(200);
     await write(admin.patch('/api/admin/reviews/'+site?._id+'/moderation')).send({moderation:'approved'}).expect(200);
     await api.get('/api/reviews/public').expect(200).expect(({body})=>assert.equal(body.data.total,1));
+    await write(admin.patch('/api/admin/reviews/'+site?._id+'/moderation')).send({moderation:'hidden'}).expect(200);
+    assert.equal((await api.get('/api/reviews/public')).body.data.total,0);
+    await write(admin.patch('/api/admin/reviews/'+site?._id+'/moderation')).send({moderation:'approved'}).expect(200);
+    assert.equal((await api.get('/api/reviews/public')).body.data.items[0].suggestions,undefined);
     const reviewVisibility={signatory:'DInterns Coordinator',showPublicReviews:false};
     await write(student.patch('/api/admin/settings')).send(reviewVisibility).expect(403);
     await write(admin.patch('/api/admin/settings')).send({...reviewVisibility,siteVersion:'<script>'}).expect(400);

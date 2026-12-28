@@ -177,13 +177,13 @@ export const examCertificates=collection('exam_certificates',{
 examCertificates.schema.index({userId:1,examId:1,testMode:1,status:1});
 export const reviews = collection('reviews',{
   enrollmentId:{type:Id,unique:true},userId:Id,displayName:String,domainName:String,rating:Number,text:String,experience:String,
-  suggestions:String,consent:Boolean,moderation:{type:String,index:true},kind:String,
+  suggestions:String,consent:Boolean,adminManaged:Boolean,anonymousText:String,anonymousId:String,moderation:{type:String,index:true},kind:String,
 });
 reviews.schema.index({consent:1,moderation:1,createdAt:-1});
 reviews.schema.index({userId:1,kind:1});
 export const siteReviews=collection('site_reviews',{
   userId:{type:Id,unique:true},displayName:String,rating:Number,text:String,suggestions:String,
-  consent:Boolean,moderation:{type:String,index:true},
+  consent:Boolean,adminManaged:Boolean,anonymousText:String,anonymousId:String,moderation:{type:String,index:true},
 });
 siteReviews.schema.index({consent:1,moderation:1,createdAt:-1});
 export const tickets = collection('support_tickets',{
