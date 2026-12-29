@@ -66,6 +66,8 @@ test('manager controls shared outgoing addresses, staff access and dynamic deliv
     assert.match(sent[2].from,/team@company.test/);
     await write(admin.patch(directory)).send({...box,accounts:[boss],revision:3}).expect(200);
     await write(employee.post(custom)).send(draft).expect(403);
+    const ordered=(await admin.get(directory).expect(200)).body.data.mailboxes;
+    assert.deepEqual(ordered.filter((item:any)=>!item.system).map((item:any)=>item.local),['team','second']);
     await write(admin.delete(directory)).send({local:'second',revision:4}).expect(200);
     assert.deepEqual((await employee.get(custom)).body.data.addresses,[]);
     await write(admin.delete(directory)).send({local:'support',revision:5}).expect(409);

@@ -36,11 +36,14 @@ async function change(req:import('express').Request,res:import('express').Respon
       const existing=state.mailboxes.find(box=>box.local===local);
       if(req.method==='POST')ensure(!existing,409,'That address already exists.');
       else ensure(existing,404,'Address not found.');
-      const mailboxes=state.mailboxes.filter(box=>box.local!==local);
+      // Array order records creation order. Updating access must keep the original position.
+      const mailboxes=state.mailboxes.slice();
       if(input.accounts){
         ensure(await users.countDocuments({...staff,_id:{$in:input.accounts}})===input.accounts.length,400,'Choose active employees or admins only.');
-        mailboxes.push({local,accounts:input.accounts});
+        if(existing)existing.accounts=input.accounts;
+        else mailboxes.push({local,accounts:input.accounts});
       }else{
+        mailboxes.splice(mailboxes.findIndex(box=>box.local===local),1);
         ensure(!systemSenders.includes(local),409,'System addresses cannot be deleted.');
         ensure(!Object.values(state.senders).includes(local),409,'Change this sender in Mail Management before deleting it.');
       }
