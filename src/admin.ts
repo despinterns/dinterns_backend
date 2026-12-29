@@ -480,7 +480,7 @@ admin.patch('/settings/virtual-labs-maintenance',async(req,res)=>{
 admin.patch('/settings',async(req,res)=>{
   const input=z.object({signatory:string(3,100),
     siteVersion:z.string().trim().max(24).regex(/^(?:v?\d+(?:\.\d+){0,3}(?:-[a-z0-9]+(?:[.-][a-z0-9]+)*)?)?$/i,'Enter a version such as 1.2.0 or leave blank for the default version').transform(value=>value.replace(/^v/i,'')).optional(),
-    reviewTime:string(0,150).default(''),referralRewardPaise:rewardPaise.optional(),
+    supportMailDays:z.number().int().min(1).max(3650).optional(),reviewTime:string(0,150).default(''),referralRewardPaise:rewardPaise.optional(),
     showPublicReviews:z.boolean().optional(),showProgramReviews:z.boolean().optional(),showReviewCount:z.boolean().optional()}).strict().parse(req.body);
   await transaction(async()=>{
     await settings.updateOne({key:'main'},{$set:input},{upsert:true});

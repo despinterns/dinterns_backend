@@ -53,7 +53,11 @@ export const broadcastRequests=collection('broadcast_requests',{
 });
 emailOutbox.schema.index({status:1,nextAt:1});
 emailOutbox.schema.index({status:1,updatedAt:1});
+export const removedMailIds=collection('removed_mail_ids',{
+  digest:{type:String,unique:true},expiresAt:{type:Date,expires:0},
+});
 export const supportMailThreads=collection('support_mail_threads',{
+  starred:Boolean,
   mailbox:String,contact:String,displayFrom:String,subject:String,preview:String,unread:Boolean,lastAt:Date,lastIncomingId:Id,
 });
 supportMailThreads.schema.index({lastAt:-1,_id:-1});
@@ -215,7 +219,7 @@ export const audits = collection('audit_logs',{actorId:Id,action:String,targetId
 audits.schema.index({action:1,targetId:1,createdAt:1});
 export const adminSectionReads=collection('admin_section_reads',{adminId:Id,section:String,seenThrough:Date});
 adminSectionReads.schema.index({adminId:1,section:1},{unique:true});
-export const settings = collection('platform_settings',{key:{type:String,unique:true},signatory:String,siteVersion:String,reviewTime:String,referralRewardPaise:Number,showPublicReviews:Boolean,showPortfolios:Boolean,
+export const settings = collection('platform_settings',{key:{type:String,unique:true},signatory:String,siteVersion:String,reviewTime:String,supportMailDays:Number,referralRewardPaise:Number,showPublicReviews:Boolean,showPortfolios:Boolean,
   siteDisplay:Mixed,showProgramReviews:Boolean,showReviewCount:Boolean,virtualLabsMaintenance:Boolean,maintenance:[String],coordinatorCommission:Mixed,adminActivitySince:Date});
 export const coordinatorApplications=collection('coordinator_applications',{
   userId:{type:Id,unique:true},fullName:String,email:String,mobileNumber:String,college:String,collegeKey:String,collegeSlot:{type:Number,enum:[2]},city:String,

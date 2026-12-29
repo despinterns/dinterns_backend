@@ -1,3 +1,4 @@
+import {cleanSupportMail} from './mail-retention.js';
 import {sweepCoordinators} from './coordinators.js';
 import mongoose from 'mongoose';
 import {finishAttempt} from './exams.js';
@@ -111,7 +112,7 @@ export async function runRetentionSweep(now=new Date()){
     // Apply the shorter read retention alongside the existing MongoDB TTL index.
     notifications.deleteMany({readAt:{$lte:before(now,15)}}),
     notifications.deleteMany({readAt:null,createdAt:{$lte:before(now,30)}}),
-    cleanDeletedLabAccounts(),cleanSupport(now),cleanExpiredUpdates(now),
+    cleanDeletedLabAccounts(),cleanSupportMail(now),cleanSupport(now),cleanExpiredUpdates(now),
   ]);
   const errors=results.flatMap(result=>result.status==='rejected'?[result.reason]:[]);
   if(errors.length)throw new AggregateError(errors,'Data retention sweep failed');

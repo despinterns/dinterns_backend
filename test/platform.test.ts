@@ -1044,6 +1044,35 @@ test('admin inbox imports only support mail and sends a reply in the original em
     assert.ok(await models.tickets.exists({_id:matched._id,status:'In Progress',autoCloseAt:null}));
     await write(admin.post(base+'/import')).send({}).expect(200).expect(({body})=>assert.equal(body.data.imported,0));
     await admin.get(base+'?mailbox=support%40dinterns.online').expect(200).expect(({body})=>assert.equal(body.data.total,1));
+    const {cleanSupportMail}=await import('../src/mail-retention.js');
+    const changeDays=(supportMailDays:number)=>write(admin.patch('/api/admin/settings')).send({signatory:'Programme Coordinator',supportMailDays});
+    const cutoff=new Date('2027-01-01');
+    const fixture=async(days:number)=>models.supportMailThreads.create({lastAt:new Date(+cutoff-days*86400000)});
+    const expired=await fixture(30),protectedMail=await fixture(31),recent=await fixture(29);
+    await models.supportMailMessages.create({threadId:expired._id,body:'expired'});
+    await write(admin.patch(base+'/'+protectedMail._id+'/star')).send({starred:true}).expect(200);
+    await admin.get(base+'?starred=1').expect(200).expect(({body})=>assert.equal(body.data.total,1));
+    await write(admin.patch(path+'/star')).send({starred:true}).expect(200);
+    assert.equal((await admin.get(base)).body.data.retentionDays,30);
+    await cleanSupportMail(cutoff);
+    assert.ok(!await models.supportMailMessages.exists({threadId:expired._id}));
+    assert.ok(!await models.supportMailThreads.exists({_id:expired._id}));
+    assert.ok(await models.supportMailThreads.exists({_id:recent._id}));
+    await changeDays(14).expect(200);
+    await cleanSupportMail(cutoff);
+    assert.ok(!await models.supportMailThreads.exists({_id:recent._id}));
+    assert.ok(await models.supportMailThreads.exists({_id:protectedMail._id}));
+    await changeDays(30).expect(200);
+    const targets=[updated.thread,protectedMail].map(t=>({id:String(t._id),lastAt:new Date(t.lastAt).toISOString()}));
+    const remove=()=>write(admin.delete(base)).send({threads:targets});
+    await remove().expect(409);
+    for(const t of targets)await write(admin.patch(base+'/'+t.id+'/star')).send({starred:false}).expect(200);
+    await remove().expect(200).expect(({body})=>assert.equal(body.data.deleted,2));
+    await admin.get(path).expect(404);
+    assert.equal(await models.supportMailMessages.countDocuments({threadId:thread._id}),0);
+    await event('email.received',{email_id:first,to:[address]}).expect(200);
+    await write(admin.post(base+'/import')).send({}).expect(200).expect(({body})=>assert.equal(body.data.imported,0));
+    assert.equal(await models.supportMailThreads.countDocuments(),0);
   }finally{globalThis.fetch=originalFetch;}
 });
 

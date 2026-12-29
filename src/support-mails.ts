@@ -1,3 +1,4 @@
+import {mailDays,previouslyRemoved,removeThreads} from './mail-retention.js';
 import {createHmac} from 'node:crypto';
 import {Router,type Request,type Response} from 'express';
 import {z} from 'zod';
@@ -63,7 +64,7 @@ async function getResend(path:string){
 async function importIncoming(id:string,summary:z.infer<typeof inboundRecipients>){
   const recipients=[...summary.to,...(summary.cc??[]),...(summary.bcc??[]),...(summary.received_for??[])].map(mailboxAddress);
   const address=mailboxes.find(mailbox=>recipients.includes(mailbox));
-  if(!address||await supportMailMessages.exists({providerId:id}))return false;
+  if(!address||await previouslyRemoved(id)||await supportMailMessages.exists({providerId:id}))return false;
   const email=inboxEmail.parse(await getResend('/emails/receiving/'+id+'?html_format=cid'));
   const from=mailboxAddress(email.from);
   if(!from)return false;
@@ -95,7 +96,7 @@ async function storeIncoming(address:string,from:string,providerId:string,email:
   const when=new Date(email.created_at);
   try{
     await transaction(async()=>{
-      if(await supportMailMessages.exists({providerId}))return;
+      if(await previouslyRemoved(providerId)||await supportMailMessages.exists({providerId}))return;
       // A matching inbound mail pauses a deadline. Keep the mail body in the staff inbox.
       const reference=subject.match(/\bDI-T-[0-9a-f]{12}\b/i)?.[0].toUpperCase();
       if(reference && !headers['auto-submitted']?.startsWith('auto-')){
@@ -120,20 +121,38 @@ async function storeIncoming(address:string,from:string,providerId:string,email:
 export const adminSupportMails=Router();
 adminSupportMails.get('/',async(req,res)=>{
   const query=z.object({page:z.coerce.number().int().min(1).max(10000).default(1),q:string(0,100).default(''),
-    mailbox:mailbox.optional(),unread:z.literal('1').optional()}).parse(req.query);
+    mailbox:mailbox.optional(),unread:z.literal('1').optional(),starred:z.literal('1').optional()}).parse(req.query);
   const filter:Record<string,unknown>={};
   if(query.mailbox)filter.mailbox=query.mailbox;
   if(query.unread)filter.unread=true;
+  if(query.starred)filter.starred=true;
   if(query.q)filter.$or=['subject','contact','displayFrom'].map(field=>({[field]:{$regex:escaped(query.q),$options:'i'}}));
   const limit=20;
-  const [items,total]=await Promise.all([
+  const [items,total,retentionDays]=await Promise.all([
+
     supportMailThreads.find(filter).sort({lastAt:-1,_id:-1}).skip((query.page-1)*limit).limit(limit).lean(),
-    supportMailThreads.countDocuments(filter),
+    supportMailThreads.countDocuments(filter),mailDays(),
   ]);
-  send(res,{items,total,page:query.page,limit,inboundKeyConfigured:Boolean(config.RESEND_INBOUND_API_KEY),
+  send(res,{items,total,retentionDays,page:query.page,limit,inboundKeyConfigured:Boolean(config.RESEND_INBOUND_API_KEY),
     receivingConfigured:Boolean(config.RESEND_INBOUND_API_KEY&&config.RESEND_WEBHOOK_SECRET),
     sendingConfigured:query.mailbox?await mailRouteAvailable(query.mailbox===mailboxes[0]?'contact':'support'):
       await mailRouteAvailable('contact')||await mailRouteAvailable('support')});
+});
+adminSupportMails.patch('/:id/star',async(req,res)=>{
+  const {starred}=z.object({starred:z.boolean()}).strict().parse(req.body);
+  const result=await supportMailThreads.updateOne({_id:key(req)},{$set:{starred}});
+  ensure(result.matchedCount,404,'Email thread not found');
+  send(res,{starred});
+});
+adminSupportMails.delete('/',async(req,res)=>{
+  ensure(req.account.role==='admin',403,'Administrator access required');
+  const {threads}=z.object({threads:z.array(z.object({id:oid,lastAt:z.iso.datetime()}).strict()).min(1).max(20)}).strict().parse(req.body);
+  const deleted=await transaction(async()=>{
+    const count=await removeThreads({$or:threads.map(t=>({_id:t.id,lastAt:new Date(t.lastAt)}))},threads.length);
+    await audit(req.account._id,'support_mail.delete',threads[0].id,{count});
+    return count;
+  });
+  send(res,{deleted});
 });
 adminSupportMails.post('/import',async(req,res)=>{
   const {after}=z.object({after:providerId.optional()}).strict().parse(req.body);
