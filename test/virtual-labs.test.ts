@@ -48,6 +48,26 @@ after(async()=>{
   await Promise.all([main?.stop(),secondary?.stop()]);
 });
 
+test('storage reports lab collections separately and cleans only opted-in old workspace backups',async()=>{
+  const base='/api/admin/operations/storage';
+  const {students}=await labStorage();
+  const id=new mongoose.Types.ObjectId();
+  await students.collection.insertOne({_id:id,revision:1,active:{draft:{code:'keep'},previousWorkspace:{savedAt:new Date(0)}},awards:[]});
+  const report=(await admin.get(base+'/labs').expect(200)).body.data;
+  assert.equal(report.status,'online');
+  assert.ok(report.rows.some((r:{name:string;count:number})=>r.name==='students'&&r.count===1));
+  const {runRetentionSweep}=await import('../src/retention.js');
+  await runRetentionSweep();
+  assert.ok((await students.findById(id))?.active?.previousWorkspace);
+  await write(admin.patch(base+'/rules')).send({key:'backup',previous:0,days:7}).expect(200);
+  await runRetentionSweep();
+  const saved=await students.findById(id);
+  assert.deepEqual(saved?.active?.draft,{code:'keep'});
+  assert.equal(saved?.active?.previousWorkspace,undefined);
+  await students.deleteOne({_id:id});
+  await write(admin.patch(base+'/rules')).send({key:'backup',previous:7,days:0}).expect(200);
+});
+
 test('domain labs persist on the second database, enforce progression and preserve awards across switches',async()=>{
   const catalogue=(await api.get('/api/virtual-labs').expect(200)).body.data;
   assert.deepEqual(catalogue.map((lab:{slug:string})=>lab.slug).sort(),[

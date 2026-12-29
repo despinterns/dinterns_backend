@@ -1,3 +1,4 @@
+import {storageAdmin} from './storage-admin.js';
 import {publicSettings} from './public-settings.js';
 import {Router,type RequestHandler} from 'express';
 import mongoose from 'mongoose';
@@ -37,6 +38,7 @@ export const maintenanceGate:RequestHandler=async(req,res,next)=>{
   next();
 };
 export const operations=Router();
+operations.use('/storage',storageAdmin);
 operations.get('/maintenance',async(_req,res)=>send(res,await paused()));
 operations.patch('/maintenance',async(req,res)=>{
   const {feature,enabled}=z.object({feature:z.enum(features),enabled:z.boolean()}).strict().parse(req.body);

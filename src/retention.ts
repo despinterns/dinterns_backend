@@ -1,8 +1,9 @@
+import {retentionDays,rules} from './storage-policy.js';
 import {cleanSupportMail} from './mail-retention.js';
 import {sweepCoordinators} from './coordinators.js';
 import mongoose from 'mongoose';
 import {finishAttempt} from './exams.js';
-import {audits,conversations,emailOutbox,examAttempts,labDeletionJobs,messages,notifications,supportMailMessages,supportScreenshots,tickets,transaction} from './models.js';
+import {employeeTasks,announcements,audits,conversations,emailOutbox,examAttempts,labDeletionJobs,messages,notifications,supportMailMessages,supportScreenshots,tickets,transaction} from './models.js';
 import {config} from './config.js';
 import {labStorage} from './lab-storage.js';
 import {runInternshipSweep} from './internship-lifecycle.js';
@@ -15,8 +16,8 @@ const day=86_400_000;
 const batchSize=250;
 const before=(now:Date,days:number)=>new Date(now.getTime()-days*day);
 
-async function cleanEmailBatch(cutoff:Date){
-  const filter={status:{$in:['sent','failed']},updatedAt:{$lte:cutoff}};
+async function cleanEmailBatch(sent:Date,failed:Date){
+  const filter={$or:[{status:'sent',updatedAt:{$lte:sent}},{status:'failed',updatedAt:{$lte:failed}}]};
   const batch=await emailOutbox.find(filter).sort({updatedAt:1}).limit(batchSize).select('_id').lean();
   if(!batch.length)return;
   await transaction(async()=>{
@@ -25,7 +26,7 @@ async function cleanEmailBatch(cutoff:Date){
       const ids=rows.filter(row=>row.status===status).map(row=>row._id);
       if(!ids.length)continue;
       await supportMailMessages.updateMany({direction:'outgoing',outboxId:{$in:ids}},{$set:{deliveryStatus:status},$unset:{outboxId:1}});
-      await emailOutbox.deleteMany({_id:{$in:ids},status,updatedAt:{$lte:cutoff}});
+      await emailOutbox.deleteMany({_id:{$in:ids},status,updatedAt:{$lte:status==='sent'?sent:failed}});
     }
   });
 }
@@ -53,8 +54,8 @@ async function cleanDeletedLabAccounts(){
   await students.deleteMany({_id:{$in:ids}});
   await labDeletionJobs.deleteMany({_id:{$in:ids}});
 }
-export async function cleanClosedTickets(now:Date){
-  const cutoff=before(now,60);
+export async function cleanClosedTickets(now:Date,days=rules.tickets.days){
+  const cutoff=before(now,days);
   // Existing tickets don't have closedAt. Their last update is a conservative fallback.
   const due={status:'Closed',$or:[{closedAt:{$lte:cutoff}},{closedAt:null,updatedAt:{$lte:cutoff}}]};
   const batch=await tickets.find(due).select('_id').sort({closedAt:1,updatedAt:1}).limit(batchSize).lean();
@@ -78,12 +79,12 @@ export async function cleanClosedTickets(now:Date){
     await supportScreenshots.updateMany(linked,{$set:{deleteAfter:now,deleting:true}});
   });
 }
-async function cleanSupport(now:Date){
-  try{await cleanClosedTickets(now);}
+async function cleanSupport(now:Date,days:number){
+  try{await cleanClosedTickets(now,days);}
   finally{await cleanSupportScreenshots(now);}
 }
-export async function cleanExpiredUpdates(now:Date){
-  const due={expiresAt:{$lte:before(now,7)}};
+export async function cleanExpiredUpdates(now:Date,days=rules.updates.days){
+  const due={expiresAt:{$lte:before(now,days)}};
   // Recheck expiry on transaction retries so an extended announcement keeps its image.
   await transaction(async()=>{
     const rows=await siteUpdates.find(due).sort({expiresAt:1}).select('imageId').limit(batchSize).lean();
@@ -106,13 +107,30 @@ export async function cleanExpiredUpdates(now:Date){
     await updateImageJobs.deleteOne({_id:job._id});
   }
 }
+async function cleanLabBackups(cutoff:Date){
+  if(!config.MONGODB_URI2)return;
+  const {students}=await labStorage();
+  const due={'active.previousWorkspace':{$exists:true},$or:[
+    {'active.previousWorkspace.savedAt':{$lte:cutoff}},
+    {'active.previousWorkspace.savedAt':null,updatedAt:{$lte:cutoff}},
+  ]};
+  const rows=await students.find(due).select('_id').limit(batchSize).lean();
+  if(rows.length)await students.updateMany({...due,_id:{$in:rows.map(r=>r._id)}},
+    {$unset:{'active.previousWorkspace':1}},{timestamps:false});
+}
 export async function runRetentionSweep(now=new Date()){
+  const days=await retentionDays();
   const results=await Promise.allSettled([
-    cleanEmailBatch(before(now,30)),cleanExamBatch(before(now,90)),cleanObsoleteRecoveryCodes(before(now,30)),
+    cleanEmailBatch(before(now,days.sent),before(now,days.failed)),cleanExamBatch(before(now,days.exams)),cleanObsoleteRecoveryCodes(before(now,30)),
     // Apply the shorter read retention alongside the existing MongoDB TTL index.
-    notifications.deleteMany({readAt:{$lte:before(now,15)}}),
-    notifications.deleteMany({readAt:null,createdAt:{$lte:before(now,30)}}),
-    cleanDeletedLabAccounts(),cleanSupportMail(now),cleanSupport(now),cleanExpiredUpdates(now),
+    notifications.deleteMany({readAt:{$lte:before(now,days.read)}}),
+    notifications.deleteMany({readAt:null,createdAt:{$lte:before(now,days.unread)}}),
+    cleanDeletedLabAccounts(),cleanSupportMail(now),cleanSupport(now,days.tickets),cleanExpiredUpdates(now,days.updates),
+    days.tasks&&employeeTasks.deleteMany({status:'Completed',completedAt:{$lte:before(now,days.tasks)}}),
+    days.announcements&&announcements.deleteMany({createdAt:{$lte:before(now,days.announcements)}}),
+    days.routine&&audits.deleteMany({action:{$in:['notification.send','announcement.send','support_mail.reply']},
+      createdAt:{$lte:before(now,days.routine)}}),
+    days.backup&&cleanLabBackups(before(now,days.backup)),
   ]);
   const errors=results.flatMap(result=>result.status==='rejected'?[result.reason]:[]);
   if(errors.length)throw new AggregateError(errors,'Data retention sweep failed');

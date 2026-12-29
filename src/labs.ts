@@ -101,7 +101,7 @@ async function loadStudent(id:string){
   if(!current?.definition.toolchain)return row;
   const definition=labDefinition.parse(current.definition);
   const upgraded=await students.findOneAndUpdate({_id:row._id,revision:row.revision},{$set:{
-    'active.definition':definition,'active.previousWorkspace':{definition:active.definition,draft:active.draft},
+    'active.definition':definition,'active.previousWorkspace':{savedAt:new Date(),definition:active.definition,draft:active.draft},
     'active.draft':definition.tasks[active.level].starter,
   },$unset:{'active.draftSavedAt':1},$inc:{revision:1}},{new:true}).lean<LabStudent|null>();
   return upgraded??await students.findById(id).lean<LabStudent|null>();

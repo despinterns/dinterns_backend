@@ -1145,6 +1145,35 @@ test('retention removes expired storage while preserving exam results and suppor
   for(const index of [1,3])assert.ok(await models.notifications.exists({_id:notices[index]._id}));
 });
 
+test('admin storage measures collections and enforces safe cleanup policies',async()=>{
+  const base='/api/admin/operations/storage';
+  await api.get(base+'/main').expect(401);
+  await student.get(base+'/rules').expect(403);
+  const report=(await admin.get(base+'/main').expect(200)).body.data;
+  assert.equal(report.status,'online');
+  const users=report.rows.find((r:{name:string})=>r.name==='users');
+  assert.ok(users.count>0&&users.data>0&&users.indexes>0);
+  assert.equal(users.email,undefined);
+  const patch=(key:string,previous:number,days:number)=>write(admin.patch(base+'/rules')).send({key,previous,days});
+  await patch('tickets',60,7).expect(400);
+  await patch('read',15,31).expect(400);
+  await patch('read',15,2).expect(200);
+  await patch('read',15,3).expect(409);
+  await patch('tasks',0,3).expect(200);
+  const old=new Date(Date.now()-4*86400000);
+  const done=await models.employeeTasks.create({status:'Completed',completedAt:old});
+  const open=await models.employeeTasks.create({status:'Assigned',completedAt:old});
+  const read=await models.notifications.create({readAt:old});
+  const {runRetentionSweep}=await import('../src/retention.js');
+  await runRetentionSweep();
+  assert.ok(!await models.employeeTasks.exists({_id:done._id}));
+  assert.ok(await models.employeeTasks.exists({_id:open._id}));
+  assert.ok(!await models.notifications.exists({_id:read._id}));
+  await patch('tasks',3,0).expect(200);
+  await patch('read',2,15).expect(200);
+  await models.employeeTasks.deleteOne({_id:open._id});
+});
+
 test('admin dashboard and Payments list combine verified transactions and related certificates',async()=>{
   const fetchOverview=async(mode:'live'|'test')=>(await admin.get('/api/admin/dashboard?paymentMode='+mode).expect(200)).body.data;
   const beforeLive=await fetchOverview('live'),beforeTest=await fetchOverview('test');

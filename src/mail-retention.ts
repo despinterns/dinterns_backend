@@ -1,12 +1,13 @@
+import {retentionDays} from './storage-policy.js';
 import {createHash} from 'node:crypto';
-import {emailOutbox,removedMailIds,settings,supportMailMessages,supportMailThreads,transaction} from './models.js';
+import {emailOutbox,removedMailIds,supportMailMessages,supportMailThreads,transaction} from './models.js';
 import {ensure} from './http.js';
 
 const day=86_400_000;
 const digest=(id:string)=>createHash('sha256').update(id).digest('hex');
 export const previouslyRemoved=(id:string)=>removedMailIds.exists({digest:digest(id)});
 export async function mailDays(){
-  return (await settings.findOne({key:'main'}).select('supportMailDays').lean())?.supportMailDays??30;
+  return (await retentionDays()).mail;
 }
 
 // Run inside the same transaction as the selection. Preserve pending deliveries.
