@@ -4,7 +4,7 @@ import {recipientOptions,recipientsFor} from './recipients.js';
 import {z} from 'zod';
 import {config} from './config.js';
 import {sendMail,sendMailBatch} from './email.js';
-import {mailRouteAvailable} from './mail-routing.js';
+import {senderFor,mailRouteAvailable} from './mail-routing.js';
 import {duplicate,email,ensure,escaped,key,noStore,oid,send,string} from './http.js';
 import {adminMailTemplates,enrollments,examAttempts,users} from './models.js';
 import {stages} from './workflow.js';
@@ -25,7 +25,7 @@ const draftFields=z.object({
 const templateFields=draftFields.extend({name:string(1,80)}).strict();
 adminSendMail.get('/options',async(_req,res)=>{
   const [options,mailConfigured]=await Promise.all([recipientOptions(),mailRouteAvailable('info')]);
-  send(res,{...options,mailConfigured,aiConfigured:Boolean(config.GEMINI_API_KEY)});
+  send(res,{...options,sender:await senderFor('info'),mailConfigured,aiConfigured:Boolean(config.GEMINI_API_KEY)});
 });
 adminSendMail.get('/recipients',recipientsFor('mail'));
 

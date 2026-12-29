@@ -18,6 +18,7 @@ const schema = z.object({
   JWT_ACCESS_EXPIRY: z.coerce.number().int().min(60).default(900),
   JWT_REFRESH_EXPIRY: z.coerce.number().int().min(900).default(2592000),
   FRONTEND_URL: z.url().default('http://localhost:5173').transform(value => new URL(value).origin),
+  MAIL_DOMAIN:z.string().trim().toLowerCase().pipe(z.hostname()).refine(v=>v.includes('.')&&v.length<=189,'Use a mail domain without a protocol').default('dinterns.online'),
   PUBLIC_SITE_URL: z.url().default('https://dinterns.online').transform(value => new URL(value).origin),
   CLOUDINARY_CLOUD_NAME: z.string().default(''),
   CLOUDINARY_API_KEY: z.string().default(''),

@@ -1,5 +1,5 @@
 import {brevoCompatible,emailRetryWindow,paymentAmount,sendMail,type MailContent} from './email.js';
-import {enabledMailProviders,resolveMailRoute} from './mail-routing.js';
+import {address,enabledMailProviders,resolveMailRoute} from './mail-routing.js';
 import {coordinatorPayouts} from './models.js';
 
 type ReceiptInput={
@@ -16,7 +16,7 @@ export function payoutReceipt(input:ReceiptInput){
   details.push(['Payout month',month],['Recorded on',date+' IST'],['Payment method','UPI'],['Transaction ID',input.reference]);
   const mail:MailContent={
     name:input.name,lines:['DInterns has recorded a UPI payment of '+amount+' to you. Please keep this receipt for your records.'],
-    details,note:'If the credit is missing or any detail looks incorrect, contact support@dinterns.online with the transaction ID above.',
+    details,note:'If the credit is missing or any detail looks incorrect, contact '+address('support')+' with the transaction ID above.',
     ...(href?{href,action:'View payout history'}:{}),
   };
   return {subject:'DInterns payout receipt for '+month,mail};
@@ -42,7 +42,7 @@ export async function deliverNextPayoutEmail(){
   }
   const receipt=payoutReceipt({name:payout.recipientName,role:'College Coordinator',amount:payout.amountPaise,
     month:payout.month,reference:payout.reference,recordedAt:payout.createdAt});
-  const result=await sendMail({sender:'payments',to:payout.emailTo,...receipt},'coordinator-payout/'+payout._id,provider);
+  const result=await sendMail({sender:'payments',category:'coordinatorPayouts',to:payout.emailTo,...receipt},'coordinator-payout/'+payout._id,provider);
   if(result?.ok){
     await coordinatorPayouts.updateOne(lease,{$set:{emailStatus:'sent'},$unset:{emailFailureStatus:1,emailRetryExpired:1}});
     return;

@@ -5,9 +5,9 @@ import {config} from './config.js';
 import {tickets,emailOutbox,supportMailMessages,supportMailThreads,transaction} from './models.js';
 import {audit,duplicate,ensure,equal,escaped,HttpError,key,oid,send,string} from './http.js';
 import {queueAddressMail} from './email.js';
-import {mailRouteAvailable} from './mail-routing.js';
+import {senderFor,address as localAddress,mailRouteAvailable} from './mail-routing.js';
 
-const mailboxes=['contact@dinterns.online','support@dinterns.online'] as const;
+const mailboxes=[localAddress('contact'),localAddress('support')] as const;
 const mailbox=z.enum(mailboxes);
 const timeWindow=300;
 const providerId=z.uuid();
@@ -174,14 +174,14 @@ adminSupportMails.post('/:id/reply',async(req,res)=>{
   const id=await transaction(async()=>{
     const thread=await supportMailThreads.findById(threadId);
     ensure(thread,404,'Email thread not found');
-    const sender=thread.mailbox===mailboxes[0]?'contact':'support';
+    const sender=thread.mailbox.startsWith('contact@')?'contact':'support';
     ensure(await mailRouteAvailable(sender),503,'Reply email is not configured for this mailbox');
     const incoming=await supportMailMessages.findOne({threadId,direction:'incoming'}).sort({sentAt:-1,_id:-1});
     const recipient=mailboxAddress(thread.contact);
     ensure(incoming&&recipient,409,'There is no reply address for this thread');
     const subject=/^re:/i.test(thread.subject)?thread.subject:'Re: '+thread.subject;
     const now=new Date();
-    const message=await supportMailMessages.create({threadId,direction:'outgoing',from:thread.mailbox,to:[recipient],subject,body,sentAt:now});
+    const message=await supportMailMessages.create({threadId,direction:'outgoing',from:await senderFor(sender),to:[recipient],subject,body,sentAt:now});
     const headers=incoming?.messageId?{
       'In-Reply-To':incoming.messageId,References:[...new Set([...(incoming.references??[]),incoming.messageId])].slice(-15).join(' '),
     }:undefined;

@@ -42,12 +42,12 @@ export const emailOtps=collection('email_otps',{
 });
 emailOtps.schema.index({email:1,purpose:1},{unique:true});
 export const emailOutbox=collection('email_outbox',{
-  sender:String,to:String,subject:String,mail:Mixed,status:String,nextAt:Date,attempts:Number,firstAt:Date,provider:String,category:String,failureStatus:Number,retryExpired:Boolean,
+  sender:String,fromLocal:String,to:String,subject:String,mail:Mixed,status:String,nextAt:Date,attempts:Number,firstAt:Date,provider:String,category:String,failureStatus:Number,retryExpired:Boolean,
 });
 export const adminMailTemplates=collection('admin_mail_templates',{
   name:String,nameKey:{type:String,unique:true},subject:String,message:String,
 });
-export const mailRoutingSettings=collection('mail_routing_settings',{_id:String,routes:Mixed,revision:Number});
+export const mailRoutingSettings=collection('mail_routing_settings',{_id:String,routes:Mixed,senders:Mixed,mailboxes:Mixed,revision:Number});
 export const broadcastRequests=collection('broadcast_requests',{
   _id:String,broadcastId:String,expiresAt:{type:Date,expires:0},
 });

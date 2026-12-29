@@ -6,7 +6,8 @@ import {broadcastRequests,users} from './models.js';
 
 const segmentId=config.RESEND_BROADCAST_SEGMENT_ID;
 const configured=Boolean(config.RESEND_BROADCAST_API_KEY&&segmentId);
-const sender='DInterns <info@dinterns.online>';
+import {senderFor} from './mail-routing.js';
+const sender=async()=>'DInterns <'+await senderFor('broadcast')+'>';
 const unsubscribe='{{{RESEND_UNSUBSCRIBE_URL}}}';
 const uncertain='Resend has not confirmed the broadcast. Check its Broadcasts dashboard before sending this message again.';
 const contact=z.object({id:z.string().min(1),email:z.email(),unsubscribed:z.boolean()});
@@ -75,7 +76,7 @@ function renderDraft(input:z.infer<typeof draft>){
     return /<\/body\s*>/i.test(input.body)?input.body.replace(/<\/body\s*>/i,closing=>footer+closing):input.body+footer;
   }
   const paragraphs=input.body.split(/\r?\n\s*\r?\n/).map(paragraph=>'<p>'+escapeHtml(paragraph).replace(/\r?\n/g,'<br>')+'</p>').join('');
-  return '<!doctype html><html lang="en"><body style="margin:0;background:#f3f6fb;color:#152543;font:16px/1.55 Arial,sans-serif;padding:24px"><div style="max-width:600px;margin:auto;background:white;border:1px solid #dce8fa;border-radius:12px;padding:24px"><img src="https://dinterns.online/logo.png" width="42" height="42" alt="DInterns"><h1 style="font-size:24px">'+escapeHtml(input.subject)+'</h1>'+paragraphs+footer+'</div></body></html>';
+  return '<!doctype html><html lang="en"><body style="margin:0;background:#f3f6fb;color:#152543;font:16px/1.55 Arial,sans-serif;padding:24px"><div style="max-width:600px;margin:auto;background:white;border:1px solid #dce8fa;border-radius:12px;padding:24px"><img src="'+config.PUBLIC_SITE_URL+'/logo.png" width="42" height="42" alt="DInterns"><h1 style="font-size:24px">'+escapeHtml(input.subject)+'</h1>'+paragraphs+footer+'</div></body></html>';
 }
 
 export const adminBroadcasts=Router();
@@ -85,7 +86,7 @@ adminBroadcasts.use((req,res,next)=>{
   next();
 });
 adminBroadcasts.get('/',async(_req,res)=>{
-  send(res,{configured,sender,...(configured?await audience():{count:0,ineligible:0})});
+  send(res,{configured,sender:await sender(),...(configured?await audience():{count:0,ineligible:0})});
 });
 adminBroadcasts.post('/preview',(req,res)=>{
   send(res,{html:renderDraft(draft.strict().parse(req.body))});
@@ -109,7 +110,7 @@ adminBroadcasts.post('/',async(req,res)=>{
   }
 
   const response=await resend('/broadcasts','POST',{
-    name:'DInterns '+input.requestId,segment_id:segmentId,from:sender,subject:input.subject,
+    name:'DInterns '+input.requestId,segment_id:segmentId,from:await sender(),subject:input.subject,
     html:renderDraft(input),...(input.mode==='text'?{text:input.body+'\n\nUnsubscribe: '+unsubscribe}:{}),send:true,
   });
   if(response&&[400,401,403,404,422,429].includes(response.status)){

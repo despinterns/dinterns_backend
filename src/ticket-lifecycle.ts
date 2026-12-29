@@ -22,10 +22,10 @@ export async function ticketNotice(row:Ticket,lines:string[],sender:'support'|'i
   const action=row.status==='Closed'&&!row.reopenBlocked?'Review or reopen ticket':'View Support Ticket';
   if(row.userId){
     await notify(row.userId,row.status==='Closed'?'Support ticket closed':'Support ticket reply',row.subject,href);
-    await queueMail(row.userId,sender,subject,{lines,href,action},'support');
+    await queueMail(row.userId,sender,subject,{lines,href,action},sender==='info'?'ticketInfo':'support');
   }else{
     await queueAddressMail(row.email,sender,subject,{name:row.studentName,lines:[...lines,
-      'Use this private link to follow up. Do not forward it to anyone else.'],href,action},'contact');
+      'Use this private link to follow up. Do not forward it to anyone else.'],href,action},sender==='info'?'ticketInfo':'support');
   }
 }
 export const closedText=(row:Ticket)=>row.reopenBlocked?'This ticket is closed and cannot be reopened. Please submit a new request if you still need help.':'This ticket is closed. If you still need help, reopen it before '+deadlineText(reopenUntil(row))+'.';

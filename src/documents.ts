@@ -153,8 +153,8 @@ export function offerPdf(data:DocumentInfo){
     pdf.font('Helvetica').fontSize(9).fillColor('#526785').text('Issued '+dateText(data.issueDate),54,512,{width:487});
     const footer=[
       {label:'https://dinterns.online',url:'https://dinterns.online'},
-      {label:'Contact: contact@dinterns.online',url:'mailto:contact@dinterns.online'},
-      {label:'Support: support@dinterns.online',url:'mailto:support@dinterns.online'},
+      {label:'Contact: contact@'+config.MAIL_DOMAIN,url:'mailto:contact@'+config.MAIL_DOMAIN},
+      {label:'Support: support@'+config.MAIL_DOMAIN,url:'mailto:support@'+config.MAIL_DOMAIN},
     ];
     pdf.font('Helvetica').fontSize(9);
     const separator='  |  ',gap=pdf.widthOfString(separator),y=750;

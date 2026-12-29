@@ -613,7 +613,7 @@ function submissionReviewMail(decision:'approved'|'revision'|'rejected',paid:boo
     subject:'Your internship task submission was rejected',
     result:'Rejected',
     message:'Your submission did not meet the internship requirements. The reviewer’s feedback below explains the decision.',
-    next:'If you have questions about this decision, contact support@dinterns.online with your internship ID.',
+    next:'If you have questions about this decision, contact support@'+config.MAIL_DOMAIN+' with your internship ID.',
     action:'View Review Details',
   };
 }

@@ -1,3 +1,4 @@
+import {mailRoutingSettings} from './models.js';
 import type {Request,Response} from 'express';
 import {z} from 'zod';
 import {email,ensure,key,send} from './http.js';
@@ -18,6 +19,8 @@ export async function eraseEmployee(id:string,actorId?:unknown,legacy=false){
   ensure(account,404,'Employee not found');
   const tasks=await employeeTasks.distinct('_id',{employeeId:id});
   await employeeTasks.deleteMany({employeeId:id});
+  await mailRoutingSettings.updateOne({_id:'main','mailboxes.accounts':id},
+    {$pull:{'mailboxes.$[].accounts':id},$inc:{revision:1}});
   await employeePayoutHistory.deleteOne({_id:id});
   await adminSectionReads.deleteMany({adminId:id});
   await sessions.deleteMany({userId:id});

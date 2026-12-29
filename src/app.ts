@@ -1,3 +1,4 @@
+import {webmail,customMail} from './webmail.js';
 import {publicSettings} from './public-settings.js';
 import {factorRoutes} from './admin-factor.js';
 import {operations,maintenanceGate} from './operations.js';
@@ -123,7 +124,7 @@ export function createApp(){
     const row=await publicSettings.read();
     const portfoliosVisible=portfolioVisibility(row?.showPortfolios);
     const checkoutAvailable=paymentsConfigured&&!row?.maintenance?.some((feature:string)=>['site','payments'].includes(feature));
-    send(res,{linkedinEnabled,maintenance:[...(row?.maintenance??[]),...(row?.virtualLabsMaintenance?['labs']:[])],siteVersion:row?.siteVersion||'',policyVersion,rulesVersion,fee:config.CERTIFICATE_FEE_PAISE,internshipBundleFee,examCertificateFee,paymentsConfigured:checkoutAvailable,promoCodesEnabled:true,reviewTime:row?.reviewTime||'',
+    send(res,{mailDomain:config.MAIL_DOMAIN,linkedinEnabled,maintenance:[...(row?.maintenance??[]),...(row?.virtualLabsMaintenance?['labs']:[])],siteVersion:row?.siteVersion||'',policyVersion,rulesVersion,fee:config.CERTIFICATE_FEE_PAISE,internshipBundleFee,examCertificateFee,paymentsConfigured:checkoutAvailable,promoCodesEnabled:true,reviewTime:row?.reviewTime||'',
       portfolioEnabled:portfoliosVisible,portfolioCheckoutEnabled:portfoliosVisible&&portfolioPaidProduct.salesEnabled});
   });
   app.use('/api/student/examinations',auth,role('student','coordinator'),studentExams);
@@ -140,7 +141,9 @@ export function createApp(){
   app.use('/api/employee/tasks',auth,role('employee'),myTasks);
   app.use('/api/employee/payout',auth,role('employee'),employeePayout);
   app.use('/api/email-preferences',auth,emailPreferences);
+  app.use('/api/custom-mail',auth,role('admin','employee'),customMail);
   app.use('/api/admin',auth,adminPageAccess);
+  app.use('/api/admin/webmail',role('admin'),webmail);
   app.use('/api/admin/updates',role('admin'),manageUpdates);
   app.get('/api/admin/users/:id/card',role('admin'),async(req,res)=>{
     noStore(res);
