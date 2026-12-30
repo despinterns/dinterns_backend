@@ -10,6 +10,27 @@ markdown.renderer.rules.link_open=(tokens,index,options,_env,renderer)=>{
   return renderer.renderToken(tokens,index,options);
 };
 
+// Send structured text to React so ticket messages never need raw HTML.
+export function supportMessageParts(message:string){
+  let bold=0,italic=0,href:string|undefined;
+  const parts:{text:string;bold?:boolean;italic?:boolean;code?:boolean;href?:string}[]=[];
+  for(const token of markdown.parseInline(message,{})[0]?.children??[]){
+    switch(token.type){
+      case 'strong_open':bold++;break;
+      case 'strong_close':bold--;break;
+      case 'em_open':italic++;break;
+      case 'em_close':italic--;break;
+      case 'link_open':href=String(token.attrGet('href')??'')||undefined;break;
+      case 'link_close':href=undefined;break;
+      default:{
+        const text=token.type==='softbreak'||token.type==='hardbreak'?'\n':token.content;
+        if(text)parts.push({text,href,bold:bold>0||undefined,italic:italic>0||undefined,code:token.type==='code_inline'||undefined});
+      }
+    }
+  }
+  return parts;
+}
+
 export function formatAdminMessage(message:string){
   const lines:string[]=[];
   const paragraphs=message.split(/\r?\n\s*\r?\n/).map(paragraph=>{

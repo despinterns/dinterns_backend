@@ -5,7 +5,8 @@ import {enabledMailProviders,getMailProvider,queuedMailProvider,routingState,add
 
 const logo='https://res.cloudinary.com/rrglr4rn/image/upload/v1795752873/logo.png';
 export type MailSender=keyof typeof names;
-export type MailContent={lines:string[];details?:[string,string][];note?:string;name?:string;code?:string;href?:string;action?:string;headers?:Record<string,string>;threadMessage?:string};
+import {formatAdminMessage} from './admin-mail-format.js';
+export type MailContent={lines:string[];formatReply?:boolean;details?:[string,string][];note?:string;name?:string;code?:string;href?:string;action?:string;headers?:Record<string,string>;threadMessage?:string};
 type Mail={fromLocal?:string;category?:MailCategory;formattedBody?:string;sender:MailSender;to:string;subject:string;mail:MailContent};
 type DeliveryResult={ok:boolean;status?:number;messageId?:string};
 
@@ -20,7 +21,9 @@ function render(email:Mail){
   const {subject,mail,sender,to}=email;
   const url=mail.href?new URL(mail.href,config.PUBLIC_SITE_URL).href:'';
   const greeting=mail.name?'Hi '+mail.name+',':'Hi,';
-  const content=email.formattedBody??mail.lines.map(line=>'<p style="margin:0 0 16px">'+html(line).replace(/\r?\n/g,'<br>')+'</p>').join('');
+  // Only the staff reply is Markdown. Keep ticket subjects and system notices literal.
+  const reply=mail.formatReply&&mail.lines[1]?formatAdminMessage(mail.lines[1]):undefined;
+  const content=email.formattedBody??mail.lines.map((line,i)=>i===1&&reply?reply.formattedBody:'<p style="margin:0 0 16px">'+html(line).replace(/\r?\n/g,'<br>')+'</p>').join('');
   const details=mail.details?.length?'<table width="100%" cellspacing="0" cellpadding="0" style="table-layout:fixed;border:1px solid #dbe7ff;border-radius:12px;background:#f5f9ff">'+
     mail.details.map(([label,value])=>'<tr><th scope="row" align="left" width="40%" style="padding:10px 12px;color:#50617b;font-size:14px;font-weight:normal">'+html(label)+
       '</th><td align="right" style="padding:10px 12px;font-weight:bold;color:#14366d;overflow-wrap:anywhere;word-break:break-word">'+html(value)+'</td></tr>').join('')+'</table>':'';
@@ -31,7 +34,7 @@ function render(email:Mail){
     from:names[sender]+' <'+address(email.fromLocal!)+'>',to:[to],subject,
     ...(mail.threadMessage?{reply_to:address(sender)}:{}),
     headers:mail.headers,tags:mail.threadMessage?[{name:'support_message',value:mail.threadMessage}]:undefined,
-    text:[greeting,...mail.lines,...(mail.details??[]).map(([k,v])=>k+': '+v),mail.note,mail.code,url].filter(Boolean).join('\n\n'),
+    text:[greeting,...mail.lines.map((line,i)=>i===1&&reply?reply.lines.join('\n\n'):line),...(mail.details??[]).map(([k,v])=>k+': '+v),mail.note,mail.code,url].filter(Boolean).join('\n\n'),
     html:'<!doctype html><html lang="en"><body style="margin:0;background:#f3f6fb;color:#152543;font:16px/1.55 Arial,sans-serif"><table role="presentation" width="100%" cellspacing="0" cellpadding="0"><tr><td align="center" style="padding:28px 12px"><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:600px;background:#fff;border:1px solid #dce5f3;border-radius:14px"><tr><td style="padding:22px 26px;border-bottom:1px solid #e1e9f6"><img src="'+logo+'" width="44" height="44" alt="DInterns logo" style="vertical-align:middle;margin-right:10px"><strong style="font-size:21px;color:#142a54">DInterns</strong></td></tr><tr><td style="padding:26px"><h1 style="font-size:24px;line-height:1.25;margin:0 0 18px">'+html(subject)+'</h1><p style="margin:0 0 12px">'+html(greeting)+'</p>'+content+details+note+code+button+'</td></tr><tr><td style="padding:16px 26px;border-top:1px solid #e1e9f6;color:#526380;font-size:13px">DInterns · <a style="color:#1749ae" href="'+html(config.PUBLIC_SITE_URL)+'">'+html(new URL(config.PUBLIC_SITE_URL).hostname)+'</a></td></tr></table></td></tr></table></body></html>',
   };
 }

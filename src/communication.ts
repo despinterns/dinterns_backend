@@ -8,6 +8,7 @@ import {z} from 'zod';
 import {users,notifications,conversations,messages,tickets,supportScreenshots,enrollments,announcements,domains,transaction} from './models.js';
 import {audit,candidateName,email,equal,ensure,key,noStore,notify,oid,send,string} from './http.js';
 import {tracking} from './workflow.js';
+import {supportMessageParts} from './admin-mail-format.js';
 import {ticketDay,closeDueTickets,closedText,deadlineText,guestProof,overdue,reopen,reopenUntil,ticketNotice} from './ticket-lifecycle.js';
 import {canSupport} from './employees.js';
 import {createTicketWithScreenshots,deleteTicketScreenshot,parseScreenshots,screenshotExpiry,viewSupportScreenshot} from './support-screenshots.js';
@@ -62,7 +63,7 @@ conversationRoutes.get('/:id/messages',async(req,res)=>{
   ensure(row,404,'Conversation not found');
   const filter={conversationId:row._id};
   const [items,total]=await Promise.all([messages.find(filter).sort({_id:-1}).skip((page-1)*30).limit(30).lean(),messages.countDocuments(filter)]);
-  send(res,{conversation:row,items:items.reverse(),total,page,limit:30});
+  send(res,{conversation:row,items:items.reverse().map(item=>({...item,parts:supportMessageParts(item.content)})),total,page,limit:30});
 });
 conversationRoutes.patch('/:id/read',async(req,res)=>{
   const row=await conversations.findOneAndUpdate({_id:key(req),...conversationAccess(req),ticketId:{$exists:true}},{$set:{[messageRole(req.account)+'ReadAt']:new Date()}},{timestamps:false});
@@ -137,7 +138,7 @@ export async function replyTicket(req:Request){
       if(closeDays)lines.push('Still need help? Reply in your ticket before '+deadlineText(row.autoCloseAt)+
         '. Otherwise, it will close automatically after '+closeDays+(closeDays===1?' day.':' days.'));
       if(closeNow)lines.push(closedText(row));
-      await ticketNotice(row,lines,sender);
+      await ticketNotice(row,lines,sender,true);
       await audit(req.account._id,'support.reply',row._id,{status:row.status,closeDays,reopenBlocked});
     }
     return result;

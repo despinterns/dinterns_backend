@@ -15,16 +15,16 @@ export const deadlineText=(date:Date)=>date.toLocaleString('en-IN',{
 export const reopenUntil=(row:Ticket)=>new Date(new Date(row.closedAt??row.updatedAt).getTime()+7*ticketDay);
 export const overdue=(row:Ticket,now=new Date())=>row.status==='Awaiting Student Reply'&&row.autoCloseAt&&row.autoCloseAt<=now;
 
-export async function ticketNotice(row:Ticket,lines:string[],sender:'support'|'info'='support'){
+export async function ticketNotice(row:Ticket,lines:string[],sender:'support'|'info'='support',formatReply=false){
   const subject='Reply to DInterns ticket '+row.ticketId;
   const href=ticketUrl(row);
   lines=[...lines,'Ticket reference: '+row.ticketId];
   const action=row.status==='Closed'&&!row.reopenBlocked?'Review or reopen ticket':'View Support Ticket';
   if(row.userId){
     await notify(row.userId,row.status==='Closed'?'Support ticket closed':'Support ticket reply',row.subject,href);
-    await queueMail(row.userId,sender,subject,{lines,href,action},sender==='info'?'ticketInfo':'support');
+    await queueMail(row.userId,sender,subject,{lines,href,action,formatReply},sender==='info'?'ticketInfo':'support');
   }else{
-    await queueAddressMail(row.email,sender,subject,{name:row.studentName,lines:[...lines,
+    await queueAddressMail(row.email,sender,subject,{name:row.studentName,formatReply,lines:[...lines,
       'Use this private link to follow up. Do not forward it to anyone else.'],href,action},sender==='info'?'ticketInfo':'support');
   }
 }

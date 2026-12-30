@@ -697,7 +697,12 @@ test('support and messaging remain scoped to the owning student',async()=>{
   const adminTicket=(await admin.get('/api/admin/support/tickets/'+ticket._id).expect(200)).body.data;
   await other.get('/api/conversations/'+adminTicket.conversationId+'/messages').expect(404);
   await write(admin.post('/api/admin/support/tickets/'+ticket._id+'/reply')).send({content:'Please open the internship tracker.'}).expect(201);
-  await write(admin.post('/api/admin/support/tickets/'+ticket._id+'/reply')).send({content:'Contact us for more information. <script>ignored</script>',sender:'info'}).expect(201);
+  await write(admin.post('/api/admin/support/tickets/'+ticket._id+'/reply')).send({content:'**Contact us** for *more information*. [Help](https://example.com/help) <script>ignored</script>',sender:'info'}).expect(201);
+  const chat=(await student.get('/api/conversations/'+adminTicket.conversationId+'/messages').expect(200)).body.data;
+  const parts=chat.items.at(-1).parts;
+  assert.ok(parts.some((part:any)=>part.bold&&part.text==='Contact us'));
+  assert.ok(parts.some((part:any)=>part.italic&&part.text==='more information'));
+  assert.ok(parts.some((part:any)=>part.href==='https://example.com/help'&&part.text==='Help'));
   const next=await student.get('/api/notifications').expect(200);
   const summary=(await student.get('/api/notifications?summary=1').expect(200)).body.data;
   assert.equal(summary.unread,next.body.data.unread);
@@ -848,6 +853,9 @@ test('transactional email uses branded senders, escaped content and the requeste
   }
   const reply=delivered.find(mail=>mail.from.includes('info@')&&mail.subject.startsWith('Reply to DInterns ticket'))!;
   assert.equal(reply.provider,'resend');
+  assert.ok(reply.html.includes('<strong>Contact us</strong>')&&reply.html.includes('<em>more information</em>'));
+  assert.ok(reply.html.includes('href="https://example.com/help"'));
+  assert.ok(reply.text.includes('Help (https://example.com/help)'));
   for(const sender of ['verifyotp','support','internships','certificates','payments']){
     assert.ok(delivered.filter(mail=>mail.from.includes(sender+'@')).every(mail=>
       mail.provider===(['verifyotp','support'].includes(sender)?'resend':'brevo')));
