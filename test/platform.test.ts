@@ -552,7 +552,7 @@ test('student and admin lifecycle, protected documents, verified payments and ce
     assert.equal(edited.issueDate,edited.endDate);
     assert.equal((await models.offerLetters.findOne({enrollmentId:_id}))?.issueDate.toISOString(),edited.startDate);
     assert.equal((await models.certificateVersions.findOne({enrollmentId:_id,documentVersion:3}))?.issueDate.toISOString(),edited.endDate);
-    assert.equal(await models.certificateVersions.countDocuments({enrollmentId:_id}),3);
+    assert.equal(await models.certificateVersions.countDocuments({enrollmentId:_id}),2);
     assert.equal((await models.certificateVersions.findOne({enrollmentId:_id,documentVersion:3}))?.performance,'Excellent');
     await student.get(path+'/certificate').set('X-DInterns','web').expect('Content-Type',/application\/pdf/).expect(200);
     await student.get(path+'/offer-letter').set('X-DInterns','web').expect('Content-Type',/application\/pdf/).expect(200);
@@ -596,7 +596,7 @@ test('student and admin lifecycle, protected documents, verified payments and ce
     assert.equal(correctedOffer.candidateName,reissued.candidateName);
     assert.equal(correctedOffer.domainName,reissued.domainName);
     assert.equal(correctedOffer.issueDate.toISOString(),'2025-01-02T00:00:00.000Z');
-    assert.equal(await models.certificateVersions.countDocuments({enrollmentId:_id}),4);
+    assert.equal(await models.certificateVersions.countDocuments({enrollmentId:_id}),2);
     assert.equal((await models.certificateVersions.findOne({enrollmentId:_id,documentVersion:3}))?.candidateName,'Maya Sharma');
     assert.equal((await models.certificateVersions.findOne({enrollmentId:_id,documentVersion:4}))?.domainName,'Applied Python');
     assert.equal((await models.certificateVersions.findOne({enrollmentId:_id,documentVersion:4}))?.issueDate.toISOString(),reissued.issueDate);
@@ -618,6 +618,15 @@ test('student and admin lifecycle, protected documents, verified payments and ce
     await write(student.post(path+'/certificate/reissue')).expect(200);
     const renewed=await models.certificates.findById(certificate!._id).orFail();
     assert.equal(renewed.documentVersion,6);
+    const {cleanCertificateHistory}=await import('../src/certificate-history.js');
+    const versions=await models.certificateVersions.find({enrollmentId:_id}).sort({documentVersion:1}).lean();
+    assert.deepEqual(versions.map(v=>v.documentVersion),[5,6]);
+    assert.equal(versions[1].replacedAt,undefined);
+    const expiry=versions[0].replacedAt.getTime()+15*86400000;
+    await cleanCertificateHistory(new Date(expiry-1));
+    assert.equal(await models.certificateVersions.countDocuments({enrollmentId:_id}),2);
+    await cleanCertificateHistory(new Date(expiry));
+    assert.deepEqual(await models.certificateVersions.distinct('documentVersion',{enrollmentId:_id}),[6]);
     assert.equal(renewed.certificateId,studentInternshipId);
     assert.equal(renewed.issueDate.toISOString(),issued);
     assert.equal(renewed.endDate.toISOString(),reissued.endDate);
@@ -690,6 +699,26 @@ test('student and admin lifecycle, protected documents, verified payments and ce
     assert.equal(afterRefund.financials.payablePaise,0);
   }finally{globalThis.fetch=originalFetch;}
 });
+test('legacy certificate retention preserves name correction and current revoked versions',async()=>{
+  const {cleanCertificateHistory}=await import('../src/certificate-history.js');
+  const enrollmentId=new mongoose.Types.ObjectId(),now=new Date('2026-12-01');
+  const live=await models.certificates.create({enrollmentId,certificateId:'HISTORY-TEST',documentVersion:3,status:'revoked'});
+  try{
+    await models.certificateVersions.create({enrollmentId,documentVersion:1,status:'superseded',correctionReason:'Student name correction'});
+    await models.certificateVersions.create({enrollmentId,documentVersion:2,status:'revoked'});
+    await models.certificateVersions.create({enrollmentId,documentVersion:3,status:'revoked',createdAt:now});
+    await cleanCertificateHistory(now);
+    assert.equal(await models.certificateVersions.countDocuments({enrollmentId}),2);
+    assert.ok((await models.certificates.findById(live._id))?.studentNameEditedAt);
+    await cleanCertificateHistory(new Date(+now+15*86400000));
+    assert.deepEqual(await models.certificateVersions.distinct('documentVersion',{enrollmentId}),[3]);
+    assert.equal((await models.certificates.findById(live._id))?.status,'revoked');
+  }finally{
+    await models.certificateVersions.deleteMany({enrollmentId});
+    await models.certificates.deleteOne({_id:live._id});
+  }
+});
+
 test('support and messaging remain scoped to the owning student',async()=>{
   const input={category:'Technical Issue',subject:'I need some help',description:'Please help me find task instructions.'};
   const ticket=(await write(student.post('/api/support/tickets')).send(input).expect(201)).body.data;

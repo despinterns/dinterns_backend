@@ -117,7 +117,8 @@ export const certificates = collection('certificates',{
   ...certFields,enrollmentId:{type:Id,unique:true},certificateId:{type:String,unique:true},userId:{type:Id,index:true},
   studentNameEditedAt:Date,
 });
-export const certificateVersions = collection('certificate_versions',{...certFields,reissuedBy:Id});
+export const certificateVersions = collection('certificate_versions',{...certFields,reissuedBy:Id,replacedAt:Date});
+certificateVersions.schema.index({replacedAt:1,status:1});
 certificateVersions.schema.index({enrollmentId:1,documentVersion:1},{unique:true});
 export const payments = collection('payments',{
   ...promoFields,

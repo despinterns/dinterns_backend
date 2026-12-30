@@ -1,3 +1,4 @@
+import {cleanCertificateHistory} from './certificate-history.js';
 import {retentionDays,rules} from './storage-policy.js';
 import {cleanSupportMail} from './mail-retention.js';
 import {sweepCoordinators} from './coordinators.js';
@@ -125,7 +126,7 @@ export async function runRetentionSweep(now=new Date()){
     // Apply the shorter read retention alongside the existing MongoDB TTL index.
     notifications.deleteMany({readAt:{$lte:before(now,days.read)}}),
     notifications.deleteMany({readAt:null,createdAt:{$lte:before(now,days.unread)}}),
-    cleanDeletedLabAccounts(),cleanSupportMail(now),cleanSupport(now,days.tickets),cleanExpiredUpdates(now,days.updates),
+    cleanCertificateHistory(now),cleanDeletedLabAccounts(),cleanSupportMail(now),cleanSupport(now,days.tickets),cleanExpiredUpdates(now,days.updates),
     days.tasks&&employeeTasks.deleteMany({status:'Completed',completedAt:{$lte:before(now,days.tasks)}}),
     days.announcements&&announcements.deleteMany({createdAt:{$lte:before(now,days.announcements)}}),
     days.routine&&audits.deleteMany({action:{$in:['notification.send','announcement.send','support_mail.reply']},

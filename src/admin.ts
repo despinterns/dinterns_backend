@@ -18,6 +18,7 @@ import {deleteUserAccount} from './account-deletion.js';
 import {adminPromos} from './promos.js';
 import {fetchTask,removeAsset,storeAsset,uploads,validateAsset} from './storage.js';
 import {certificatePdf,examCertificatePdf,labCertificatePdf,servePdf} from './documents.js';
+import {retainPreviousVersion} from './certificate-history.js';
 import {sameDate} from './certificate-edits.js';
 import {queueMail} from './email.js';
 import {adminSendMail} from './admin-send-mail.js';
@@ -437,7 +438,7 @@ admin.post('/certificates/:id/reissue',async(req,res)=>{
     const {_id,createdAt,updatedAt,revokedAt,revocationReason,studentNameEditedAt,...base}=row.toObject();
     const changed=await certificates.updateOne({_id,documentVersion:row.documentVersion},{$set:fields,$unset:{revokedAt:1,revocationReason:1}});
     ensure(changed.modifiedCount,409,'The certificate changed. Refresh and try again.');
-    await certificateVersions.updateOne({enrollmentId:row.enrollmentId,documentVersion:row.documentVersion,status:'issued'},{$set:{status:'superseded'}});
+    await retainPreviousVersion(row.enrollmentId,fields.documentVersion,new Date());
     await certificateVersions.create({...base,...fields,reissuedBy:req.account._id});
     await offerLetters.updateOne({enrollmentId:row.enrollmentId},{$set:{
       candidateName:fields.candidateName,domainName:fields.domainName,startDate,endDate,...(input.offerIssueDate||datesChanged?{issueDate:input.offerIssueDate??startDate}:{}),

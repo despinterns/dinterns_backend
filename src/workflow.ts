@@ -14,6 +14,7 @@ import {audit,candidateName,duplicate,email,enrollmentCode,ensure,key,noStore,no
 import {accountView,type Account} from './auth.js';
 import {applicantCounts} from './participation.js';
 import {certificatePdf,offerPdf,recommendationPdf,servePdf} from './documents.js';
+import {retainPreviousVersion} from './certificate-history.js';
 import {changeCertificateName,reviseCertificate,shiftCalendarMonth,studentNameEditUsed} from './certificate-edits.js';
 import {fetchTask} from './storage.js';
 import {queueMail} from './email.js';
@@ -502,7 +503,7 @@ student.post('/enrollments/:id/:document/reissue',async(req,res)=>{
         const fields={issueDate,documentVersion:cert.documentVersion+1,correctionReason:'Student requested reissue'};
         const updated=await certificates.updateOne(filter,{$set:{...fields,recommendationIssueDate:cert.recommendationIssueDate??cert.issueDate}});
         ensure(updated.modifiedCount,409,'Certificate changed. Refresh and try again.');
-        await certificateVersions.updateOne({enrollmentId,documentVersion:cert.documentVersion,status:'issued'},{$set:{status:'superseded'}});
+        await retainPreviousVersion(enrollmentId,fields.documentVersion,new Date());
         const {_id,createdAt,updatedAt,revokedAt,revocationReason,studentNameEditedAt,...previous}=cert;
         await certificateVersions.create({...previous,...fields,reissuedBy:userId});
       }

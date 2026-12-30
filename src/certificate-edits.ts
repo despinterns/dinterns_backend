@@ -5,7 +5,7 @@ import {audit,candidateName,ensure,key,notify,send} from './http.js';
 import {queueMail} from './email.js';
 
 export const certificateDateFeePaise=1900;
-const studentNameCorrection='Student name correction';
+import {retainPreviousVersion,studentNameCorrection} from './certificate-history.js';
 
 export async function studentNameEditUsed(enrollmentId:unknown,studentNameEditedAt?:Date){
   return Boolean(studentNameEditedAt||await certificateVersions.exists({
@@ -43,7 +43,7 @@ export async function reviseCertificate(certificate:Awaited<ReturnType<typeof ed
   const nameEdit=!actorId&&changes.candidateName&&reason===studentNameCorrection?{studentNameEditedAt:new Date()}:{};
   const result=await certificates.updateOne({_id,status:'issued',documentVersion:certificate.documentVersion},{$set:{...revised,...nameEdit}});
   ensure(result.modifiedCount,409,'The certificate changed. Refresh and try again.');
-  await certificateVersions.updateOne({enrollmentId:certificate.enrollmentId,documentVersion:certificate.documentVersion,status:'issued'},{$set:{status:'superseded'}});
+  await retainPreviousVersion(certificate.enrollmentId,revised.documentVersion,new Date());
   await certificateVersions.create({...previous,...revised});
   if(changes.startDate)await offerLetters.updateOne({enrollmentId:certificate.enrollmentId},{$set:{issueDate:changes.startDate}});
   await notify(certificate.userId,'Certificate updated','Your updated certificate is ready to download.','/student/internships/'+certificate.enrollmentId);

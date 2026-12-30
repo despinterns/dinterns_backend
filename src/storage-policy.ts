@@ -34,6 +34,7 @@ export async function retentionDays(){
 }
 
 export const fixed:Record<string,string>={
+  certificate_versions:'Current version retained. Only the previous version is kept for 15 days after replacement.',
   sessions:'Expires per session. 1 day for standard sessions, configured duration for remembered logins.',
   email_otps:'Expires in 10 minutes. Verified grants expire in 5 minutes.',
   used_signup_challenges:'5 minutes after use.',
