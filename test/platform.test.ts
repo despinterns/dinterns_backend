@@ -253,7 +253,7 @@ test('verified signup, automatic login, policy acceptance, role checks and email
   await write(admin.post('/api/admin/domains')).attach('tasks',Buffer.from('A text file'),'tasks.txt').expect(415);
   await write(admin.post('/api/admin/domains'))
     .field('domainName','Test Domain').field('domainCode','TD').field('category','Testing').field('description','A valid domain description')
-    .field('totalTasks','4').field('minimumRequiredTasks','2').field('status','active')
+    .field('totalTasks','4').field('minimumRequiredTasks','3').field('status','active')
     .attach('image',Buffer.from([137,80,78,71,13,10,26,10]),'image.png')
     .attach('tasks',Buffer.from('A text file with a misleading name'),'tasks.pdf').expect(415);
   await write(student.patch('/api/student/profile')).send({fullName:'Maya Kumar',role:'admin'}).expect(400);
@@ -309,6 +309,11 @@ test('student and admin lifecycle, protected documents, verified payments and ce
   const application={fullName:account(2).fullName,email:account(2).email,gender:'Prefer not to say',college:'Sample College',course:'Computer Science',courseYear:'2',domainId};
   const applied=await write(student.post('/api/student/applications')).send(application).expect(201);
   const {_id,studentInternshipId}=applied.body.data;
+  assert.equal((await models.enrollments.findById(_id))?.minimumRequiredTasks,3);
+  await models.enrollments.updateOne({_id},{$set:{minimumRequiredTasks:2}});
+  await models.prepareTaskMinimum();
+  assert.equal((await models.domains.findById(domainId))?.minimumRequiredTasks,3);
+  assert.equal((await models.enrollments.findById(_id))?.minimumRequiredTasks,3);
   const initialProfile=(await student.get('/api/student/profile').expect(200)).body.data;
   assert.equal(initialProfile.college,application.college);
   const details={college:'New College',branch:'Software Engineering',course:'BTech',courseYear:'3rd year',
@@ -389,10 +394,10 @@ test('student and admin lifecycle, protected documents, verified payments and ce
       .expect('Content-Disposition','inline; filename="DInterns-Tasks-v2.pdf"').expect(200);
     await student.get(path+'/tasks').set('X-DInterns','web').expect(200);
     assert.deepEqual(fetchedTasks,['current.pdf','test.pdf']);
-    const submitted={certificateName:account(2).fullName,confirmed:true,taskLinks:['https://student.github.io/projects/task1','http://example.com/student/task2'],linkedinPostLink:'https://lnkd.in/example'};
+    const submitted={certificateName:account(2).fullName,confirmed:true,taskLinks:['https://student.github.io/projects/task1','http://example.com/student/task2','https://example.com/student/task3'],linkedinPostLink:'https://lnkd.in/example'};
     await write(student.post('/api/payments/create-order')).send({enrollmentId:_id}).expect(409);
-    await write(student.post(path+'/submissions')).send({...submitted,taskLinks:[submitted.taskLinks[0]]}).expect(400);
-    await write(student.post(path+'/submissions')).send({...submitted,taskLinks:[submitted.taskLinks[0],submitted.taskLinks[0]]}).expect(400);
+    await write(student.post(path+'/submissions')).send({...submitted,taskLinks:submitted.taskLinks.slice(0,2)}).expect(400);
+    await write(student.post(path+'/submissions')).send({...submitted,taskLinks:[submitted.taskLinks[0],submitted.taskLinks[0],submitted.taskLinks[1]]}).expect(400);
     await write(student.post(path+'/submissions')).send({...submitted,linkedinPostLink:'mailto:student@example.com'}).expect(400);
     const first=(await write(student.post(path+'/submissions')).send(submitted).expect(201)).body.data;
     assert.equal(await models.payments.countDocuments({enrollmentId:_id}),0);
@@ -403,14 +408,14 @@ test('student and admin lifecycle, protected documents, verified payments and ce
     await write(student.post(path+'/review')).send({rating:5,experience:'Waiting for approval.'}).expect(409);
     await write(student.post('/api/student/site-review')).send({rating:5,text:'This review is too early.'}).expect(409);
     await write(student.post(path+'/submissions')).send(submitted).expect(409);
-    const feedback={feedback:'Review and improve the two repositories.',tasks:['Needs Improvement','Accepted']};
+    const feedback={feedback:'Review the first repository.',tasks:['Needs Improvement','Accepted','Accepted']};
     await write(admin.post('/api/admin/submissions/'+first._id+'/review')).send({decision:'approved',performance:'Good',...feedback}).expect(400);
     await write(admin.post('/api/admin/submissions/'+first._id+'/review')).send({decision:'revision',...feedback}).expect(200);
     const second=await write(student.post(path+'/submissions')).send(submitted).expect(201);
     await models.enrollments.updateOne({_id},{$set:{deadlineAt:new Date(Date.now()-60_000)}});
     assert.equal((await student.get(path).expect(200)).body.data.internshipStatus,workflow.stages.reviewing);
     assert.equal(second.body.data.paymentReceipt,undefined);
-    const approvedReview={decision:'approved',feedback:'Both repositories meet the criteria.',tasks:['Accepted','Accepted']};
+    const approvedReview={decision:'approved',feedback:'All three repositories meet the criteria.',tasks:['Accepted','Accepted','Accepted']};
     const reviewPath='/api/admin/submissions/'+second.body.data._id+'/review';
     await write(admin.post(reviewPath)).send(approvedReview).expect(400);
     await write(admin.post(reviewPath)).send({...approvedReview,performance:'Approved'}).expect(400);
@@ -1354,10 +1359,10 @@ test('promo codes enforce audience, certificate type, expiry and usage cap, and 
     internshipStatus:workflow.stages.active,submissionVersion:0,totalTasks:4,minimumRequiredTasks:2,taskDocumentAccessedAt:new Date(),
   }});
   const project=(await write(primary.agent.post('/api/student/enrollments/'+internship._id+'/submissions')).send({
-    certificateName:'Feature Student',confirmed:true,taskLinks:['https://example.com/task1','https://example.com/task2'],linkedinPostLink:'https://example.com/offer',
+    certificateName:'Feature Student',confirmed:true,taskLinks:['https://example.com/task1','https://example.com/task2','https://example.com/task3'],linkedinPostLink:'https://example.com/offer',
   }).expect(201)).body.data;
   await write(admin.post('/api/admin/submissions/'+project._id+'/review')).send({
-    decision:'approved',feedback:'Both tasks passed.',tasks:['Accepted','Accepted'],performance:'Good',
+    decision:'approved',feedback:'All three tasks passed.',tasks:['Accepted','Accepted','Accepted'],performance:'Good',
   }).expect(200);
   await models.referrals.create({userId:primary.row._id,coordinatorId:new mongoose.Types.ObjectId(),revision:0});
   const expiryDate=new Date(Date.now()+86_400_000).toISOString().slice(0,10);
@@ -1630,13 +1635,14 @@ test('expired internships can be resumed with their existing draft and progress'
   const expired=(await person.agent.get(path).expect(200)).body.data;
   assert.equal(expired.internshipStatus,workflow.stages.expired);
   assert.equal(Date.parse(expired.reapplyUntil)-Date.parse(expired.expiredAt),3*86_400_000);
-  await write(person.agent.post(path+'/submissions')).send({...draft,confirmed:true}).expect(409);
+  await write(person.agent.post(path+'/submissions')).send({...draft,taskLinks:[...draft.taskLinks,'https://example.com/task3'],confirmed:true}).expect(409);
   await write(person.agent.post('/api/payments/create-order')).send({enrollmentId:String(row._id)}).expect(409);
   await write(person.agent.post(path+'/reapply')).send({}).expect(200);
   await write(person.agent.post(path+'/reapply')).send({}).expect(409);
   const resumed=(await person.agent.get(path).expect(200)).body.data;
   assert.equal(resumed.internshipStatus,workflow.stages.active);
   assert.deepEqual(resumed.submissionDraft,draft);
+  await write(person.agent.post(path+'/submissions')).send({...draft,confirmed:true}).expect(400);
   assert.ok(resumed.taskDocumentAccessedAt);
   assert.ok(Date.parse(resumed.deadlineAt)>Date.now()+27*86_400_000);
   assert.equal(resumed.reapplyUntil,undefined);
@@ -2042,11 +2048,11 @@ test('submission reviews queue one internship email per decision with feedback a
       internshipStatus:workflow.stages.reviewing,minimumRequiredTasks:2,
     });
     const submission=await models.submissions.create({enrollmentId:enrollment._id,userId:person.row._id,
-      status:'pending',submissionVersion:1,taskLinks:['https://example.com/a','https://example.com/b']});
+      status:'pending',submissionVersion:1,taskLinks:['https://example.com/a','https://example.com/b','https://example.com/c']});
     await models.enrollments.updateOne({_id:enrollment._id},{$set:{latestSubmissionId:submission._id}});
     const path='/api/admin/submissions/'+submission._id+'/review';
     const input={decision,feedback:'Project feedback for '+decision,
-      tasks:['Accepted',decision==='approved'?'Accepted':decision==='revision'?'Needs Improvement':'Rejected'],
+      tasks:['Accepted','Accepted',decision==='approved'?'Accepted':decision==='revision'?'Needs Improvement':'Rejected'],
       ...(decision==='approved'?{performance:'Excellent'}:{})};
     await write(admin.post(path)).send(input).expect(200);
     await write(admin.post(path)).send(input).expect(409);

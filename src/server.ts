@@ -5,7 +5,7 @@ import {config} from './config.js';
 import {startPayoutEmailWorker} from './payout-email.js';
 import {startEmailWorker} from './email.js';
 import {startInternshipWorker,startRetentionWorker} from './retention.js';
-import {models,prepareCoordinatorSlots,preparePayoutIndexes} from './models.js';
+import {models,prepareTaskMinimum,prepareCoordinatorSlots,preparePayoutIndexes} from './models.js';
 import {initializeAdminActivity} from './admin-activity.js';
 import {startPortfolioWorker} from './portfolio.js';
 
@@ -14,6 +14,7 @@ import {startTicketWorker} from './ticket-lifecycle.js';
 async function main(){
   await mongoose.connect(config.MONGODB_URI,{serverSelectionTimeoutMS:12000,maxPoolSize:20});
   await Promise.all(models.map(model=>model.init()));
+  await prepareTaskMinimum();
   await prepareCoordinatorSlots();
   await preparePayoutIndexes();
   await cleanRemovedEmployees();

@@ -109,8 +109,8 @@ admin.get('/submissions/:id',async(req,res)=>{
 });
 const domainInput=z.object({
   domainName:string(2,100),domainCode:string(2,8).regex(/^[A-Z0-9]+$/),category:string(2,80),description:string(10,2500),
-  totalTasks:z.coerce.number().int().min(2).max(20),
-  minimumRequiredTasks:z.coerce.number().int().min(2).max(20),status:z.enum(['active','inactive','archived']),
+  totalTasks:z.coerce.number().int().min(3).max(20),
+  minimumRequiredTasks:z.coerce.number().int().min(3).max(20),status:z.enum(['active','inactive','archived']),
 }).strict().superRefine((value,ctx)=>{
   if(value.minimumRequiredTasks>value.totalTasks) ctx.addIssue({code:'custom',path:['minimumRequiredTasks'],message:'Minimum tasks cannot exceed the total'});
 });

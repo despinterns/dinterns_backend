@@ -22,6 +22,7 @@ import {expiringStages,deleteRejectedApplication,deleteSubmittedInternship,expir
 
 export {stages,tracking};
 const openFilter={status:'active'};
+const requiredTasks=(row:Record<string,any>)=>Math.max(3,row.minimumRequiredTasks??3);
 const domainSelect='_id domainName domainCode category description imageUrl totalTasks minimumRequiredTasks';
 export function internshipTerm(approvedAt:Date){
   const startDate=indiaDay(approvedAt);
@@ -229,7 +230,7 @@ student.post('/applications',async(req,res)=>{
         const row=await enrollments.create({
           durationMonths:1,
           userId:req.account._id,domainId,domainVersionId:domain.currentVersion,domainName:domain.domainName,domainCode:domain.domainCode,
-          imageUrl:domain.imageUrl,totalTasks:domain.totalTasks,minimumRequiredTasks:domain.minimumRequiredTasks,
+          imageUrl:domain.imageUrl,totalTasks:domain.totalTasks,minimumRequiredTasks:requiredTasks(domain),
           taskVersion:domain.version,studentInternshipId:id,applicationDetails:{...details,mobileNumber:req.account.mobileNumber},
           active:true,applicationStatus:'pending',internshipStatus:stages.pending,applicationDate,submissionVersion:0,
         });
@@ -371,7 +372,7 @@ function projectLinkKey(value:string){
   }
   return value;
 }
-const submissionForm=z.object({certificateName:candidateName,taskLinks:z.array(webLink).min(2).max(20),linkedinPostLink:webLink.optional(),confirmed:z.literal(true)}).strict();
+const submissionForm=z.object({certificateName:candidateName,taskLinks:z.array(webLink).min(3,'Submit at least 3 distinct project links').max(20),linkedinPostLink:webLink.optional(),confirmed:z.literal(true)}).strict();
 const submissionStages=[stages.active,stages.revision];
 type SubmissionDraft=Omit<z.infer<typeof submissionForm>,'confirmed'>;
 
@@ -412,7 +413,8 @@ student.post('/enrollments/:id/submissions',async(req,res)=>{
   const row=await enrollment(req);
   ensure(!expiredInternship(row),409,'Reapply before submitting your tasks');
   ensure(new Set(taskLinks.map(projectLinkKey)).size===taskLinks.length,400,'Submit distinct project links');
-  ensure(taskLinks.length>=row.minimumRequiredTasks&&taskLinks.length<=row.totalTasks,400,'Submit between '+row.minimumRequiredTasks+' and '+row.totalTasks+' tasks');
+  const minimum=requiredTasks(row),maximum=Math.max(3,row.totalTasks);
+  ensure(taskLinks.length>=minimum&&taskLinks.length<=maximum,400,'Submit between '+minimum+' and '+maximum+' tasks');
   ensure(linkedinPostLink||row.linkedinAlternative,400,'Provide an offer-letter link or request an alternative through support');
   const draft={certificateName,taskLinks,linkedinPostLink};
   const result=await transaction(async()=>{
@@ -620,6 +622,7 @@ function submissionReviewMail(decision:'approved'|'revision'|'rejected',paid:boo
 
 decisions.post('/submissions/:id/review',async(req,res)=>{
   const input=z.object({decision:z.enum(['approved','rejected','revision']),feedback:string(3,2000),
+    // Allow revision or rejection of older two-link submissions. Approval still requires three.
     tasks:z.array(z.enum(['Accepted','Rejected','Needs Improvement'])).min(2).max(20),performance:z.enum(certificatePerformance).optional(),
   }).strict().parse(req.body);
   await transaction(async()=>{
@@ -629,7 +632,7 @@ decisions.post('/submissions/:id/review',async(req,res)=>{
     ensure(row,409,'This submission is no longer awaiting review');
     ensure(input.tasks.length===work.taskLinks.length,400,'Evaluate each submitted project');
     if(input.decision==='approved'){
-      ensure(input.tasks.filter(task=>task==='Accepted').length>=row.minimumRequiredTasks,400,'Accept at least '+row.minimumRequiredTasks+' tasks before approving');
+      ensure(input.tasks.filter(task=>task==='Accepted').length>=requiredTasks(row),400,'Accept at least '+requiredTasks(row)+' tasks before approving');
       ensure(input.performance,400,'Choose Good or Excellent before approving');
     }else ensure(!input.performance,400,'Performance can be assigned only when approving');
     await evaluations.create({submissionId:work._id,reviewedBy:req.account._id,...input});

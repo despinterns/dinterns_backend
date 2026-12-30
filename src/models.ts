@@ -300,5 +300,13 @@ export const siteUpdates=collection('site_updates',{
 siteUpdates.schema.index({published:1,expiresAt:1});
 siteUpdates.schema.index({expiresAt:1});
 export const updateImageJobs=collection('update_image_jobs',{imageId:String});
+export async function prepareTaskMinimum(){
+  const below={minimumRequiredTasks:{$lt:3}};
+  const options={timestamps:false};
+  await domains.updateMany(below,{$set:{minimumRequiredTasks:3}},options);
+  await domainVersions.updateMany(below,{$set:{minimumRequiredTasks:3}},options);
+  await enrollments.updateMany({...below,submissionStatus:{$ne:'approved'},completedAt:null},
+    {$set:{minimumRequiredTasks:3}},options);
+}
 export const models = Object.values(mongoose.models);
 export const transaction = <T>(work:()=>Promise<T>) => mongoose.connection.transaction(work);
